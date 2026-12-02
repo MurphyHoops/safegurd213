@@ -21,6 +21,7 @@ interface Props {
     strategyId?: string;
     isBackground?: boolean;
     activePositions?: any[]; // Active positions for standby buffer
+    executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
 }
 
 const DEFAULT_CONFIG: List2Config = {
@@ -55,12 +56,12 @@ const DEFAULT_CONFIG: List2Config = {
 };
 
 export const GrandCrossingModule: React.FC<Props> = ({ 
-    networkStatus, candidates, onResultsUpdate, scanConfig, setScanConfig, setChartData, initialConfig, directMode = false, onLog, onRemoveSignalReady, strategyId, isBackground = false, activePositions
+    networkStatus, candidates, onResultsUpdate, scanConfig, setScanConfig, setChartData, initialConfig, directMode = false, onLog, onRemoveSignalReady, strategyId, isBackground = false, activePositions, executeTradeSafe
 }) => {
     
     // 🔒 [DATA INTEGRITY]: 列表2直接无缝承接列表1（市场初筛）推送的全部候选币种进行全周期多维穿透扫描
     const { 
-        config, setConfig, list2, status, scanText, countdowns, tfCounts, activeScanTfs, scanningSymbols, lastScanTime, diagnostics, totalScanCount, removeItem, clearItems, removeSignal
+        config, setConfig, list2, status, scanText, countdowns, tfCounts, activeScanTfs, scanningSymbols, lastScanTime, diagnostics, totalScanCount, removeItem, clearItems, removeSignal, diagnoseSingleSymbol
     } = useGrandCrossing(candidates || [], initialConfig || DEFAULT_CONFIG, directMode, onLog, strategyId);
 
     const onRemoveSignalReadyRef = React.useRef(onRemoveSignalReady);
@@ -271,6 +272,8 @@ export const GrandCrossingModule: React.FC<Props> = ({
             onRemoveItem={removeItem}
             onClearItems={clearItems}
             activePositions={activePositions}
+            onDiagnoseSingleSymbol={diagnoseSingleSymbol}
+            executeTradeSafe={executeTradeSafe}
         />
     );
 };

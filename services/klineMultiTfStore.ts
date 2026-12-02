@@ -36,6 +36,20 @@ export class KlineRingBuffer {
         this.buffer[lastIdx] = kline; // 原地覆盖未完结 K 线
         return;
       }
+      // 防止收盘帧晚于下一根初始化或重放导致时间乱序：检查倒数第 2 根
+      if (this.count > 1) {
+        const prevIdx = ((this.head - 2) % this.capacity + this.capacity) % this.capacity;
+        if (this.buffer[prevIdx] && this.buffer[prevIdx].time === kline.time) {
+          this.buffer[prevIdx] = kline;
+          return;
+        }
+        if (this.buffer[lastIdx] && kline.time < this.buffer[lastIdx].time) {
+          // 忽略乱序更早的历史帧，避免破坏单调递增序列
+          return;
+        }
+      } else if (this.buffer[lastIdx] && kline.time < this.buffer[lastIdx].time) {
+        return;
+      }
     }
 
     // 产生新 K 线，覆盖最老节点
@@ -86,6 +100,29 @@ export class KlineRingBuffer {
 // 全局内存映射管理器
 const symbolTfBufferMap = new Map<string, KlineRingBuffer>();
 const symbolTfEmaMap = new Map<string, Record<string, EmaState>>(); // key: "SYMBOL:TF", val: { ema10: EmaState... }
+const protectedPositionKeys = new Set<string>(); // 受保护的活跃持仓键 ("SYMBOL:TF")
+
+const TF_MS_MAP: Record<string, number> = {
+  '1m': 60_000,
+  '3m': 180_000,
+  '5m': 300_000,
+  '10m': 600_000,
+  '15m': 900_000,
+  '30m': 1_800_000,
+  '1h': 3_600_000,
+  '2h': 7_200_000,
+  '4h': 14_400_000,
+  '6h': 21_600_000,
+  '8h': 28_800_000,
+  '12h': 43_200_000,
+  '1d': 86_400_000,
+  '3d': 259_200_000,
+  '1w': 604_800_000,
+};
+
+export function timeframeToMs(tf: string): number {
+  return TF_MS_MAP[(tf || '').toLowerCase().trim()] || 0;
+}
 
 function makeKey(symbol: string, tf: string): string {
   if (!symbol || !tf) return '';
@@ -95,6 +132,22 @@ function makeKey(symbol: string, tf: string): string {
 }
 
 export const klineMultiTfStore = {
+  /**
+   * 同步受保护的活跃持仓 Key 集合 (禁止退池/内存回收误删)
+   */
+  setProtectedPositionKeys(pairs: Array<{ symbol: string; tf: string }>): void {
+    protectedPositionKeys.clear();
+    for (const p of pairs) {
+      const k = makeKey(p.symbol, p.tf);
+      if (k) protectedPositionKeys.add(k);
+    }
+  },
+
+  isProtectedKey(symbol: string, tf: string): boolean {
+    const k = makeKey(symbol, tf);
+    return k ? protectedPositionKeys.has(k) : false;
+  },
+
   /**
    * 获取或初始化币种周期的 RingBuffer
    */
@@ -106,6 +159,24 @@ export const klineMultiTfStore = {
       symbolTfBufferMap.set(key, buf);
     }
     return buf;
+  },
+
+  /**
+   * 查询已缓存 K 线根数（不触发空缓冲区创建）
+   */
+  getBufferSize(symbol: string, tf: string): number {
+    const key = makeKey(symbol, tf);
+    const buf = symbolTfBufferMap.get(key);
+    return buf ? buf.size : 0;
+  },
+
+  /**
+   * 获取当前最新一根 K 线时间戳
+   */
+  getLatestKline(symbol: string, tf: string): UnifiedKline | null {
+    const key = makeKey(symbol, tf);
+    const buf = symbolTfBufferMap.get(key);
+    return buf ? buf.getFromEnd(0) : null;
   },
 
   /**
@@ -143,22 +214,60 @@ export const klineMultiTfStore = {
    */
   getKlinesSync(symbol: string, tf: string, minLength: number = 20): UnifiedKline[] | null {
     if (!symbol || !tf) return null;
-    const buf = this.getBuffer(symbol, tf);
-    if (buf.size >= minLength) {
+    const key = makeKey(symbol, tf);
+    const buf = symbolTfBufferMap.get(key);
+    if (buf && buf.size >= minLength) {
       return buf.getSnapshot();
     }
     return null;
   },
 
   /**
-   * 写入批量 K 线 (初始化/预热阶段)
+   * 写入批量 K 线 (初始化/预热阶段，按时间升序去重写入)
    */
   setKlines(symbol: string, tf: string, klines: UnifiedKline[]): void {
-    const buf = this.getBuffer(symbol, tf);
-    for (let i = 0; i < klines.length; i++) {
-      buf.push(klines[i], true);
+    if (!symbol || !tf || !Array.isArray(klines) || klines.length === 0) return;
+    const key = makeKey(symbol, tf);
+    const freshBuf = new KlineRingBuffer(300);
+    const sorted = [...klines].filter(k => k && k.time > 0).sort((a, b) => a.time - b.time);
+    for (let i = 0; i < sorted.length; i++) {
+      freshBuf.push(sorted[i], true);
     }
+    symbolTfBufferMap.set(key, freshBuf);
     this.recalculateClosedEma(symbol, tf);
+  },
+
+  /**
+   * 将 Ticker 10Hz 实时广播价格同步打入当前未完结 K 线 (不提前创建下一根，严保时序与 EMA 幂等)
+   */
+  applyTickerPrice(symbol: string, tf: string, price: number, nowMs: number = Date.now()): UnifiedKline | null {
+    if (!symbol || !tf || !Number.isFinite(price) || price <= 0) return null;
+    const key = makeKey(symbol, tf);
+    const buf = symbolTfBufferMap.get(key);
+    if (!buf || buf.size === 0) return null;
+
+    const last = buf.getFromEnd(0);
+    if (!last) return null;
+
+    const tfMs = timeframeToMs(tf);
+    if (tfMs <= 0) return null;
+    const currentBucket = Math.floor(nowMs / tfMs) * tfMs;
+    if (last.time !== currentBucket) return null;
+
+    if (last.close === price && price <= last.high && price >= last.low) {
+      return null;
+    }
+
+    const updated: UnifiedKline = {
+      time: last.time,
+      open: last.open,
+      high: Math.max(last.high, price),
+      low: Math.min(last.low, price),
+      close: price,
+      volume: last.volume
+    };
+    this.updateRealtimeKline(symbol, tf, updated, false);
+    return updated;
   },
 
   /**
@@ -239,12 +348,13 @@ export const klineMultiTfStore = {
   },
 
   /**
-   * 退池清除指定币种所有缓存
+   * 退池清除指定币种所有缓存（自动跳过活跃持仓保护键）
    */
   evictSymbols(symbolsToEvict: string[]): void {
     if (!symbolsToEvict || symbolsToEvict.length === 0) return;
     const normSet = new Set(symbolsToEvict.map(s => normalizeSymbol(s).toUpperCase().replace(/[\/_]/g, '').trim()));
     for (const key of Array.from(symbolTfBufferMap.keys())) {
+      if (protectedPositionKeys.has(key)) continue;
       const symPart = key.split(':')[0];
       if (normSet.has(symPart)) {
         symbolTfBufferMap.delete(key);
@@ -257,6 +367,7 @@ export const klineMultiTfStore = {
     if (symbolTfBufferMap.size > 250) {
       let countToRemove = symbolTfBufferMap.size - 150;
       for (const key of symbolTfBufferMap.keys()) {
+        if (protectedPositionKeys.has(key)) continue; // 绝对不驱逐活跃持仓 K 线
         symbolTfBufferMap.delete(key);
         symbolTfEmaMap.delete(key);
         if (--countToRemove <= 0) break;

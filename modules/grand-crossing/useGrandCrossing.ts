@@ -202,18 +202,30 @@ export const useGrandCrossing = (
     const cached = klineMemCacheRef.current.get(cacheKey);
     const isHighTf = ['1h', '2h', '4h', '8h', '1d', '3d'].includes(tf);
     const cacheTTL = isHighTf ? 20000 : 3000;
-    if (cached && now - cached.time < cacheTTL && cached.data.length >= 40) {
+    const tfMinutes = getTfMinutes(tf);
+    const tfMs = (tfMinutes > 0 ? tfMinutes : 15) * 60 * 1000;
+
+    // 校验最后一根K线是否仍在当前周期窗口内（一旦跨过当前K线收盘时间 + 2000ms，判定为已收新线，强制刷新）
+    const isKlineArrayFresh = (arr: any[]): boolean => {
+      if (!arr || arr.length === 0) return false;
+      const lastBar = arr[arr.length - 1];
+      const lastBarTime = Number(lastBar?.time ?? lastBar?.[0] ?? 0);
+      if (!lastBarTime || isNaN(lastBarTime)) return false;
+      return Date.now() < lastBarTime + tfMs + 2000;
+    };
+
+    if (cached && now - cached.time < cacheTTL && cached.data.length >= 40 && isKlineArrayFresh(cached.data)) {
       return { klines: cached.data, latency: 0 };
     }
 
     // ⚡ [中央行情数据总线 0ms 直读通道]: 优先从中央多周期高速总线及初筛 300 根数据读取
-    // 列表2计算EMA40/EMA80至少需要40或80根，确保直读完整K线序列，绝不接受20-30根残缺数据
+    // 必须同时校验周期收盘时间新鲜度：若当前时间已跨过缓存最后一根K线的周期窗口，强制绕过旧缓存走 REST 拉取新线并回写
     const minRequiredHistory = configRef.current?.checkEma80Conflict ? 80 : 40;
     const busKlines = klineDailyStore.getShortlistKlineSync(safeSymbol, tf, minRequiredHistory) || 
                       klineDailyStore.getShortlistKlineSync(rawSymbol, tf, minRequiredHistory) ||
                       klineMultiTfStore.getKlinesSync(safeSymbol, tf, minRequiredHistory) ||
                       klineMultiTfStore.getKlinesSync(rawSymbol, tf, minRequiredHistory);
-    if (busKlines && Array.isArray(busKlines) && busKlines.length >= minRequiredHistory) {
+    if (busKlines && Array.isArray(busKlines) && busKlines.length >= minRequiredHistory && isKlineArrayFresh(busKlines)) {
       const klines: KLine[] = busKlines.map((k: any) => ({
         time: Number(k.time || k[0]),
         open: parseFloat(k.open || k[1]) || 0,
@@ -226,10 +238,10 @@ export const useGrandCrossing = (
       return { klines, latency: 0 };
     }
 
-    // ⚡ [日K本地存储秒级直通]: 若请求 1d 周期，优先从 24小时持久化存储中 0ms 命中
+    // ⚡ [日K本地存储秒级直通]: 若请求 1d 周期且仍在当日K线周期窗口内，优先从 24小时持久化存储中 0ms 命中
     if (tf === '1d') {
       const storeCached = klineDailyStore.getCachedKlinesSync(safeSymbol, limit) || klineDailyStore.getCachedKlinesSync(rawSymbol, limit);
-      if (storeCached && Array.isArray(storeCached) && storeCached.length >= 30) {
+      if (storeCached && Array.isArray(storeCached) && storeCached.length >= 30 && isKlineArrayFresh(storeCached)) {
         const klines: KLine[] = storeCached.map((k: any) => ({
           time: Number(k[0]),
           open: parseFloat(k[1]),
@@ -250,13 +262,14 @@ export const useGrandCrossing = (
         const synth10m = KLineSynthesizer.synthesize(fetch5mRes.klines, 10);
         if (synth10m.length > 0) {
           klineMemCacheRef.current.set(cacheKey, { data: synth10m, time: Date.now() });
+          klineMultiTfStore.saveKlines(safeSymbol, '10m', synth10m);
           return { klines: synth10m, latency: Date.now() - fetchStart };
         }
       }
       return { klines: [], errorReason: fetch5mRes.errorReason || '【10m合成】无可用5m基线数据', latency: Date.now() - fetchStart };
     }
 
-    const tryFetch = async (sym: string): Promise<{ data: KLine[]; reason?: string }> => {
+    const tryFetch = async (sym: string, attempt: number = 0): Promise<{ data: KLine[]; reason?: string }> => {
       try {
         const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${sym}&interval=${tf}&limit=${limit}&_t=${Date.now()}`;
         const res = await fetchWithFallback(url, { cache: "no-store", timeout: 5000, priority: 'HIGH', signal }, (d) => Array.isArray(d), directMode);
@@ -281,10 +294,18 @@ export const useGrandCrossing = (
           } else if (res.status === 429 || res.status === 418) {
             return { data: [], reason: '【429/触发限流】交易所 IP 频率保护' };
           } else {
+            if (attempt < 1 && (!signal || !signal.aborted)) {
+              await delay(250);
+              return tryFetch(sym, attempt + 1);
+            }
             return { data: [], reason: `【HTTP ${res.status}】上游服务响应异常` };
           }
         }
       } catch (e: any) {
+        if (attempt < 1 && (!signal || !signal.aborted)) {
+          await delay(250);
+          return tryFetch(sym, attempt + 1);
+        }
         if (e.name === 'AbortError' || (signal && signal.aborted)) {
           return { data: [], reason: `【网络超时】请求超过阈值 (${Date.now() - fetchStart}ms)` };
         }
@@ -318,6 +339,8 @@ export const useGrandCrossing = (
     const latency = Date.now() - fetchStart;
     if (fetchRes.data.length > 0) {
       klineMemCacheRef.current.set(cacheKey, { data: fetchRes.data, time: Date.now() });
+      // ⚡ REST 拉取新K线成功后，立即回写更新中央总线内存缓存 (klineDailyStore.getShortlistKlineSync 优先直读 klineMultiTfStore)
+      klineMultiTfStore.saveKlines(safeSymbol, tf, fetchRes.data);
       return { klines: fetchRes.data, latency };
     }
     return { klines: [], errorReason: fetchRes.reason || '【获取失败】K线未返回数据', latency };
@@ -426,7 +449,15 @@ export const useGrandCrossing = (
           if (saved) {
             const parsed = JSON.parse(saved);
             if (Array.isArray(parsed)) {
-              return parsed.filter((i) => typeof i === "string");
+              const nowMs = Date.now();
+              // 🔒 仅保留带信号确立时间戳的四段式唯一键 (${symbol}-${tf}-${dir}-${signalTime})，且自动清理超过 7 天的过期记录，彻底根除无时间戳旧键导致的永久拉黑死锁
+              return parsed.filter((i) => {
+                if (typeof i !== "string") return false;
+                const parts = i.split("-");
+                if (parts.length < 4) return false;
+                const ts = Number(parts[parts.length - 1]);
+                return !isNaN(ts) && ts > 1000000000000 && nowMs - ts < 7 * 24 * 3600 * 1000;
+              });
             }
           }
           return [];
@@ -511,32 +542,35 @@ export const useGrandCrossing = (
         const k2 = `${normSym}-${r.tf}-${r.direction}`;
         const k3 = `${safeSym}-${r.tf}-${r.direction}`;
         const k4 = `BINANCE:${normSym}-${r.tf}-${r.direction}`;
+        const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
 
-        const lockedTime = overDeviatedLockRef.current.get(k2) ?? overDeviatedLockRef.current.get(k1) ?? overDeviatedLockRef.current.get(k3);
+        const tsKey1 = `${k1}-${sigT}`;
+        const tsKey2 = `${k2}-${sigT}`;
+        const tsKey3 = `${k3}-${sigT}`;
+        const tsKey4 = `${k4}-${sigT}`;
+
+        // 1. 校验带信号确立时间戳的唯一键：仅当是同一根信号K线时才拦截
         if (
-          lockedTime !== undefined ||
-          expiredList2SignalCacheRef.current.has(k1) ||
-          expiredList2SignalCacheRef.current.has(k2) ||
-          expiredList2SignalCacheRef.current.has(k3) ||
-          expiredList2SignalCacheRef.current.has(k4)
+          sigT > 0 &&
+          (expiredList2SignalCacheRef.current.has(tsKey1) ||
+            expiredList2SignalCacheRef.current.has(tsKey2) ||
+            expiredList2SignalCacheRef.current.has(tsKey3) ||
+            expiredList2SignalCacheRef.current.has(tsKey4))
         ) {
-          if (lockedTime !== undefined) {
-            const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
-            if (sigT <= lockedTime) {
-              return false; // 本轮同一信号被锁定，绝不重新入榜
-            } else {
-              // EMA10 产生新一轮穿越，解除锁定
-              overDeviatedLockRef.current.delete(k1);
-              overDeviatedLockRef.current.delete(k2);
-              overDeviatedLockRef.current.delete(k3);
-              overDeviatedLockRef.current.delete(k4);
-              expiredList2SignalCacheRef.current.delete(k1);
-              expiredList2SignalCacheRef.current.delete(k2);
-              expiredList2SignalCacheRef.current.delete(k3);
-              expiredList2SignalCacheRef.current.delete(k4);
-            }
-          } else {
-            return false;
+          return false;
+        }
+
+        // 2. 校验本轮防追高偏离周期锁
+        const lockedTime = overDeviatedLockRef.current.get(k2) ?? overDeviatedLockRef.current.get(k1) ?? overDeviatedLockRef.current.get(k3);
+        if (lockedTime !== undefined) {
+          if (sigT > 0 && sigT <= lockedTime) {
+            return false; // 本轮同一信号被锁定，绝不重新入榜
+          } else if (sigT > lockedTime) {
+            // EMA10 产生新一轮穿越信号（时间戳更新），自动解除旧锁
+            overDeviatedLockRef.current.delete(k1);
+            overDeviatedLockRef.current.delete(k2);
+            overDeviatedLockRef.current.delete(k3);
+            overDeviatedLockRef.current.delete(k4);
           }
         }
 
@@ -936,7 +970,7 @@ export const useGrandCrossing = (
 
   const removeSignal = useCallback(
     (uniqueId: string) => {
-      // uniqueId format: "SYMBOL-TF-DIRECTION"
+      // uniqueId format: "SYMBOL-TF-DIRECTION" or "SYMBOL-TF-DIRECTION-SIGNALTIME"
       const parts = uniqueId.split("-");
       if (parts.length < 3) return;
       const symbol = parts[0];
@@ -944,52 +978,91 @@ export const useGrandCrossing = (
       const safeSym = formatToBinanceSymbol(symbol);
       const tf = parts[1];
       const dir = parts[2];
+      const explicitSigTime = parts.length >= 4 ? Number(parts[3]) : 0;
 
-      const k1 = `${symbol}-${tf}-${dir}`;
-      const k2 = `${normSym}-${tf}-${dir}`;
-      const k3 = `${safeSym}-${tf}-${dir}`;
-      const k4 = `BINANCE:${normSym}-${tf}-${dir}`;
+      // 查找当前缓存中的币种实例及目标周期信号的确立时间戳
+      const fullKeys = [
+        `${normSym}-FULL`,
+        `${symbol}-FULL`,
+        `${safeSym}-FULL`,
+        `BINANCE:${normSym}-FULL`,
+        normSym,
+        symbol,
+        safeSym,
+      ];
 
-      expiredList2SignalCacheRef.current.add(uniqueId);
-      expiredList2SignalCacheRef.current.add(k1);
-      expiredList2SignalCacheRef.current.add(k2);
-      expiredList2SignalCacheRef.current.add(k3);
-      expiredList2SignalCacheRef.current.add(k4);
+      let matchedSigTime = explicitSigTime > 0 && !isNaN(explicitSigTime) ? explicitSigTime : 0;
+      let remainingGroupedResults: any[] = [];
+      let baseItem: ScannerItem | undefined = undefined;
 
-      // Delete all variants from cache
-      cacheRef.current.delete(`${symbol}-FULL`);
-      cacheRef.current.delete(`${normSym}-FULL`);
-      cacheRef.current.delete(`${safeSym}-FULL`);
-      cacheRef.current.delete(`BINANCE:${normSym}-FULL`);
-      cacheRef.current.delete(symbol);
-      cacheRef.current.delete(normSym);
-      cacheRef.current.delete(safeSym);
-      cacheRef.current.delete(`BINANCE:${normSym}`);
-
-      Array.from(cacheRef.current.keys()).forEach((key) => {
-        if (
-          key.startsWith(`${symbol}-`) ||
-          key.startsWith(`${normSym}-`) ||
-          key.startsWith(`${safeSym}-`) ||
-          normalizeSymbol(key.replace('-FULL', '')) === normSym
-        ) {
-          cacheRef.current.delete(key);
+      fullKeys.forEach((key) => {
+        const cachedItem = cacheRef.current.get(key);
+        if (cachedItem && cachedItem.groupedResults) {
+          if (!baseItem) baseItem = cachedItem;
+          cachedItem.groupedResults.forEach((r) => {
+            if (r.tf === tf && (!dir || r.direction === dir)) {
+              const rSigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
+              if (rSigT > 0) matchedSigTime = rSigT;
+            }
+          });
         }
       });
 
-      // Remove captured signals too
-      const captured = Array.from(capturedSignalsRef.current);
-      captured.forEach((id) => {
+      // 仅当获取到确切信号时间戳时，才将带时间戳的四段式唯一键写入 expiredList2SignalCacheRef（严禁将不含时间戳的三段式键永久锁死）
+      if (matchedSigTime > 0) {
+        expiredList2SignalCacheRef.current.add(`${symbol}-${tf}-${dir}-${matchedSigTime}`);
+        expiredList2SignalCacheRef.current.add(`${normSym}-${tf}-${dir}-${matchedSigTime}`);
+        expiredList2SignalCacheRef.current.add(`${safeSym}-${tf}-${dir}-${matchedSigTime}`);
+        expiredList2SignalCacheRef.current.add(`BINANCE:${normSym}-${tf}-${dir}-${matchedSigTime}`);
+        // 控制黑名单集合容量上限，自动淘汰最早的旧记录
+        if (expiredList2SignalCacheRef.current.size > 1200) {
+          const oldestKey = expiredList2SignalCacheRef.current.values().next().value;
+          if (oldestKey) expiredList2SignalCacheRef.current.delete(oldestKey);
+        }
+      }
+
+      // 仅移除对应周期 (tf) 的 capturedSignals，保留该币种其他周期的捕获记录
+      Array.from(capturedSignalsRef.current).forEach((id) => {
         if (
-          id.startsWith(`${symbol}-`) ||
-          id.startsWith(`${normSym}-`) ||
-          id.startsWith(`${safeSym}-`)
+          id.startsWith(`${symbol}-${tf}-`) ||
+          id.startsWith(`${normSym}-${tf}-`) ||
+          id.startsWith(`${safeSym}-${tf}-`)
         ) {
           capturedSignalsRef.current.delete(id);
         }
       });
 
-      setList2((prev) => prev.filter((i) => normalizeSymbol(i.symbol) !== normSym));
+      preWaitVipSetRef.current.delete(`${normSym}-${tf}`);
+
+      // 从该币种的 groupedResults 中仅剔除目标周期 tf，保留其余有效周期
+      if (baseItem && (baseItem as ScannerItem).groupedResults) {
+        remainingGroupedResults = ((baseItem as ScannerItem).groupedResults || []).filter(
+          (r) => !(r.tf === tf && (!dir || r.direction === dir))
+        );
+      }
+
+      // 清理非规范化的冗余键
+      fullKeys.forEach((k) => cacheRef.current.delete(k));
+
+      if (baseItem && remainingGroupedResults.length > 0) {
+        remainingGroupedResults.sort((a, b) => (a.lag || 0) - (b.lag || 0));
+        const updatedItem: ScannerItem = {
+          ...(baseItem as ScannerItem),
+          groupedResults: remainingGroupedResults,
+          direction: remainingGroupedResults[0].direction,
+          tf: remainingGroupedResults[0].tf,
+          lag: remainingGroupedResults[0].lag,
+          lastUpdated: Date.now(),
+        };
+        cacheRef.current.set(`${normSym}-FULL`, updatedItem);
+        setList2((prev) =>
+          prev.map((i) => (normalizeSymbol(i.symbol) === normSym ? updatedItem : i))
+        );
+      } else {
+        // 仅当该币种所有周期的信号均被清空 (remainingGroupedResults.length === 0) 时，才从列表2移除整币
+        setList2((prev) => prev.filter((i) => normalizeSymbol(i.symbol) !== normSym));
+      }
+
       lastListSignalsHashRef.current = "";
       lastListLengthRef.current = -1;
 
@@ -998,7 +1071,7 @@ export const useGrandCrossing = (
     [performUpdate],
   );
 
-  // 🔒 [突破偏离过大联动清除与本轮锁]: 接收下游列表4的联动指令，立即清除列表2并上锁
+  // 🔒 [突破偏离过大联动清除与本轮锁]: 接收下游列表4的联动指令，立即清除列表2对应周期并上锁
   useEffect(() => {
     const unsub = eventBus.subscribe('SIGNAL_OVERDEVIATED_PURGE', (payload: any) => {
       if (!payload || !payload.cleanSym) return;
@@ -1017,12 +1090,12 @@ export const useGrandCrossing = (
       overDeviatedLockRef.current.set(k3, sigTime);
       overDeviatedLockRef.current.set(k4, sigTime);
 
-      expiredList2SignalCacheRef.current.add(k1);
-      expiredList2SignalCacheRef.current.add(k2);
-      expiredList2SignalCacheRef.current.add(k3);
-      expiredList2SignalCacheRef.current.add(k4);
+      expiredList2SignalCacheRef.current.add(`${k1}-${sigTime}`);
+      expiredList2SignalCacheRef.current.add(`${k2}-${sigTime}`);
+      expiredList2SignalCacheRef.current.add(`${k3}-${sigTime}`);
+      expiredList2SignalCacheRef.current.add(`${k4}-${sigTime}`);
 
-      removeSignal(payload.uniqueId || k2);
+      removeSignal(`${k2}-${sigTime}`);
     });
     return () => unsub();
   }, [removeSignal]);
@@ -1099,7 +1172,7 @@ export const useGrandCrossing = (
 
           const safeSymbol = formatToBinanceSymbol(item.symbol);
           try {
-            const fetchRes = await fetchKlinesForTf(safeSymbol, tf, 200);
+            const fetchRes = await fetchKlinesForTf(safeSymbol, tf, 300);
             const klines: KLine[] = fetchRes.klines;
 
             if (klines.length > 0) {
@@ -1558,7 +1631,7 @@ export const useGrandCrossing = (
       triggerDiagnosticsSync();
 
       // 🔒 [突破偏离过大·本轮周期锁过滤门禁]: 
-      // 铁律：同一K线周期在这一轮（EMA10再次穿越203040之前）里不再出现
+      // 铁律：仅拦截同一根已被标记过期的信号K线（带时间戳）或处于本轮防追高偏离锁内的同轮信号
       const checkSignalLocked = (r: typeof results[0]) => {
         const nSym = normalizeSymbol(symbol);
         const sSym = formatToBinanceSymbol(symbol);
@@ -1566,33 +1639,35 @@ export const useGrandCrossing = (
         const k2 = `${nSym}-${r.tf}-${r.direction}`;
         const k3 = `${sSym}-${r.tf}-${r.direction}`;
         const k4 = `BINANCE:${nSym}-${r.tf}-${r.direction}`;
+        const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
+
+        const tsKey1 = `${k1}-${sigT}`;
+        const tsKey2 = `${k2}-${sigT}`;
+        const tsKey3 = `${k3}-${sigT}`;
+        const tsKey4 = `${k4}-${sigT}`;
+
+        if (
+          sigT > 0 &&
+          (expiredList2SignalCacheRef.current.has(tsKey1) ||
+            expiredList2SignalCacheRef.current.has(tsKey2) ||
+            expiredList2SignalCacheRef.current.has(tsKey3) ||
+            expiredList2SignalCacheRef.current.has(tsKey4))
+        ) {
+          return true;
+        }
 
         const lockedT = overDeviatedLockRef.current.get(k2) ?? overDeviatedLockRef.current.get(k1) ?? overDeviatedLockRef.current.get(k3);
-        if (
-          lockedT !== undefined ||
-          expiredList2SignalCacheRef.current.has(k1) ||
-          expiredList2SignalCacheRef.current.has(k2) ||
-          expiredList2SignalCacheRef.current.has(k3) ||
-          expiredList2SignalCacheRef.current.has(k4)
-        ) {
-          if (lockedT !== undefined) {
-            const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
-            if (sigT <= lockedT) {
-              return true; // 锁定中：同一轮不再出现
-            } else {
-              // EMA10 产生新一轮穿越，解除锁定
-              overDeviatedLockRef.current.delete(k1);
-              overDeviatedLockRef.current.delete(k2);
-              overDeviatedLockRef.current.delete(k3);
-              overDeviatedLockRef.current.delete(k4);
-              expiredList2SignalCacheRef.current.delete(k1);
-              expiredList2SignalCacheRef.current.delete(k2);
-              expiredList2SignalCacheRef.current.delete(k3);
-              expiredList2SignalCacheRef.current.delete(k4);
-              return false;
-            }
+        if (lockedT !== undefined) {
+          if (sigT > 0 && sigT <= lockedT) {
+            return true; // 锁定中：同一轮信号不再出现
+          } else if (sigT > lockedT) {
+            // EMA10 产生新一轮穿越信号（时间戳更新），解除旧锁
+            overDeviatedLockRef.current.delete(k1);
+            overDeviatedLockRef.current.delete(k2);
+            overDeviatedLockRef.current.delete(k3);
+            overDeviatedLockRef.current.delete(k4);
+            return false;
           }
-          return true;
         }
         return false;
       };
@@ -1861,7 +1936,20 @@ export const useGrandCrossing = (
       const last = updated[lastIdx];
 
       if (last && last.time === time) {
-        updated[lastIdx] = { time, open, high, low, close, volume };
+        if (tf === '10m' && update.isPartialSecondHalf) {
+          // 【中途启动兜底】：软件在 10m 窗口后半段才启动，尚无前半根 5m 快照
+          // 保留本地已有 REST 10m K 线的开盘价与极值，仅更新 close 和新极值，待下一个完整 10m 窗口起完全由双 5m 精确合成
+          updated[lastIdx] = {
+            time,
+            open: last.open > 0 ? last.open : open,
+            high: Math.max(last.high, high),
+            low: last.low > 0 ? Math.min(last.low, low) : low,
+            close,
+            volume: Math.max(last.volume, volume),
+          };
+        } else {
+          updated[lastIdx] = { time, open, high, low, close, volume };
+        }
       } else if (last && time > last.time) {
         updated.push({ time, open, high, low, close, volume });
         // 🔒 [保留最多最新 300 根基线]: 保持最新 300 根环形队列
@@ -1870,9 +1958,10 @@ export const useGrandCrossing = (
         }
       }
 
+      const latestMergedBar = updated[updated.length - 1] || { time, open, high, low, close, volume };
       klineStoreRef.current.set(key, updated);
       klineStoreRef.current.set(safeKey, updated);
-      klineMultiTfStore.updateRealtimeKline(symbol, tf, { time, open, high, low, close, volume });
+      klineMultiTfStore.updateRealtimeKline(symbol, tf, latestMergedBar, update.isFinal);
 
       // 🛡️ [内存卫兵]: 定期清理非候选币种的游离 K 线缓存
       if (klineStoreRef.current.size > 600) {
@@ -2218,6 +2307,370 @@ export const useGrandCrossing = (
     return () => clearInterval(timer);
   }, [strategyId]);
 
+  // 🔍 [按需触发单币漏扫全链路 5 层精准诊断器]: 平时扫描主循环零开销，仅在用户点击「立即诊断」或控制台调用时运行
+  const diagnoseSingleSymbol = useCallback(
+    async (rawInputSymbol: string, targetTf: string): Promise<{ reportText: string; summaryPass: boolean }> => {
+      const cleanInput = (rawInputSymbol || "").trim().toUpperCase().replace(/\s+/g, "");
+      if (!cleanInput) {
+        return { reportText: "⚠️ 请输入有效的币种名称（例如：SOL 或 SOLUSDT）", summaryPass: false };
+      }
+      const normSym = normalizeSymbol(cleanInput);
+      const safeSym = formatToBinanceSymbol(normSym);
+      const tf = (targetTf || "15m").trim();
+      const cfg = configRef.current;
+      const now = Date.now();
+      const fmtTime = (ms: number) => {
+        if (!ms || isNaN(ms)) return "N/A";
+        const d = new Date(ms);
+        return `${d.toLocaleDateString()} ${d.toLocaleTimeString()}`;
+      };
+      const fmtNum = (n: number | null | undefined, digits = 6) =>
+        n === null || n === undefined || isNaN(n) ? "NaN" : Number(n).toFixed(digits);
+
+      const lines: string[] = [];
+      lines.push(`====================================================`);
+      lines.push(`🔍 【列表1 → 列表2 单币漏扫全链路精准诊断报告】`);
+      lines.push(`诊断目标: ${safeSym} | 周期: ${tf} | 诊断时间: ${fmtTime(now)}`);
+      lines.push(`策略ID: ${strategyId || "默认主策略"}`);
+      lines.push(`====================================================\n`);
+
+      // ① 【列表1交接层】
+      lines.push(`① 【列表1交接层】`);
+      const inCandidatesRef = (candidatesRef.current || []).find(
+        (c) => normalizeSymbol(c.symbol) === normSym
+      );
+      const candIndex = (candidatesRef.current || []).findIndex(
+        (c) => normalizeSymbol(c.symbol) === normSym
+      );
+
+      const snapshotsMap = typeof window !== "undefined" ? (window as any).__SAVIOR_LIST1_SNAPSHOTS__ : undefined;
+      const snap =
+        snapshotsMap?.[strategyId || ""] ||
+        snapshotsMap?.["default"] ||
+        (snapshotsMap ? Object.values(snapshotsMap)[0] : null);
+
+      if (inCandidatesRef) {
+        lines.push(`  ✅ [已进入列表2扫描队列]: 存在于 candidatesRef 中 (当前排第 #${candIndex + 1} 位 / 共 ${candidatesRef.current.length} 个候选币)`);
+      } else {
+        lines.push(`  ❌ [未进入列表2扫描队列]: 当前不在传给列表2的 candidatesRef (共 ${candidatesRef.current.length} 个币) 中！`);
+      }
+
+      if (snap) {
+        const inRaw = (snap.rawList1 || []).find((c: any) => normalizeSymbol(c.symbol) === normSym);
+        const inFiltered = (snap.filteredList || []).find((c: any) => normalizeSymbol(c.symbol) === normSym);
+        const inPreTopN = (snap.preTopNCandidates || []).find((c: any) => normalizeSymbol(c.symbol) === normSym);
+        const inPushed = (snap.pushedCandidates || []).find((c: any) => normalizeSymbol(c.symbol) === normSym);
+        const pCfg = snap.pushConfig || {};
+
+        lines.push(`  - 列表1原始底池 (list1): ${inRaw ? `✅ 存在 (价格: ${inRaw.price}, 24H涨跌: ${inRaw.change}%, 24H额: ${Number(inRaw.volume24h || inRaw.volume || 0).toFixed(0)}U)` : "❌ 不在列表1原始扫描池中（被列表1 24H成交额/8点成交额/涨跌幅/黑名单初筛拦截）"}`);
+        if (inRaw && !inFiltered) {
+          lines.push(`  - 列表1展示池 (filteredList): ❌ 在原始池中，但被列表1视图过滤或自定义币种勾选拦截`);
+        } else if (inFiltered && !inPreTopN) {
+          const activeGates: string[] = [];
+          if (pCfg.enableChg24h) activeGates.push(`24H涨跌幅>=${pCfg.minChg24h}%`);
+          if (pCfg.enableChg8am) activeGates.push(`8AM涨跌幅>=${pCfg.minChg8am}%`);
+          if (pCfg.enableVol24h) activeGates.push(`24H成交额>=${pCfg.minVol24h}万`);
+          if (pCfg.enableVol8am) activeGates.push(`8AM成交额>=${pCfg.minVol8am}万`);
+          if (pCfg.enableBounce8am) activeGates.push(`8AM反弹/回撤>=${pCfg.minBounce8am}%`);
+          if (pCfg.enableBounce24h) activeGates.push(`24H反弹/回撤>=${pCfg.minBounce24h}%`);
+          lines.push(`  - 列表2推送门禁拦截: ❌ 已被列表1的【推送列表2附加门禁】过滤拦截！当前开启的门禁: [${activeGates.join(", ") || "方向/直通门槛"}]`);
+        } else if (inPreTopN && !inPushed) {
+          lines.push(`  - TopN 截断拦截: ❌ 已通过推送门禁，但被【TopN 截断 (仅推送前 ${pCfg.topNCount || 10} 名，按 ${pCfg.sortBy || "默认"} 排序)】截断在名额之外！`);
+        }
+      } else {
+        lines.push(`  - 列表1快照状态: 暂无列表1推送快照记录`);
+      }
+
+      const isTfSelected = (cfg.timeframes || []).includes(tf);
+      lines.push(`  - 周期勾选状态: ${isTfSelected ? `✅ 周期 [${tf}] 已在列表2中开启` : `❌ 周期 [${tf}] 未在列表2顶部勾选开启（已选: ${(cfg.timeframes || []).join(", ")}）`}\n`);
+
+      // ② 【K线新鲜度层】
+      lines.push(`② 【K线新鲜度层】`);
+      const wsRingKlines = klineStoreRef.current.get(`${normSym}-${tf}`) || klineStoreRef.current.get(`${safeSym}-${tf}`);
+      const multiBusKlines = klineMultiTfStore.getKlinesSync(safeSym, tf, 20);
+      const shortlistBusKlines = klineDailyStore.getShortlistKlineSync(safeSym, tf, 20);
+
+      let dataSource = "REST 实时拉取";
+      if (wsRingKlines && wsRingKlines.length >= 40) {
+        dataSource = "WebSocket 实时内存环形缓存 (klineStoreRef)";
+      } else if (multiBusKlines && multiBusKlines.length >= 40) {
+        dataSource = "中央多周期内存总线 (klineMultiTfStore)";
+      } else if (shortlistBusKlines && shortlistBusKlines.length >= 40) {
+        dataSource = "初筛基线缓存总线 (klineDailyStore)";
+      }
+
+      const fetchRes = await fetchKlinesForTf(safeSym, tf, 300);
+      const klines = fetchRes.klines || [];
+      if (fetchRes.latency > 0) {
+        dataSource = `REST API 实时重拉 (耗时 ${fetchRes.latency}ms)`;
+      }
+
+      lines.push(`  - 数据来源: ${dataSource}`);
+      lines.push(`  - K线总根数: ${klines.length} 根 ${fetchRes.errorReason ? `(异常信息: ${fetchRes.errorReason})` : ""}`);
+
+      if (klines.length < 40) {
+        lines.push(`  ❌ K线数量不足 40 根，无法计算 EMA10/20/30/40！`);
+        const finalReport = lines.join("\n");
+        console.log(finalReport);
+        return { reportText: finalReport, summaryPass: false };
+      }
+
+      const idx = klines.length - 1;
+      const barLag0 = klines[idx];
+      const barLag1 = klines[idx - 1];
+      const tfMinutes = getTfMinutes(tf);
+      const tfMs = (tfMinutes > 0 ? tfMinutes : 15) * 60 * 1000;
+      const diffLag0Sec = ((now - barLag0.time) / 1000).toFixed(1);
+      const diffLag1Sec = ((now - barLag1.time) / 1000).toFixed(1);
+      const isLag0Fresh = now < barLag0.time + tfMs + 2000;
+
+      lines.push(`  - 最新未收盘 K 线 (lag=0, idx=${idx}): 开盘时间 ${fmtTime(barLag0.time)} (距今 ${diffLag0Sec}秒 | ${isLag0Fresh ? "✅ 处于当前周期鲜活窗口内" : "⚠️ 已跨周期过期"})`);
+      lines.push(`  - 上一根已收盘 K 线 (lag=1, idx=${idx - 1}): 开盘时间 ${fmtTime(barLag1.time)} | 收盘时间 ${fmtTime(barLag1.time + tfMs)} (距今 ${diffLag1Sec}秒)\n`);
+
+      // ③ 【均线快照层】
+      lines.push(`③ 【均线快照层】`);
+      const closes = klines.map((k) => k.close);
+      const highs = klines.map((k) => k.high);
+      const lows = klines.map((k) => k.low);
+      const opens = klines.map((k) => k.open);
+      const volumes = klines.map((k) => k.volume);
+      const times = klines.map((k) => k.time);
+
+      const ema10Arr = getAlignedEMA(closes, 10);
+      const ema20Arr = getAlignedEMA(closes, 20);
+      const ema30Arr = getAlignedEMA(closes, 30);
+      const ema40Arr = getAlignedEMA(closes, 40);
+      const ema80Arr = getAlignedEMA(closes, 80);
+
+      const printBarSnapshot = (label: string, bIdx: number) => {
+        const b = klines[bIdx];
+        const e10 = ema10Arr[bIdx];
+        const e20 = ema20Arr[bIdx];
+        const e30 = ema30Arr[bIdx];
+        const e40 = ema40Arr[bIdx];
+        const e80 = ema80Arr[bIdx];
+        const range = b.high - b.low;
+        const bodyRatio = range > 0 ? (Math.abs(b.close - b.open) / range) * 100 : 0;
+        const amp = b.open > 0 ? (range / b.open) * 100 : 0;
+        const candleDir = b.close > b.open ? "阳线(多)" : b.close < b.open ? "阴线(空)" : "十字平盘";
+        const isBullAlign = e10 !== null && e20 !== null && e30 !== null && e40 !== null && e10 > e20 && e20 > e30 && e30 > e40;
+        const isBearAlign = e10 !== null && e20 !== null && e30 !== null && e40 !== null && e10 < e20 && e20 < e30 && e30 < e40;
+        lines.push(`  [${label} | 时间: ${fmtTime(b.time)} | ${candleDir}]`);
+        lines.push(`    OHLC : O=${fmtNum(b.open)} | H=${fmtNum(b.high)} | L=${fmtNum(b.low)} | C=${fmtNum(b.close)} | Vol=${b.volume.toFixed(2)}`);
+        lines.push(`    形态 : 实体占比=${bodyRatio.toFixed(1)}% | 振幅=${amp.toFixed(2)}% | 成交额≈${(b.volume * b.close).toFixed(0)} USDT`);
+        lines.push(`    EMA  : EMA10=${fmtNum(e10)} | EMA20=${fmtNum(e20)} | EMA30=${fmtNum(e30)} | EMA40=${fmtNum(e40)} | EMA80=${fmtNum(e80)}`);
+        lines.push(`    排列 : ${isBullAlign ? "📈 多头顺序发散 (10>20>30>40)" : isBearAlign ? "📉 空头顺序发散 (10<20<30<40)" : "〰️ 均线缠绕/未顺序发散"}`);
+      };
+
+      printBarSnapshot("上一根已收盘 K 线 (lag=1)", idx - 1);
+      printBarSnapshot("当前最新未收盘 K 线 (lag=0)", idx);
+      lines.push("");
+
+      // ④ 【形态判定与过滤层】
+      lines.push(`④ 【形态判定与过滤层】`);
+      const reqCandle = cfg.requireCandleCross !== undefined ? cfg.requireCandleCross : (cfg.requireCrossing ?? true);
+      const reqMa = cfg.requireMaCross ?? false;
+      const reqAlign = cfg.requireAlignment ?? false;
+      const logicMode = cfg.crossingDivergenceLogic || "AND";
+      const lookbackBars = cfg.lookbackBars ?? 5;
+      const retentionBars = cfg.newModeRetention ?? 9;
+
+      const existingItem = cacheRef.current.get(`${normSym}-FULL`) || cacheRef.current.get(`${safeSym}-FULL`);
+      const hasExistingSignal = existingItem?.groupedResults?.some((r) => r.tf === tf);
+      const effectiveMaxLag = hasExistingSignal ? retentionBars : lookbackBars;
+
+      lines.push(`  - 当前生效规则组合: K线穿越=${reqCandle ? "开" : "关"} | 均线穿越=${reqMa ? "开" : "关"} | 均线发散=${reqAlign ? "开" : "关"} | 组合逻辑=${logicMode}`);
+      lines.push(`  - 回溯/存续窗口: 初扫回溯=${lookbackBars}根 | 信号存续=${retentionBars}根 | 当前生效上限(effectiveMaxLag)=${effectiveMaxLag}根`);
+      lines.push(`  - 严格过滤(strictFiltering): ${cfg.strictFiltering ? `开启 (要求实体>=${cfg.minBodyRatio ?? 60}%, 振幅=${cfg.squeezeThreshold ?? 0.5}%~${cfg.maxAmplitude ?? 50}%, 放量倍数>=${cfg.volMultiplier ?? 1.0}x, 3根最大成交额>=${cfg.strictMinQuoteVolume ?? 100000}U)` : "关闭"}`);
+
+      // 逐根检视最近 lookback 窗口内的已收盘 K 线 (lag = 1 .. Math.min(retentionBars, 8))
+      const inspectWindow = Math.min(Math.max(effectiveMaxLag, 5), 10);
+      lines.push(`  - 最近 ${inspectWindow} 根已收盘 K 线 (lag=1..${inspectWindow}) 逐根闯关详情:`);
+
+      for (let lag = 1; lag <= inspectWindow; lag++) {
+        const cIdx = idx - lag;
+        if (cIdx < 20) break;
+        const b = klines[cIdx];
+        const e10 = ema10Arr[cIdx]!;
+        const e20 = ema20Arr[cIdx]!;
+        const e30 = ema30Arr[cIdx]!;
+        const e40 = ema40Arr[cIdx]!;
+        if (e10 === null || e20 === null || e30 === null || e40 === null) continue;
+
+        const maxE = Math.max(e10, e20, e30, e40);
+        const minE = Math.min(e10, e20, e30, e40);
+        const isCandleCrossAll = b.high >= maxE && b.low <= minE;
+        const isBullDiv = e10 > e20 && e20 > e30 && e30 > e40;
+        const isBearDiv = e10 < e20 && e20 < e30 && e30 < e40;
+        const isBullBar = b.close > b.open;
+        const isBearBar = b.close < b.open;
+
+        const range = b.high - b.low;
+        const bodyRatio = range > 0 ? (Math.abs(b.close - b.open) / range) * 100 : 0;
+        const amp = b.open > 0 ? (range / b.open) * 100 : 0;
+
+        // 计算 20 根均量与 3 根最大成交额
+        let sumVol20 = 0;
+        for (let v = cIdx - 20; v < cIdx; v++) sumVol20 += volumes[v] || 0;
+        const avgVol20 = sumVol20 / 20;
+        const volRatio = avgVol20 > 0 ? b.volume / avgVol20 : 1;
+
+        const volWin = cfg.strictVolWindow ?? 3;
+        let maxQuoteVol3 = 0;
+        for (let w = Math.max(0, cIdx - volWin + 1); w <= cIdx; w++) {
+          const qv = (volumes[w] || 0) * (closes[w] || 0);
+          if (qv > maxQuoteVol3) maxQuoteVol3 = qv;
+        }
+
+        const strictFails: string[] = [];
+        if (cfg.strictFiltering) {
+          if (bodyRatio < (cfg.minBodyRatio ?? 60)) {
+            strictFails.push(`实体占比不足(${bodyRatio.toFixed(1)}% < ${cfg.minBodyRatio ?? 60}%)`);
+          }
+          if (amp < (cfg.squeezeThreshold ?? 0.5) || amp > (cfg.maxAmplitude ?? 50)) {
+            strictFails.push(`振幅超界(${amp.toFixed(2)}% 不在 ${cfg.squeezeThreshold ?? 0.5}%~${cfg.maxAmplitude ?? 50}%)`);
+          }
+          if (maxQuoteVol3 < (cfg.strictMinQuoteVolume ?? 100000)) {
+            strictFails.push(`近${volWin}根最大成交额不足(${maxQuoteVol3.toFixed(0)}U < ${cfg.strictMinQuoteVolume ?? 100000}U)`);
+          }
+          if (volRatio < (cfg.volMultiplier ?? 1.0)) {
+            strictFails.push(`单根量比(${volRatio.toFixed(2)}x < ${cfg.volMultiplier ?? 1.0}x，需依赖连续增量才可放行)`);
+          }
+        }
+
+        lines.push(
+          `    • [lag=${lag} | ${fmtTime(b.time)}]: ${isBullBar ? "阳" : isBearBar ? "阴" : "平"} | K穿四线=${isCandleCrossAll ? "✅是" : "否"} | 发散=${isBullDiv ? "✅多头发散" : isBearDiv ? "✅空头发散" : "否"} | 实体=${bodyRatio.toFixed(1)}% | 量比=${volRatio.toFixed(2)}x | 3K最大额=${maxQuoteVol3.toFixed(0)}U${strictFails.length > 0 ? ` | ⚠️ 严苛校验提示: ${strictFails.join("; ")}` : " | ✅ 严苛指标达标"}`
+        );
+      }
+
+      // 调用正式引擎 analyzeList2Crossing 获取真实判定输出
+      const rawEngineResults = analyzeList2Crossing(
+        safeSym,
+        tf,
+        closes,
+        highs,
+        lows,
+        opens,
+        volumes,
+        times,
+        cfg,
+        effectiveMaxLag
+      );
+
+      if (rawEngineResults.length > 0) {
+        lines.push(`  ✅ [形态引擎 analyzeList2Crossing 判定通过]: 共捕获 ${rawEngineResults.length} 个有效信号:`);
+        rawEngineResults.forEach((sig, sIdx) => {
+          const sigTime = sig.crossingTimes && sig.crossingTimes.length > 0 ? Math.max(...sig.crossingTimes) : (sig.signalTime ?? 0);
+          lines.push(
+            `    #${sIdx + 1}: 方向=${sig.direction} | lag=${sig.lag}根 | 信号时间=${fmtTime(sigTime)} | K线穿越=${!!sig.isCandleCrossed} | 均线穿越=${!!sig.isMaCrossed} | 均线发散=${!!sig.isAligned} | 折叠等待=${!!sig.isPreWaitEma30}`
+          );
+        });
+      } else {
+        // 如果放宽 strictFiltering 再测一次，精准定位是否被 strictFiltering 拦截
+        const relaxedResults = cfg.strictFiltering
+          ? analyzeList2Crossing(
+              safeSym,
+              tf,
+              closes,
+              highs,
+              lows,
+              opens,
+              volumes,
+              times,
+              { ...cfg, strictFiltering: false, minBodyRatio: 0 },
+              effectiveMaxLag
+            )
+          : [];
+        // 如果放宽 effectiveMaxLag 到 retentionBars 再测一次，精准定位是否被初扫回溯根数拦截
+        const widerLagResults =
+          effectiveMaxLag < retentionBars
+            ? analyzeList2Crossing(safeSym, tf, closes, highs, lows, opens, volumes, times, cfg, retentionBars)
+            : [];
+
+        if (relaxedResults.length > 0) {
+          lines.push(
+            `  ❌ [形态已命中，但被 strictFiltering (严苛过滤) 拦截！]: 关闭 strictFiltering 后可命中 [${relaxedResults[0].direction} lag=${relaxedResults[0].lag}]。请对照上方 lag=${relaxedResults[0].lag} 的【实体占比 / 3K最大成交额 / 量比】实际值与阈值！`
+          );
+        } else if (widerLagResults.length > 0) {
+          lines.push(
+            `  ❌ [形态已命中，但被初扫回溯窗口 (lookbackBars=${lookbackBars}) 拦截！]: 信号发生在 lag=${widerLagResults[0].lag} 根前，大于初扫回溯上限 ${effectiveMaxLag} 根。`
+          );
+        } else {
+          lines.push(
+            `  ❌ [形态引擎未命中]: 在最近 ${effectiveMaxLag} 根已收盘 K 线内，未满足当前所选的【${[
+              reqCandle ? "K线穿越" : "",
+              reqMa ? "均线穿越" : "",
+              reqAlign ? "均线发散" : "",
+            ]
+              .filter(Boolean)
+              .join(` ${logicMode} `)}】规则（注意：当前未收盘的 lag=0 实时 K 线需等收线成为 lag=1 后才参与正式信号确立）。`
+          );
+        }
+      }
+      lines.push("");
+
+      // ⑤ 【后置锁定层】
+      lines.push(`⑤ 【后置锁定层 (黑名单 / 偏离锁 / 寿命门禁)】`);
+      if (rawEngineResults.length === 0) {
+        lines.push(`  - 前置形态引擎未产出信号，无需进入后置锁定校验。`);
+      } else {
+        rawEngineResults.forEach((r) => {
+          const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
+          const k1 = `${safeSym}-${r.tf}-${r.direction}`;
+          const k2 = `${normSym}-${r.tf}-${r.direction}`;
+          const tsKey1 = `${k1}-${sigT}`;
+          const tsKey2 = `${k2}-${sigT}`;
+
+          const isExpiredBlacklisted =
+            sigT > 0 &&
+            (expiredList2SignalCacheRef.current.has(tsKey1) ||
+              expiredList2SignalCacheRef.current.has(tsKey2));
+          const lockedT =
+            overDeviatedLockRef.current.get(k2) ??
+            overDeviatedLockRef.current.get(k1);
+          const isOverDeviatedLocked = lockedT !== undefined && sigT > 0 && sigT <= lockedT;
+
+          const rtLag = sigT > 0 && tfMinutes > 0 ? (now - sigT) / (tfMinutes * 60 * 1000) : (r.lag || 0);
+          const effLag = Math.max(r.lag || 0, rtLag);
+          const isRetentionExpired = effLag >= retentionBars;
+
+          lines.push(`  - 信号 [${r.direction} | lag=${r.lag} | 时间=${fmtTime(sigT)}]:`);
+          lines.push(`    • expiredList2SignalCacheRef (已淘汰信号缓存): ${isExpiredBlacklisted ? "❌ 已被标记为淘汰/消费" : "✅ 未拦截"}`);
+          lines.push(`    • overDeviatedLockRef (突破偏离过大本轮锁): ${isOverDeviatedLocked ? `❌ 锁定中 (锁时间戳: ${fmtTime(lockedT!)})` : "✅ 未锁定"}`);
+          lines.push(`    • effectiveLag 寿命核验: 实际折算滞后=${effLag.toFixed(2)}根 vs 存续上限=${retentionBars}根 -> ${isRetentionExpired ? "❌ 已超寿命上限" : "✅ 寿命有效"}`);
+        });
+      }
+
+      const finalPass =
+        !!inCandidatesRef &&
+        isTfSelected &&
+        rawEngineResults.length > 0;
+
+      lines.push(`\n====================================================`);
+      lines.push(`🏁 【最终诊断结论】: ${finalPass ? "✅ 该币种在该周期完全满足条件，已可正常入榜列表2！" : "❌ 该币种当前未能入榜列表2，具体拦截节点请查看上方 ❌ 标记项。"}`);
+      lines.push(`====================================================`);
+
+      const reportText = lines.join("\n");
+      console.groupCollapsed(`[List2 漏扫诊断] ${safeSym} [${tf}]`);
+      console.log(reportText);
+      console.groupEnd();
+
+      return { reportText, summaryPass: finalPass };
+    },
+    [strategyId]
+  );
+
+  // 兼容控制台 window.__WATCH_LIST2__ = { symbol: 'SOLUSDT', tf: '5m' } 快捷诊断调用
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      (window as any).__DIAGNOSE_LIST2__ = diagnoseSingleSymbol;
+      if ((window as any).__WATCH_LIST2__?.symbol) {
+        const w = (window as any).__WATCH_LIST2__;
+        diagnoseSingleSymbol(w.symbol, w.tf || "15m");
+      }
+    }
+  }, [diagnoseSingleSymbol]);
+
   return {
     config,
     setConfig,
@@ -2234,5 +2687,6 @@ export const useGrandCrossing = (
     removeItem,
     clearItems,
     removeSignal,
+    diagnoseSingleSymbol,
   };
 };

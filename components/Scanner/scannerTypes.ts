@@ -605,6 +605,7 @@ export interface ScanConfig {
     enableChangeFilter?: boolean;
     customSymbols: string;
     useCustomOnly: boolean;
+    selectionMode?: 'AUTO' | 'FIXED' | 'FOLDED';
     batchSize: number; 
     limit: number;
     scanInterval?: number;

@@ -8,7 +8,7 @@ import { useFinanceMonitorLogic } from './useFinanceMonitorLogic';
 export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({ 
     account, positions, realPrices, isSimulating, 
     onToggleSimulation, onBatchClose, onOpenTradeModal, onResetBalance, networkStatus, isOnline,
-    settings, onOpenScanner
+    settings, onOpenScanner, onUpdateSettings
 }) => {
     const {
         totalPnL,
@@ -26,6 +26,7 @@ export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-5 gap-2 shrink-0 min-h-[74px] h-[76px]">
             <div className="md:col-span-3 h-full">
                 <FinanceStatsPanel 
+                    account={account}
                     availableMarginWithLeverage={availableMarginWithLeverage}
                     walletBalance={walletBalance}
                     calculatedMarginRatio={calculatedMarginRatio}
@@ -48,6 +49,7 @@ export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({
                     onToggleSimulation={onToggleSimulation}
                     settings={settings}
                     onOpenScanner={onOpenScanner}
+                    onUpdateSettings={onUpdateSettings}
                 />
             </div>
         </div>

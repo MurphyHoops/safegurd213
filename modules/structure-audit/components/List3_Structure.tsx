@@ -336,6 +336,7 @@ const List3_Structure: React.FC<Props> = ({
             });
           })}
           defaultTf="15m"
+          executeTradeSafe={executeTradeSafe}
           onClose={() => setShowVisualizer(false)}
         />
       )}

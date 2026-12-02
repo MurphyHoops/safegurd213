@@ -14,4 +14,5 @@ export interface FinanceMonitorProps {
     isOnline: boolean;
     settings: AppSettings;
     onOpenScanner?: () => void;
+    onUpdateSettings?: (section: keyof AppSettings, key: string, value: any) => void;
 }

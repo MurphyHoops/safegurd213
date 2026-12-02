@@ -3091,12 +3091,14 @@ const ScannerDashboardInner: React.FC<
     const prevPosMap = new Map(prevPositionsRef.current.map(p => [normalizeSymbol(p.symbol), p]));
     const currentPosMap = new Map(filteredPositions.map(p => [normalizeSymbol(p.symbol), p]));
     let changed = false;
+    const closedRoundSymbols: string[] = [];
 
     prevPosMap.forEach((pos, sym) => {
       if (!currentPosMap.has(sym)) {
         list1OpenedSymbolsRef.current.add(sym);
         list1ClosedSymbolsRef.current.add(sym);
         list1ClosedTimeRef.current[sym] = Date.now();
+        closedRoundSymbols.push(pos.symbol || sym);
         changed = true;
       }
     });
@@ -3113,6 +3115,10 @@ const ScannerDashboardInner: React.FC<
     if (changed) {
       persistList1OpenedSet(list1OpenedSymbolsRef.current);
       persistList1ClosedTimes(list1ClosedTimeRef.current);
+    }
+
+    if (closedRoundSymbols.length > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('SAVIOR_POSITION_ROUND_CLOSED', { detail: { symbols: closedRoundSymbols } }));
     }
 
     prevPositionsRef.current = filteredPositions;
@@ -3609,6 +3615,25 @@ const ScannerDashboardInner: React.FC<
     ],
   );
 
+  const [isScoutMinimized, setIsScoutMinimized] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("SCOUT_MODAL_MINIMIZED") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const handleScoutMinChange = (e: Event) => {
+      const custom = e as CustomEvent<{ minimized: boolean }>;
+      if (custom.detail && typeof custom.detail.minimized === "boolean") {
+        setIsScoutMinimized(custom.detail.minimized);
+      }
+    };
+    window.addEventListener("SCOUT_MINIMIZED_CHANGE", handleScoutMinChange);
+    return () => window.removeEventListener("SCOUT_MINIMIZED_CHANGE", handleScoutMinChange);
+  }, []);
+
   const prevIsVisibleRef = useRef(isVisible);
   useEffect(() => {
     if (isVisible && !prevIsVisibleRef.current) {
@@ -3627,7 +3652,9 @@ const ScannerDashboardInner: React.FC<
       {/* Minimized View */}
       {isVisible && isMinimized && (
         <div
-          className="fixed bottom-6 right-6 transition-opacity duration-300 opacity-100 pointer-events-auto"
+          className={`fixed bottom-6 ${
+            isScoutMinimized ? "right-[212px]" : "right-6"
+          } transition-all duration-300 opacity-100 pointer-events-auto`}
           style={{ zIndex: 100 }}
           onClick={() => setIsMinimized(false)}
         >
@@ -3819,6 +3846,7 @@ const ScannerDashboardInner: React.FC<
                   list3Results={list3Results}
                   list3Config={list3Config}
                   currentPrices={currentPrices}
+                  executeTradeSafe={executeTradeSafe}
                 />
               </ErrorBoundary>
             </div>
@@ -3859,6 +3887,7 @@ const ScannerDashboardInner: React.FC<
                     }}
                     strategyId={selectedStrategyId}
                     activePositions={filteredPositions || currentPositions}
+                    executeTradeSafe={executeTradeSafe}
                   />
                 )}
               </ErrorBoundary>

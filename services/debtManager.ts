@@ -132,7 +132,8 @@ export class DebtManager {
         symbol: string,
         positions: Position[],
         tradeLogs: TradeLog[],
-        onCalibrateLog?: (msg: string) => void
+        onCalibrateLog?: (msg: string) => void,
+        hasInFlightAmputation: boolean = false
     ): number {
         const cleanSym = normalizeSymbol(symbol);
         const activePositions = positions.filter(p => normalizeSymbol(p.symbol) === cleanSym);
@@ -180,12 +181,21 @@ export class DebtManager {
         // 🔒 按 orderId / entry_id 严格唯一去重，每笔订单/砍仓流水只计算一次真实的已实现亏损，并将多次砍仓完整累加！
         const seenOrders = new Set<string>();
         let trueTotalLoss = 0;
+        let hasAuthoritativeBinanceLog = false;
+        let hasUnreconciledLocalLog = false;
 
         for (const log of relevantCutLogs) {
-            const uniqueKey = log.binance_order_id ? String(log.binance_order_id) : (log.entry_id || `${log.symbol}_${log.exit_timestamp}`);
+            const rawOrderId = log.binance_order_id ? String(log.binance_order_id).trim() : '';
+            const isRealBinanceOrderId = rawOrderId !== '' && !rawOrderId.startsWith('recon_') && !rawOrderId.startsWith('sim_');
+            const uniqueKey = rawOrderId ? rawOrderId : (log.entry_id || `${log.symbol}_${log.exit_timestamp}`);
             if (uniqueKey && !seenOrders.has(uniqueKey)) {
                 seenOrders.add(uniqueKey);
                 trueTotalLoss += Math.abs(log.profit_usdt || 0);
+                if (isRealBinanceOrderId) {
+                    hasAuthoritativeBinanceLog = true;
+                } else {
+                    hasUnreconciledLocalLog = true;
+                }
             }
         }
 
@@ -198,8 +208,17 @@ export class DebtManager {
         if (trueTotalLoss === 0 && currentOldMax > 0) {
             // 流水尚未完成同步或正在对账中，保全内存中已记录的累计砍仓亏损
             finalLoss = currentOldMax;
+        } else if (trueTotalLoss > 0 && hasAuthoritativeBinanceLog && !hasUnreconciledLocalLog && !hasInFlightAmputation) {
+            // 🔒【双向精确校准铁律】当当前周期存在已关联真实 binance_order_id 的权威砍仓流水且本地无未对账在途砍仓单时，
+            // 直接以币安权威流水汇总值 trueTotalLoss 为准（少记补全、多算回调），彻底消除 3倍+10U 单向锁死导致的预估值虚高残留！
+            if (Math.abs(currentOldMax - trueTotalLoss) > 0.01 && onCalibrateLog) {
+                onCalibrateLog(
+                    `🛡️ [负债账单权威校准] ${cleanSym} 负债已由 ${currentOldMax.toFixed(2)} USDT 精准对齐至币安真实砍仓亏损: ${trueTotalLoss.toFixed(2)} USDT`
+                );
+            }
+            finalLoss = trueTotalLoss;
         } else if (trueTotalLoss > 0 && currentOldMax > trueTotalLoss * 3 + 10) {
-            // 如果旧持仓上的负债值显著成倍高于真实流水去重总和（典型如 1630.76 vs 0.76 的重复记入污染），则纠偏
+            // 兜底防重：如果旧持仓上的负债值显著成倍高于流水去重总和，则强制纠偏
             if (onCalibrateLog) {
                 onCalibrateLog(
                     `🛡️ [负债账单校准] 剔除重复记入污染: ${cleanSym} 负债已从异常值 ${currentOldMax.toFixed(2)} USDT 精准校准为真实砍仓亏损: ${trueTotalLoss.toFixed(2)} USDT (只记入一次)`
@@ -207,7 +226,7 @@ export class DebtManager {
             }
             finalLoss = trueTotalLoss;
         } else {
-            // 正常情况下取流水真实累加值与内存最大值的合理上限，确保每一次砍仓亏损均100%累计
+            // 模拟盘或尚有未完成对账的本地流水时，取流水累加值与内存最大值的上限
             finalLoss = Math.max(trueTotalLoss, currentOldMax);
         }
 

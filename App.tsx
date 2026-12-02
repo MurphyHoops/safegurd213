@@ -22,6 +22,7 @@ import { binanceWs } from './services/binanceWs';
 import { normalizeSymbol, resolvePrice, isMajorCoin, isMemeScaledCoin } from './services/symbolUtils';
 import { priceRegistry } from './services/priceRegistry';
 import { browserKeepAlive } from './services/browserKeepAlive';
+import { positionKlineStore } from './services/positionKlineStore';
 import KlineChartModal from './components/KlineChartModal';
 import { FuseAlertModal, FuseAlertData } from './components/FuseAlertModal';
 import { IpChangeAlertModal, IpChangeAlertData } from './components/IpChangeAlertModal';
@@ -47,6 +48,8 @@ const fetch = binanceFetch;
 import { DEFAULT_SETTINGS } from './config/defaultSettings';
 
 import { deepMerge, loadState, saveState, saveStateDebounced } from './utils/persistence';
+import { copySignalEngine } from './src/copySignal/copySignalEngine';
+import { copySignalStore } from './src/copySignal/copySignalStore';
 
 const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
     if (prev.length !== next.length) return false;
@@ -243,11 +246,12 @@ const AppContent: React.FC = () => {
     
     // Stabilize positions array to prevent infinite loops in effects
     const combinedPositions = React.useMemo(() => {
-        if (settings.system.realTrading) {
+        const isOkxSimActive = !!settings.system.okxSimulated && (settings.system.activeExchange || 'BINANCE') === 'OKX';
+        if (settings.system.realTrading || isOkxSimActive) {
             return positions.filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
         }
         return [...positions, ...backtestPositions].filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
-    }, [settings.system.realTrading, positions, backtestPositions]);
+    }, [settings.system.realTrading, settings.system.okxSimulated, settings.system.activeExchange, positions, backtestPositions]);
 
     // ⚡ 全局持仓 Set 同步供全系统 O(1) 检索
     useEffect(() => {
@@ -507,9 +511,11 @@ const AppContent: React.FC = () => {
                         // 首次运行初始化记忆基准
                         localStorage.setItem(LAST_CONFIRMED_IP_KEY, currentIp);
                     } else if (lastConfirmed !== currentIp) {
-                        // 🔒 业务规则：当系统处于模拟盘运行时（realTrading 为 false），绝对不弹出 IP 变更提示弹窗，直接静默跳过
-                        const isReal = settingsRef.current.system.realTrading;
-                        if (!isReal) {
+                        // 🔒 业务规则：当系统处于模拟盘运行时（realTrading 为 false），或主平台处于欧易（OKX 实盘/模拟盘）时，自动屏蔽币安 IP 变化告警弹窗
+                        const sys = settingsRef.current.system;
+                        const isReal = sys.realTrading;
+                        const isOkxBypass = (sys.activeExchange || 'BINANCE') === 'OKX';
+                        if (!isReal || isOkxBypass) {
                             return;
                         }
 
@@ -549,6 +555,10 @@ const AppContent: React.FC = () => {
 
         // 监听全局币安 API -2015 错误事件（如有即时捕获透传）
         const handleIpEvent = (e: any) => {
+            const sys = settingsRef.current.system;
+            if (!sys.realTrading || (sys.activeExchange || 'BINANCE') === 'OKX') {
+                return;
+            }
             if (e.detail?.newIp) {
                 const newIp = String(e.detail.newIp).trim();
                 const currentConfirmed = localStorage.getItem(LAST_CONFIRMED_IP_KEY) || '';
@@ -651,8 +661,169 @@ const AppContent: React.FC = () => {
                 return;
             }
             const isReal = settingsRef.current.system.realTrading;
+            const activeExchange: 'BINANCE' | 'OKX' = settingsRef.current.system.activeExchange || 'BINANCE';
+            const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+            const isOkxRoute = activeExchange === 'OKX' && (isReal || isOkxSimulated);
+            const isBinanceRoute = activeExchange === 'BINANCE' && isReal;
 
-            if (isReal) {
+            if (isOkxRoute) {
+                const okxApiKey = settingsRef.current.system.okxApiKey;
+                const okxApiSecret = settingsRef.current.system.okxApiSecret;
+                const okxPassphrase = settingsRef.current.system.okxPassphrase;
+                if (!okxApiKey || !okxApiSecret || !okxPassphrase) {
+                    alert(`错误: 欧易 (OKX${isOkxSimulated ? '·模拟盘' : ''}) 已激活，但未配置欧易 API Key、Secret Key 或 Passphrase！`);
+                    handleLog("DANGER", "手动开仓失败: 未配置欧易 API 密钥", true);
+                    if (simulatorRef.current) {
+                        simulatorRef.current.addLog("DANGER", "手动开仓失败: 未配置欧易 API 密钥");
+                    }
+                    return;
+                }
+
+                const okxEnvLabel = isOkxSimulated ? '欧易模拟盘' : '欧易实盘';
+                const selectedLev = leverage || settingsRef.current.system.defaultLeverage || 20;
+                const estCostUsdt = Number(amountUsdt || (qty * (customPrice || priceBufferRef.current[cleanSymbol] || 1)) || 0).toFixed(2);
+                const estQtyStr = qty ? `${qty}` : (amountUsdt && customPrice ? (amountUsdt / customPrice).toFixed(4) : '--');
+                const sendMsg = `[${okxEnvLabel}开仓] 正在向欧易发送手动市价开仓请求: ${cleanSymbol} ${side} | 杠杆: ${selectedLev}x | 数量: ${estQtyStr} (约 ${estCostUsdt} USDT)`;
+                handleLog("INFO", sendMsg, true);
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog("INFO", sendMsg);
+                }
+
+                try {
+                    const reqBody: any = {
+                        apiKey: okxApiKey,
+                        apiSecret: okxApiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side,
+                        action: "OPEN",
+                        leverage: selectedLev,
+                    };
+                    if (amountUsdt) {
+                        reqBody.amountUsdt = amountUsdt;
+                    } else {
+                        reqBody.quantity = qty;
+                    }
+
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 12000);
+                    const response = await fetch("/api/okx/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(reqBody),
+                        signal: controller.signal
+                    });
+                    clearTimeout(timeoutId);
+
+                    const resData = await response.json();
+                    if (response.ok && resData.success) {
+                        const finalPrice = resData.price || customPrice || priceBufferRef.current[cleanSymbol] || 0;
+                        const finalQty = Number(resData.qty || qty || ((amountUsdt || 0) / (finalPrice || 1)) || 0);
+                        const finalCost = Number(amountUsdt || (finalQty * finalPrice) || 0);
+                        const successMsg = `⚡ [${okxEnvLabel}] 手动开仓成功: ${cleanSymbol} ${side} | 数量: ${finalQty.toFixed(4)} (约 ${finalCost.toFixed(2)} USDT) | 开仓均价: ${Number(finalPrice).toFixed(4)} | ID: ${resData.orderId}`;
+                        handleLog("SUCCESS", successMsg, true);
+                        if (simulatorRef.current) {
+                            if (resData.orderId) {
+                                simulatorRef.current.registerExecutedOrderId(resData.orderId);
+                            }
+                            simulatorRef.current.addLog("SUCCESS", successMsg);
+                        }
+                        audioService.speak("欧易开仓执行成功");
+
+                        if (simulatorRef.current) {
+                            const finalLev = resData.leverage || selectedLev;
+                            const entryId = resData.orderId ? `okx_${cleanSymbol}_${side}_${resData.orderId}` : `okx_manual_${cleanSymbol}_${side}_${Date.now()}`;
+                            const manualLogItem: TradeLog = {
+                                symbol: cleanSymbol,
+                                entry_id: entryId,
+                                binance_order_id: resData.orderId ? String(resData.orderId) : undefined,
+                                status: 'OPEN',
+                                is_hedge: false,
+                                entry_timestamp: Date.now(),
+                                direction: side,
+                                cost_usdt: finalCost,
+                                entry_price: finalPrice,
+                                current_amount: finalQty,
+                                events: [{
+                                    timestamp: Date.now(),
+                                    action: `${okxEnvLabel}主仓开仓`,
+                                    price: finalPrice,
+                                    amount: finalQty,
+                                    reason: '手动欧易开仓'
+                                }]
+                            };
+
+                            const newOkxPos: Position = {
+                                symbol: cleanSymbol,
+                                side,
+                                amount: finalQty,
+                                entryPrice: finalPrice,
+                                markPrice: finalPrice,
+                                liquidationPrice: 0,
+                                unrealizedPnL: 0,
+                                unrealizedPnLPercentage: 0,
+                                entryId,
+                                entryTime: Date.now(),
+                                leverage: finalLev,
+                                isManual: true,
+                                isHedged: false,
+                                reopenCount: 0,
+                                exchange: 'OKX'
+                            };
+
+                            const curPositions = simulatorRef.current.getPositions();
+                            const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === 'OKX');
+                            let nextPositions: Position[];
+                            if (existingIdx >= 0) {
+                                nextPositions = [...curPositions];
+                                nextPositions[existingIdx] = {
+                                    ...nextPositions[existingIdx],
+                                    amount: nextPositions[existingIdx].amount + finalQty,
+                                    entryPrice: finalPrice,
+                                    markPrice: finalPrice,
+                                    exchange: 'OKX'
+                                };
+                            } else {
+                                nextPositions = [newOkxPos, ...curPositions];
+                            }
+
+                            simulatorRef.current.tradeLogs.unshift(manualLogItem);
+                            simulatorRef.current.setPositions(nextPositions);
+                            setPositions(nextPositions);
+                            positionsRef.current = nextPositions;
+                            setBinanceRealPositions(nextPositions);
+                            setTradeLogs(prev => [manualLogItem, ...prev]);
+                            simulatorRef.current.emitUpdate(true);
+
+                            saveState(isReal ? 'SAVIOR_POSITIONS_LIVE' : 'SAVIOR_POSITIONS_SIM', nextPositions);
+                            saveState('SAVIOR_POSITIONS', nextPositions);
+                            saveState(isReal ? 'SAVIOR_TRADELOGS_LIVE' : 'SAVIOR_TRADELOGS_SIM', simulatorRef.current.tradeLogs, 800);
+                            saveState('SAVIOR_TRADELOGS', simulatorRef.current.tradeLogs, 800);
+                        }
+
+                        if (typeof (window as any).triggerOkxSync === "function") {
+                            (window as any).triggerOkxSync(true);
+                        }
+                    } else {
+                        const errMsg = resData?.error || "未知欧易错误";
+                        const failMsg = `⚡ [${okxEnvLabel}] 手动开仓失败: ${errMsg}`;
+                        handleLog("DANGER", failMsg, true);
+                        if (simulatorRef.current) {
+                            simulatorRef.current.addLog("DANGER", failMsg);
+                        }
+                        alert(`${okxEnvLabel}开仓失败:\n${errMsg}`);
+                        audioService.speak("欧易开仓失败");
+                    }
+                } catch (e: any) {
+                    const netErrMsg = `⚡ [${okxEnvLabel}] 手动开仓网络异常: ${e.message || e}`;
+                    handleLog("DANGER", netErrMsg, true);
+                    if (simulatorRef.current) {
+                        simulatorRef.current.addLog("DANGER", netErrMsg);
+                    }
+                    alert(`${okxEnvLabel}开仓网络异常:\n${e.message || e}`);
+                }
+            } else if (isBinanceRoute) {
                 if (isIpUnconfirmed) {
                     alert(`⚠️ 实盘下单拦截: 当前服务器出口 IP [${currentServerIp}] 未在币安 API 白名单中确认加白！禁止发送真实资金订单。请先配置 IP 白名单。`);
                     handleLog("DANGER", `⚠️ 实盘下单失败: 出口 IP [${currentServerIp}] 未确认加白`, true);
@@ -761,11 +932,12 @@ const AppContent: React.FC = () => {
                                 leverage: finalLev,
                                 isManual: true,
                                 isHedged: false,
-                                reopenCount: 0
+                                reopenCount: 0,
+                                exchange: 'BINANCE'
                             };
 
                             const curPositions = simulatorRef.current.getPositions();
-                            const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side);
+                            const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === 'BINANCE');
                             let nextPositions: Position[];
                             if (existingIdx >= 0) {
                                 nextPositions = [...curPositions];
@@ -1602,11 +1774,17 @@ const AppContent: React.FC = () => {
             // PERFORMANCE: Guard state updates by checking for material changes
             // This prevents "depth exceeded" issues if updates are rapid
             setAccount(prev => {
-                if (settingsRef.current.system.realTrading) {
+                const sys = settingsRef.current.system;
+                const activeEx = sys.activeExchange || 'BINANCE';
+                const isOkxSimWithSyncedBalance = activeEx === 'OKX' && !!sys.okxSimulated && typeof prev.okxRealBalance === 'number';
+                if (sys.realTrading || isOkxSimWithSyncedBalance) {
                     const realPositions = activePositionsRef.current;
                     const totalUnrealizedPnL = realPositions.reduce((sum, p) => sum + (p.unrealizedPnL || 0), 0);
-                    const realBalance = prev.binanceRealBalance || prev.marginBalance || 0;
-                    const totalBalance = realBalance + totalUnrealizedPnL;
+                    const realBalance = activeEx === 'OKX'
+                        ? (typeof prev.okxRealBalance === 'number' ? prev.okxRealBalance : (prev.marginBalance || 0))
+                        : (typeof prev.binanceRealBalance === 'number' ? prev.binanceRealBalance : (prev.marginBalance || 0));
+                    // 欧易统一账户 okxRealBalance (eq) 已包含未实现盈亏，严禁再次累加 totalUnrealizedPnL
+                    const totalBalance = activeEx === 'OKX' ? realBalance : (realBalance + totalUnrealizedPnL);
                     const maintMargin = realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0);
                     const marginRatio = realBalance > 0 ? (maintMargin / realBalance * 100) : 0;
                     
@@ -1625,7 +1803,7 @@ const AppContent: React.FC = () => {
                         totalBalance,
                         unrealizedPnL: totalUnrealizedPnL,
                         marginBalance: realBalance,
-                        binanceRealBalance: realBalance,
+                        ...(activeEx === 'OKX' ? { okxRealBalance: realBalance } : { binanceRealBalance: realBalance }),
                         maintenanceMargin: maintMargin,
                         marginRatio: marginRatio
                     };
@@ -1831,21 +2009,34 @@ const AppContent: React.FC = () => {
                                 window.dispatchEvent(new CustomEvent("BINANCE_TRADE_CONFIRMED", { detail: tradeData }));
                             } catch (e) {}
                             if (simulatorRef.current) {
-                                simulatorRef.current.handleInstantBinanceTrade(tradeData);
-                                setTradeLogs([...simulatorRef.current.tradeLogs]);
-                                tradeLogsRef.current = [...simulatorRef.current.tradeLogs];
-                                setPositions([...simulatorRef.current.getPositions()]);
-                                setBinanceRealPositions([...simulatorRef.current.getPositions()]);
-
-                                // ⚡ 0毫秒立即释放该币种在途锁并唤醒策略引擎
                                 const cleanSym = normalizeSymbol(tradeData.symbol);
+                                const clientOrdId = String(tradeData.clientOrderId || "");
+                                const hasPendingLocalClose =
+                                    pendingClosesRef.current.has(cleanSym) ||
+                                    pendingClosesRef.current.has(`${cleanSym}_LONG`) ||
+                                    pendingClosesRef.current.has(`${cleanSym}_SHORT`) ||
+                                    clientOrdId.startsWith("AMP_") ||
+                                    clientOrdId.startsWith("CLS_");
+
+                                // 🔒 若该推送属于本系统在途砍仓/平仓，仅在已生成砍仓流水后允许 300ms 整单汇总 realizedPnl 对账更新，绝不抢先扣减/删除持仓或提前释放 pendingClosesRef
+                                if (!hasPendingLocalClose || tradeData.isAggregatedOrderPnl) {
+                                    simulatorRef.current.handleInstantBinanceTrade(tradeData);
+                                    setTradeLogs([...simulatorRef.current.tradeLogs]);
+                                    tradeLogsRef.current = [...simulatorRef.current.tradeLogs];
+                                    setPositions([...simulatorRef.current.getPositions()]);
+                                    setBinanceRealPositions([...simulatorRef.current.getPositions()]);
+                                }
+
+                                // ⚡ 0毫秒立即释放开仓/补仓在途锁（平仓/砍仓锁由 handleAutoClose finally 统一释放）
                                 pendingHedgesRef.current.delete(cleanSym);
                                 pendingHedgesRef.current.delete(`${cleanSym}_LONG`);
                                 pendingHedgesRef.current.delete(`${cleanSym}_SHORT`);
                                 inFlightRefillRef.current.delete(`${cleanSym}_LONG`);
                                 inFlightRefillRef.current.delete(`${cleanSym}_SHORT`);
-                                pendingClosesRef.current.delete(`${cleanSym}_LONG`);
-                                pendingClosesRef.current.delete(`${cleanSym}_SHORT`);
+                                if (!hasPendingLocalClose) {
+                                    pendingClosesRef.current.delete(`${cleanSym}_LONG`);
+                                    pendingClosesRef.current.delete(`${cleanSym}_SHORT`);
+                                }
                                 simulatorRef.current.emitUpdate(true);
                             }
                             
@@ -1958,27 +2149,36 @@ const AppContent: React.FC = () => {
                         const balance = data.marginBalance;
                         const realPositions = data.activePositions || [];
                         
+                        const activeEx = settingsRef.current.system.activeExchange || 'BINANCE';
+                        const taggedBinancePositions = realPositions.map((p: any) => ({ ...p, exchange: 'BINANCE' as const }));
                         if (simulatorRef.current) {
-                            simulatorRef.current.updateRealBalance(balance);
+                            if (activeEx === 'BINANCE') {
+                                simulatorRef.current.updateRealBalance(balance);
+                            }
                         }
                         
                         setAccount(prev => ({
                             ...prev,
                             binanceRealBalance: balance,
-                            marginBalance: balance,
-                            totalBalance: balance,
-                            maintenanceMargin: realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0),
-                            marginRatio: realPositions.length > 0 ? (realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) / balance * 100) : 0
+                            ...(activeEx === 'BINANCE' ? {
+                                marginBalance: balance,
+                                totalBalance: balance,
+                                maintenanceMargin: realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0),
+                                marginRatio: realPositions.length > 0 ? (realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) / balance * 100) : 0
+                            } : {})
                         }));
                         
                         if (simulatorRef.current) {
-                            simulatorRef.current.setPositions(realPositions);
+                            const preservedOkxPositions = simulatorRef.current.getPositions().filter(
+                                p => p && p.exchange === 'OKX' && !p.isBeingClosed && !p.isAmputatedToZero && (p.amount || 0) > 0.0001
+                            );
+                            simulatorRef.current.setPositions([...taggedBinancePositions, ...preservedOkxPositions]);
                             const enrichedPositions = simulatorRef.current.getPositions();
                             setBinanceRealPositions(enrichedPositions);
                             setPositions(enrichedPositions);
                         } else {
-                            setBinanceRealPositions(realPositions);
-                            setPositions(realPositions);
+                            setBinanceRealPositions(taggedBinancePositions);
+                            setPositions(taggedBinancePositions);
                         }
 
                         // --- 🔒 REAL TRADES RECONCILIATION FROM BINANCE (userTrades) ---
@@ -2237,6 +2437,129 @@ const AppContent: React.FC = () => {
         };
     }, [settings.system.realTrading, settings.system.binanceApiKey, settings.system.binanceApiSecret]);
 
+    // --- GLOBAL OKX BACKGROUND SYNC ---
+    // Polls OKX SWAP account balance and positions when OKX keys are configured and realTrading or okxSimulated is active.
+    useEffect(() => {
+        const okxApiKey = settings.system.okxApiKey;
+        const okxApiSecret = settings.system.okxApiSecret;
+        const okxPassphrase = settings.system.okxPassphrase;
+        const isReal = settings.system.realTrading;
+        const isOkxSimulated = !!settings.system.okxSimulated;
+
+        if ((!isReal && !isOkxSimulated) || !okxApiKey || !okxApiSecret || !okxPassphrase) {
+            return;
+        }
+
+        let isSyncingOkx = false;
+
+        const fetchOkxState = async () => {
+            if (isSyncingOkx) return;
+            isSyncingOkx = true;
+            try {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 10000);
+                const resp = await fetch("/api/okx/account", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey: okxApiKey,
+                        apiSecret: okxApiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated
+                    }),
+                    signal: controller.signal
+                });
+                clearTimeout(timeout);
+                if (!resp.ok) return;
+                const data = await resp.json().catch(() => null);
+                if (!data || !data.success) return;
+
+                const okxBalance = typeof data.marginBalance === 'number' ? data.marginBalance : 0;
+                const okxAvailable = typeof data.availableBalance === 'number' ? data.availableBalance : okxBalance;
+                const activeEx = settingsRef.current.system.activeExchange || 'BINANCE';
+                const taggedOkxPositions: Position[] = (Array.isArray(data.activePositions) ? data.activePositions : []).map((p: any) => ({
+                    ...p,
+                    exchange: 'OKX' as const
+                }));
+                const okxMaintMargin = taggedOkxPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0);
+
+                if ((activeEx === 'OKX' || !settingsRef.current.system.binanceApiKey) && simulatorRef.current && Number.isFinite(okxBalance)) {
+                    simulatorRef.current.updateRealBalance(okxBalance);
+                }
+                setAccount(prev => ({
+                    ...prev,
+                    okxRealBalance: okxBalance,
+                    okxAvailableBalance: okxAvailable,
+                    ...((activeEx === 'OKX' || !settingsRef.current.system.binanceApiKey) ? {
+                        marginBalance: okxBalance,
+                        totalBalance: okxBalance,
+                        maintenanceMargin: okxMaintMargin,
+                        marginRatio: okxBalance > 0 && taggedOkxPositions.length > 0 ? (okxMaintMargin / okxBalance * 100) : 0
+                    } : {})
+                }));
+
+                if (simulatorRef.current) {
+                    const currentAll = simulatorRef.current.getPositions();
+                    const nonOkxPositions = currentAll.filter(p => p && p.exchange !== 'OKX');
+                    // 过滤掉刚平仓在途的 OKX 仓位，避免短暂回闪；同时保留刚开仓 < 8 秒且交易所尚未同步返回的 OKX 仓位
+                    const now = Date.now();
+                    const filteredOkx = taggedOkxPositions.filter(op => {
+                        const cleanSym = normalizeSymbol(op.symbol);
+                        const lk = `${cleanSym}_${op.side}`;
+                        const closedTs = recentlyClosedPositionsRef.current.get(lk) || recentlyClosedPositionsRef.current.get(cleanSym) || 0;
+                        return !(pendingClosesRef.current.has(lk) || (closedTs > 0 && now - closedTs < 8000));
+                    });
+                    const recentLocalOkx = currentAll.filter(p => {
+                        if (!p || p.exchange !== 'OKX' || p.isBeingClosed || (p.amount || 0) <= 0.0001) return false;
+                        const cleanSym = normalizeSymbol(p.symbol);
+                        const alreadyInApi = filteredOkx.some(op => normalizeSymbol(op.symbol) === cleanSym && op.side === p.side);
+                        if (alreadyInApi) return false;
+                        const lastOpen = recentlyOpenedPositionsRef.current.get(`OKX_${cleanSym}`) || 0;
+                        return now - lastOpen < 8000;
+                    });
+                    const merged = [...nonOkxPositions, ...filteredOkx, ...recentLocalOkx];
+                    simulatorRef.current.setPositions(merged);
+                    const enriched = simulatorRef.current.getPositions();
+                    setBinanceRealPositions(enriched);
+                    setPositions(enriched);
+                }
+            } catch (_) {
+                // Silent background catch for OKX polling
+            } finally {
+                isSyncingOkx = false;
+            }
+        };
+
+        let okxSyncTimer: any = null;
+        (window as any).triggerOkxSync = (immediate = false) => {
+            if (okxSyncTimer) clearTimeout(okxSyncTimer);
+            okxSyncTimer = setTimeout(() => {
+                fetchOkxState();
+            }, immediate ? 400 : 1200);
+        };
+
+        const initTimer = setTimeout(() => {
+            fetchOkxState();
+        }, 500);
+        const interval = setInterval(() => {
+            fetchOkxState();
+        }, 20000);
+
+        return () => {
+            clearTimeout(initTimer);
+            clearInterval(interval);
+            if (okxSyncTimer) clearTimeout(okxSyncTimer);
+            delete (window as any).triggerOkxSync;
+        };
+    }, [
+        settings.system.realTrading,
+        settings.system.okxSimulated,
+        settings.system.okxApiKey,
+        settings.system.okxApiSecret,
+        settings.system.okxPassphrase,
+        settings.system.activeExchange
+    ]);
+
     // 🔒【全账户定时自动对账引擎（默认1小时可调）】
     useEffect(() => {
         const isReal = settings.system.realTrading;
@@ -2265,8 +2588,9 @@ const AppContent: React.FC = () => {
         if (section === 'system' && key === 'realTrading') {
             const nextRealTrading = !!value;
             const prevRealTrading = settings.system.realTrading;
+            const isOkxMode = (settings.system.activeExchange || 'BINANCE') === 'OKX';
 
-            if (nextRealTrading && isIpUnconfirmed) {
+            if (nextRealTrading && isIpUnconfirmed && !isOkxMode) {
                 alert(`⚠️ 实盘开启拦截: 检测到当前服务器出口 IP [${currentServerIp}] 未在币安 API 白名单中确认加白 (原 IP: ${lastConfirmedIp || '未确认'})。\n\n模拟运行不受任何限制可正常运行；为了保障真实资金安全，禁止在 IP 未加白时开启实盘。请先更新 IP 白名单或确认最新 IP！`);
                 handleLog('DANGER', `⚠️ 阻止开启实盘: 当前出口 IP [${currentServerIp}] 未在币安白名单中确认加白！`, true);
                 setIpChangeAlertData({
@@ -2327,6 +2651,47 @@ const AppContent: React.FC = () => {
             }
         }
 
+        if (section === 'system' && (key === 'activeExchange' || key === 'okxSimulated')) {
+            const nextActiveExchange: 'BINANCE' | 'OKX' = key === 'activeExchange'
+                ? (value === 'OKX' ? 'OKX' : 'BINANCE')
+                : (settings.system.activeExchange || 'BINANCE');
+            const nextOkxSimulated = key === 'okxSimulated' ? !!value : !!settings.system.okxSimulated;
+
+            if (nextActiveExchange === 'OKX') {
+                setIpChangeAlertData(null);
+            }
+
+            if (key === 'activeExchange') {
+                setAccount(prev => {
+                    const cachedTarget = nextActiveExchange === 'OKX' ? prev.okxRealBalance : prev.binanceRealBalance;
+                    if (typeof cachedTarget === 'number' && !Number.isNaN(cachedTarget)) {
+                        if (simulatorRef.current) {
+                            simulatorRef.current.updateRealBalance(cachedTarget);
+                        }
+                        return {
+                            ...prev,
+                            marginBalance: cachedTarget,
+                            totalBalance: cachedTarget
+                        };
+                    }
+                    return prev;
+                });
+
+                const exLabel = nextActiveExchange === 'OKX'
+                    ? (nextOkxSimulated ? '欧易 OKX（模拟盘）' : '欧易 OKX')
+                    : '币安 Binance';
+                handleLog('SUCCESS', `🔄 已全局切换主交易平台为【${exLabel}】`);
+
+                setTimeout(() => {
+                    if (nextActiveExchange === 'OKX' && typeof (window as any).triggerOkxSync === 'function') {
+                        (window as any).triggerOkxSync(true);
+                    } else if (nextActiveExchange === 'BINANCE' && typeof (window as any).triggerApiSync === 'function') {
+                        (window as any).triggerApiSync(true);
+                    }
+                }, 100);
+            }
+        }
+
         setSettings(prev => ({
             ...prev,
             [section]: {
@@ -2336,14 +2701,17 @@ const AppContent: React.FC = () => {
         }));
     };
 
-    const handleOpenPosition = useCallback(async (symbol: string, side: PositionSide, amount: number, price: number, signalTf?: string, signalCandle?: any, entryEmas?: any, extraProps?: Partial<Position>) => {
+    const handleOpenPosition = useCallback(async (symbol: string, side: PositionSide, amount: number, price: number, signalTf?: string, signalCandle?: any, entryEmas?: any, extraProps?: Partial<Position> & { targetExchange?: 'BINANCE' | 'OKX' }): Promise<boolean> => {
         const cleanSymbol = normalizeSymbol(symbol);
+        const { targetExchange: explicitTargetExchange, ...cleanExtraProps } = extraProps || {};
+        const resolvedExchange: 'BINANCE' | 'OKX' = explicitTargetExchange || cleanExtraProps?.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const openLockKey = `${resolvedExchange}_${cleanSymbol}`;
         const blacklist = settingsRef.current.system.symbolBlacklist || [];
         if (blacklist.includes(cleanSymbol)) {
             if (simulatorRef.current) {
                 simulatorRef.current.addLog("WARNING", `⚠️ 黑名单拦截: 拒绝开仓 ${cleanSymbol}`);
             }
-            return;
+            return false;
         }
 
         // 🔒 [固定选币独占安全护栏: 当处于固定选币模式时，绝对禁止其它任何地方开仓]
@@ -2371,7 +2739,7 @@ const AppContent: React.FC = () => {
                             simulatorRef.current.addLog("WARNING", `🛡️ [固定选币独占门禁拦截] 当前处于【固定选币】模式，【自动选币】已停止运行。${cleanSymbol} 不在固定监控池中，绝对禁止其它任何地方开仓！`);
                         }
                         console.warn(`[Trade Reject App] Fixed selection exclusive: blocked ${cleanSymbol}, not in customSymbols.`);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -2393,17 +2761,17 @@ const AppContent: React.FC = () => {
                 );
                 if (isSymbolHedged) {
                     simulatorRef.current.addLog("WARNING", `🛡️ [防爆对冲严格锁拦截] ${cleanSymbol} 当前正处于对冲保护状态（未解套/未盈利砍仓），程序严禁自动开仓或补仓！`);
-                    return;
+                    return false;
                 }
             }
 
-            const existing = activePositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol);
+            const existing = activePositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && (p.exchange || 'BINANCE') === resolvedExchange);
             if (existing) {
-                if (extraProps?.isReopened && (existing.isBeingClosed || existing.amount === 0)) {
-                    simulatorRef.current.addLog("INFO", `🔄 [复开安全通道] 检测到 ${cleanSymbol} 存在持仓，但由于是自动复开且原仓位正在平仓/已平仓，允许执行复开。`);
+                if (cleanExtraProps?.isReopened && (existing.isBeingClosed || existing.amount === 0)) {
+                    simulatorRef.current.addLog("INFO", `🔄 [复开安全通道] 检测到 ${cleanSymbol} (${resolvedExchange}) 存在持仓，但由于是自动复开且原仓位正在平仓/已平仓，允许执行复开。`);
                 } else {
-                    simulatorRef.current.addLog("WARNING", `🛡️ [防重复开仓拦截] 实盘/模拟开仓指令被拦截: ${cleanSymbol} 已经存在持仓 (${existing.side}，数量 ${existing.amount.toFixed(4)})，防止重复开仓及对冲异常。`);
-                    return;
+                    simulatorRef.current.addLog("WARNING", `🛡️ [防重复开仓拦截] 实盘/模拟开仓指令被拦截: ${cleanSymbol} (${resolvedExchange}) 已经存在持仓 (${existing.side}，数量 ${existing.amount.toFixed(4)})，防止重复开仓及对冲异常。`);
+                    return false;
                 }
             }
 
@@ -2411,24 +2779,24 @@ const AppContent: React.FC = () => {
             const hasPendingHedge = Array.from(pendingHedgesRef.current.keys()).some(k => k.startsWith(cleanSymbol));
             if (hasPendingHedge) {
                 simulatorRef.current.addLog("WARNING", `🛡️ [防重复开仓拦截] 实盘开仓指令被拦截: ${cleanSymbol} 正在进行自动对冲，禁止此时开立新的标准仓位。`);
-                return;
+                return false;
             }
         }
 
         // 🛡️ [Anti-Double Open: In-Flight Request & Replication Lag Guard]
-        if (pendingOpenPositionsRef.current.has(cleanSymbol) && !extraProps?.isReopened) {
+        if (pendingOpenPositionsRef.current.has(openLockKey) && !cleanExtraProps?.isReopened) {
             if (simulatorRef.current) {
-                simulatorRef.current.addLog("WARNING", `🛡️ [开仓在途拦截] ${cleanSymbol} 当前正有开仓指令在向币安发送处理中，严禁并发重复开仓！`);
+                simulatorRef.current.addLog("WARNING", `🛡️ [开仓在途拦截] ${cleanSymbol} (${resolvedExchange}) 当前正有开仓指令在向交易所发送处理中，严禁并发重复开仓！`);
             }
-            return;
+            return false;
         }
 
-        const lastOpenTime = recentlyOpenedPositionsRef.current.get(cleanSymbol);
-        if (lastOpenTime && Date.now() - lastOpenTime < 10000 && !extraProps?.isReopened) {
+        const lastOpenTime = recentlyOpenedPositionsRef.current.get(openLockKey);
+        if (lastOpenTime && Date.now() - lastOpenTime < 10000 && !cleanExtraProps?.isReopened) {
             if (simulatorRef.current) {
-                simulatorRef.current.addLog("WARNING", `🛡️ [开仓延迟拦截] ${cleanSymbol} 的开仓指令于 ${((Date.now() - lastOpenTime)/1000).toFixed(1)} 秒前执行成功，仍在等待币安持仓同步，拦截本次重复触发。`);
+                simulatorRef.current.addLog("WARNING", `🛡️ [开仓延迟拦截] ${cleanSymbol} (${resolvedExchange}) 的开仓指令于 ${((Date.now() - lastOpenTime)/1000).toFixed(1)} 秒前执行成功，仍在等待持仓同步，拦截本次重复触发。`);
             }
-            return;
+            return false;
         }
 
         const speakOpenPosition = () => {
@@ -2464,28 +2832,26 @@ const AppContent: React.FC = () => {
         };
 
         const isReal = settingsRef.current.system.realTrading;
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const isOkxRoute = resolvedExchange === 'OKX' && (isReal || isOkxSimulated);
+        const isBinanceRoute = resolvedExchange === 'BINANCE' && isReal;
 
-        if (isReal) {
-            if (isIpUnconfirmed) {
+        if (isOkxRoute) {
+            const okxApiKey = settingsRef.current.system.okxApiKey;
+            const okxApiSecret = settingsRef.current.system.okxApiSecret;
+            const okxPassphrase = settingsRef.current.system.okxPassphrase;
+            if (!okxApiKey || !okxApiSecret || !okxPassphrase) {
                 if (simulatorRef.current) {
-                    simulatorRef.current.addLog("DANGER", `自动实盘开仓拦截: 当前出口 IP [${currentServerIp}] 未确认加入币安白名单，拒绝发送实盘指令！`);
+                    simulatorRef.current.addLog("DANGER", `自动开仓拦截: 目标平台为欧易 (OKX${isOkxSimulated ? '·模拟盘' : ''})，但未配置欧易 API Key / Secret / Passphrase`);
                 }
-                return;
-            }
-            const apiKey = settingsRef.current.system.binanceApiKey;
-            const apiSecret = settingsRef.current.system.binanceApiSecret;
-            if (!apiKey || !apiSecret) {
-                if (simulatorRef.current) {
-                    simulatorRef.current.addLog("DANGER", `自动开仓拦截: 账户处于实盘交易模式，但未配置 API 密钥`);
-                }
-                return;
+                return false;
             }
 
-            const isManualOpen = !!(extraProps as any)?.isManual;
+            const isManualOpen = !!(cleanExtraProps as any)?.isManual;
             const signalTag = isManualOpen ? '【手动操作】' : '【自动策略信号】';
-            const stratName = (extraProps as any)?.strategyName || (extraProps as any)?.reason || (isManualOpen ? '用户手动开仓' : '选币扫描策略自动开仓');
-
-            const selectedLeverage = extraProps?.leverage || settingsRef.current.system.defaultLeverage || 20;
+            const stratName = (cleanExtraProps as any)?.strategyName || (cleanExtraProps as any)?.reason || (isManualOpen ? '用户手动开仓' : '选币扫描策略自动开仓');
+            const selectedLeverage = cleanExtraProps?.leverage || settingsRef.current.system.defaultLeverage || 20;
+            const okxEnvLabel = isOkxSimulated ? '欧易模拟盘' : '欧易实盘';
 
             if (simulatorRef.current) {
                 simulatorRef.current.registerPendingRealOpenProps(cleanSymbol, side, {
@@ -2493,14 +2859,197 @@ const AppContent: React.FC = () => {
                     signalCandle,
                     entryEmas,
                     leverage: selectedLeverage,
-                    ...extraProps
+                    ...cleanExtraProps,
+                    exchange: 'OKX'
+                });
+                simulatorRef.current.addLog("INFO", `⚡ [${okxEnvLabel}开仓触发] ${signalTag}|【市价开仓】|【原主仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${selectedLeverage}x | 委托金额: ${amount} USDT | 策略来源: ${stratName}`);
+            }
+
+            pendingOpenPositionsRef.current.add(openLockKey);
+            recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
+
+            try {
+                const fetchPromise = fetch("/api/okx/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey: okxApiKey,
+                        apiSecret: okxApiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side,
+                        action: "OPEN",
+                        amountUsdt: amount,
+                        leverage: selectedLeverage
+                    })
+                });
+                const timeoutPromise = new Promise<never>((_, reject) =>
+                    setTimeout(() => reject(new Error("欧易接口网络响应超时 (25秒)，请检查API或网络连接")), 25000)
+                );
+                const response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
+                const resData = await response.json();
+
+                if (response.ok && resData.success) {
+                    recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
+                    const finalLev = resData.leverage || selectedLeverage || 20;
+                    const tradeTime = Date.now();
+                    const orderId = resData.orderId ? String(resData.orderId) : `okx_open_${tradeTime}`;
+                    const positionEntryId = `okx_${cleanSymbol}_${side}_${orderId}`;
+
+                    if (simulatorRef.current) {
+                        const regPrice = priceRegistry.getPrice(cleanSymbol) || 0;
+                        const fallbackRefPrice = price > 0 ? price : (priceBufferRef.current[cleanSymbol] || realPrices[cleanSymbol] || regPrice || (cleanExtraProps?.entryPrice && cleanExtraProps.entryPrice > 0 ? cleanExtraProps.entryPrice : 0));
+                        const finalPrice = (resData.price && parseFloat(resData.price) > 0) ? parseFloat(resData.price) : (fallbackRefPrice > 0 ? fallbackRefPrice : regPrice);
+                        const finalQty = resData.qty || (amount / (finalPrice || 1));
+
+                        const openReasonText = (cleanExtraProps as any)?.reason || (cleanExtraProps as any)?.triggerReason || '侦察兵/策略欧易开仓成交';
+                        const openSignalDetails = (cleanExtraProps as any)?.signalDetails || (openReasonText ? { reason: openReasonText } : undefined);
+
+                        const openLogItem: TradeLog = {
+                            symbol: cleanSymbol,
+                            entry_id: positionEntryId,
+                            binance_order_id: orderId,
+                            status: 'OPEN',
+                            is_hedge: !!cleanExtraProps?.mainPositionId,
+                            entry_timestamp: tradeTime,
+                            direction: side,
+                            cost_usdt: amount,
+                            entry_price: finalPrice,
+                            timeframe: signalTf || '5m',
+                            exit_reason: openReasonText,
+                            signal_details: openSignalDetails,
+                            events: [{
+                                timestamp: tradeTime,
+                                action: `${okxEnvLabel}开仓下单成功`,
+                                price: finalPrice,
+                                amount: finalQty,
+                                reason: openReasonText
+                            }]
+                        };
+
+                        const autoOkxPos: Position = {
+                            symbol: cleanSymbol,
+                            side,
+                            amount: finalQty,
+                            entryPrice: finalPrice,
+                            markPrice: finalPrice,
+                            liquidationPrice: 0,
+                            unrealizedPnL: 0,
+                            unrealizedPnLPercentage: 0,
+                            entryId: positionEntryId,
+                            entryTime: tradeTime,
+                            isPendingSync: true,
+                            leverage: finalLev,
+                            signalTf,
+                            signalCandle,
+                            entryEmas,
+                            isHedged: !!cleanExtraProps?.mainPositionId,
+                            mainPositionId: cleanExtraProps?.mainPositionId,
+                            strategyId: cleanExtraProps?.strategyId,
+                            reopenCount: cleanExtraProps?.reopenCount || 0,
+                            ...cleanExtraProps,
+                            exchange: 'OKX'
+                        };
+
+                        simulatorRef.current.tradeLogs.unshift(openLogItem);
+                        setTradeLogs([...simulatorRef.current.tradeLogs]);
+                        simulatorRef.current.registerPendingRealOpenProps(cleanSymbol, side, {
+                            signalTf,
+                            signalCandle,
+                            entryEmas,
+                            leverage: finalLev,
+                            ...cleanExtraProps,
+                            exchange: 'OKX'
+                        });
+
+                        const curPositions = simulatorRef.current.getPositions();
+                        const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === 'OKX');
+                        let nextPositions: Position[];
+                        if (existingIdx >= 0) {
+                            nextPositions = [...curPositions];
+                            nextPositions[existingIdx] = {
+                                ...nextPositions[existingIdx],
+                                amount: nextPositions[existingIdx].amount + finalQty,
+                                entryPrice: finalPrice,
+                                markPrice: finalPrice,
+                                exchange: 'OKX'
+                            };
+                        } else {
+                            nextPositions = [autoOkxPos, ...curPositions];
+                        }
+
+                        simulatorRef.current.setPositions(nextPositions);
+                        setPositions(nextPositions);
+                        setBinanceRealPositions(nextPositions);
+                        saveState(isReal ? 'SAVIOR_POSITIONS_LIVE' : 'SAVIOR_POSITIONS_SIM', nextPositions);
+                        saveState('SAVIOR_POSITIONS', nextPositions);
+                        if (resData.orderId) {
+                            simulatorRef.current.registerExecutedOrderId(resData.orderId);
+                        }
+                        const finalCostUsdt = (finalQty * finalPrice).toFixed(2);
+                        simulatorRef.current.addLog("SUCCESS", `⚡ [${okxEnvLabel}确认] ${signalTag}|【市价开仓】|【原主仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${finalLev}x | 成交均价: ${finalPrice} USDT | 成交数量: ${finalQty.toFixed(4)} | 成交金额: ${finalCostUsdt} USDT | 欧易订单号: ${orderId}`);
+                        simulatorRef.current.emitUpdate(true);
+                    }
+                    speakOpenPosition();
+                    if (typeof (window as any).triggerOkxSync === "function") {
+                        (window as any).triggerOkxSync(true);
+                    }
+                    return true;
+                } else {
+                    const errMsg = resData?.error || resData?.message || "未知欧易错误";
+                    if (simulatorRef.current) {
+                        simulatorRef.current.addLog("DANGER", `⚡ [${okxEnvLabel}] 自动开仓失败: ${errMsg}`);
+                    }
+                    audioService.speak("欧易开仓失败");
+                    return false;
+                }
+            } catch (e: any) {
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog("DANGER", `⚡ [${okxEnvLabel}] 自动开仓网络/超时异常: ${e.message || e}`);
+                }
+                audioService.speak("欧易开仓网络异常");
+                return false;
+            } finally {
+                pendingOpenPositionsRef.current.delete(openLockKey);
+            }
+        } else if (isBinanceRoute) {
+            if (isIpUnconfirmed) {
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog("DANGER", `自动实盘开仓拦截: 当前出口 IP [${currentServerIp}] 未确认加入币安白名单，拒绝发送实盘指令！`);
+                }
+                return false;
+            }
+            const apiKey = settingsRef.current.system.binanceApiKey;
+            const apiSecret = settingsRef.current.system.binanceApiSecret;
+            if (!apiKey || !apiSecret) {
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog("DANGER", `自动开仓拦截: 账户处于实盘交易模式，但未配置 API 密钥`);
+                }
+                return false;
+            }
+
+            const isManualOpen = !!(cleanExtraProps as any)?.isManual;
+            const signalTag = isManualOpen ? '【手动操作】' : '【自动策略信号】';
+            const stratName = (cleanExtraProps as any)?.strategyName || (cleanExtraProps as any)?.reason || (isManualOpen ? '用户手动开仓' : '选币扫描策略自动开仓');
+
+            const selectedLeverage = cleanExtraProps?.leverage || settingsRef.current.system.defaultLeverage || 20;
+
+            if (simulatorRef.current) {
+                simulatorRef.current.registerPendingRealOpenProps(cleanSymbol, side, {
+                    signalTf,
+                    signalCandle,
+                    entryEmas,
+                    leverage: selectedLeverage,
+                    ...cleanExtraProps,
+                    exchange: 'BINANCE'
                 });
                 simulatorRef.current.addLog("INFO", `⚡ [实盘开仓触发] ${signalTag}|【市价开仓】|【原主仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${selectedLeverage}x | 委托金额: ${amount} USDT | 策略来源: ${stratName}`);
             }
 
             // 🛡️ [前置打入在途锁与防重冷却锁，杜绝异步等待期并发穿透]
-            pendingOpenPositionsRef.current.add(cleanSymbol);
-            recentlyOpenedPositionsRef.current.set(cleanSymbol, Date.now());
+            pendingOpenPositionsRef.current.add(openLockKey);
+            recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
 
             try {
                 const fetchPromise = fetch("/api/binance/order", {
@@ -2518,8 +3067,8 @@ const AppContent: React.FC = () => {
                         isManual: isManualOpen,
                         isHedge: false,
                         reason: stratName,
-                        isReopened: !!extraProps?.isReopened,
-                        allowExisting: !!extraProps?.isReopened || !!(extraProps as any)?.allowExisting || !!(extraProps as any)?.isRefill
+                        isReopened: !!cleanExtraProps?.isReopened,
+                        allowExisting: !!cleanExtraProps?.isReopened || !!(cleanExtraProps as any)?.allowExisting || !!(cleanExtraProps as any)?.isRefill
                     })
                 });
 
@@ -2530,28 +3079,28 @@ const AppContent: React.FC = () => {
                 const response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
                 const resData = await response.json();
                 if (response.ok && resData.success) {
-                    recentlyOpenedPositionsRef.current.set(cleanSymbol, Date.now());
-                    const finalLev = resData.leverage || extraProps?.leverage || 20;
+                    recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
+                    const finalLev = resData.leverage || cleanExtraProps?.leverage || 20;
                     const tradeTime = Date.now();
                     const orderId = resData.orderId ? String(resData.orderId) : `real_open_${tradeTime}`;
                     const positionEntryId = `real_${cleanSymbol}_${side}_${orderId}`;
                     
                     if (simulatorRef.current) {
                         const regPrice = priceRegistry.getPrice(cleanSymbol) || 0;
-                        const fallbackRefPrice = price > 0 ? price : (priceBufferRef.current[cleanSymbol] || realPrices[cleanSymbol] || regPrice || (extraProps?.entryPrice && extraProps.entryPrice > 0 ? extraProps.entryPrice : 0));
+                        const fallbackRefPrice = price > 0 ? price : (priceBufferRef.current[cleanSymbol] || realPrices[cleanSymbol] || regPrice || (cleanExtraProps?.entryPrice && cleanExtraProps.entryPrice > 0 ? cleanExtraProps.entryPrice : 0));
                         const finalPrice = (resData.price && parseFloat(resData.price) > 0) ? parseFloat(resData.price) : (fallbackRefPrice > 0 ? fallbackRefPrice : regPrice);
                         const finalCost = resData.cumQuote || amount || (resData.qty * finalPrice);
                         const finalQty = resData.qty || (amount / (finalPrice || 1));
 
-                        const openReasonText = (extraProps as any)?.reason || (extraProps as any)?.triggerReason || '列表1批量/立即开仓成交';
-                        const openSignalDetails = (extraProps as any)?.signalDetails || (openReasonText ? { reason: openReasonText } : undefined);
+                        const openReasonText = (cleanExtraProps as any)?.reason || (cleanExtraProps as any)?.triggerReason || '列表1批量/立即开仓成交';
+                        const openSignalDetails = (cleanExtraProps as any)?.signalDetails || (openReasonText ? { reason: openReasonText } : undefined);
 
                         const openLogItem: TradeLog = {
                             symbol: cleanSymbol,
                             entry_id: positionEntryId,
                             binance_order_id: orderId,
                             status: 'OPEN',
-                            is_hedge: !!extraProps?.mainPositionId,
+                            is_hedge: !!cleanExtraProps?.mainPositionId,
                             entry_timestamp: tradeTime,
                             direction: side,
                             cost_usdt: amount,
@@ -2584,11 +3133,12 @@ const AppContent: React.FC = () => {
                             signalTf: signalTf,
                             signalCandle: signalCandle,
                             entryEmas: entryEmas,
-                            isHedged: !!extraProps?.mainPositionId,
-                            mainPositionId: extraProps?.mainPositionId,
-                            strategyId: extraProps?.strategyId,
-                            reopenCount: extraProps?.reopenCount || 0,
-                            ...extraProps
+                            isHedged: !!cleanExtraProps?.mainPositionId,
+                            mainPositionId: cleanExtraProps?.mainPositionId,
+                            strategyId: cleanExtraProps?.strategyId,
+                            reopenCount: cleanExtraProps?.reopenCount || 0,
+                            ...cleanExtraProps,
+                            exchange: 'BINANCE'
                         };
 
                         // 🔒【双通道竞速幂等防重】检查是否已被 WebSocket 极速流抢先记录
@@ -2623,11 +3173,12 @@ const AppContent: React.FC = () => {
                             signalCandle,
                             entryEmas,
                             leverage: finalLev,
-                            ...extraProps
+                            ...cleanExtraProps,
+                            exchange: 'BINANCE'
                         });
 
                         const curPositions = simulatorRef.current.getPositions();
-                        const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side);
+                        const existingIdx = curPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === 'BINANCE');
                         let nextPositions: Position[];
                         if (existingIdx >= 0) {
                             nextPositions = [...curPositions];
@@ -2664,11 +3215,12 @@ const AppContent: React.FC = () => {
                     if (typeof (window as any).triggerApiSync === "function") {
                         (window as any).triggerApiSync(true, cleanSymbol);
                     }
+                    return true;
                 } else if (resData.intercepted) {
                     if (simulatorRef.current) {
                         simulatorRef.current.addLog("WARNING", resData.error || `🛡️ [防重复开仓] 服务端拦截了 ${cleanSymbol} 的重复开仓请求`);
                     }
-                    return;
+                    return false;
                 } else {
                     const errMsg = resData.error || resData.message || "未知交易所错误";
                     const isRateLimited = Boolean(
@@ -2682,7 +3234,7 @@ const AppContent: React.FC = () => {
                     );
                     if (isRateLimited) {
                         // 限频保护期内延长该币开仓冷却 60 秒，严禁触发二次对账请求风暴
-                        recentlyOpenedPositionsRef.current.set(cleanSymbol, Date.now() + 50000);
+                        recentlyOpenedPositionsRef.current.set(openLockKey, Date.now() + 50000);
                         if (simulatorRef.current) {
                             simulatorRef.current.addLog("DANGER", `🚨 [币安实盘限频退避] 自动开仓被限频拦截 (${errMsg})，已暂停该币重复开仓与反查 60 秒！`);
                         }
@@ -2695,6 +3247,7 @@ const AppContent: React.FC = () => {
                         }
                     }
                     audioService.speak("自动开仓失败");
+                    return false;
                 }
             } catch (e: any) {
                 if (simulatorRef.current) {
@@ -2704,12 +3257,13 @@ const AppContent: React.FC = () => {
                     (window as any).triggerApiSync(true, cleanSymbol);
                 }
                 audioService.speak("自动开仓网络异常");
+                return false;
             } finally {
-                pendingOpenPositionsRef.current.delete(cleanSymbol);
+                pendingOpenPositionsRef.current.delete(openLockKey);
             }
         } else {
             if (simulatorRef.current) {
-                simulatorRef.current.openPosition(cleanSymbol, side, amount, price, signalTf, signalCandle, entryEmas, extraProps);
+                simulatorRef.current.openPosition(cleanSymbol, side, amount, price, signalTf, signalCandle, entryEmas, { ...cleanExtraProps, exchange: resolvedExchange });
                 const updatedPositions = [...simulatorRef.current.getPositions()];
                 setPositions(updatedPositions);
                 const isRealMode = settingsRef.current.system.realTrading;
@@ -2718,15 +3272,19 @@ const AppContent: React.FC = () => {
                 saveState('SAVIOR_POSITIONS', updatedPositions);
             }
             speakOpenPosition();
+            return true;
         }
     }, []);
 
     const handleAutoHedge = useCallback(async (position: Position, side: PositionSide, amountUsdt: number, reason: string, exactQty?: number) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
-        const apiKey = settingsRef.current.system.binanceApiKey;
-        const apiSecret = settingsRef.current.system.binanceApiSecret;
-        if (!apiKey || !apiSecret) {
-            console.error("[Auto Hedge] API keys not configured");
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const apiKey = posExchange === 'OKX' ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+        const apiSecret = posExchange === 'OKX' ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+        const okxPassphrase = settingsRef.current.system.okxPassphrase;
+        if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
+            console.error(`[Auto Hedge] ${posExchange} API keys not configured`);
             return;
         }
 
@@ -2859,7 +3417,8 @@ const AppContent: React.FC = () => {
                 triggerReason: reason || '自动防爆对冲',
                 correlationId: position.correlationId,
                 reopenCount: position.reopenCount,
-                leverage: position.leverage || 20
+                leverage: position.leverage || 20,
+                exchange: posExchange
             };
 
             const existingHedgeIdx = simPositions.findIndex(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side);
@@ -2878,24 +3437,41 @@ const AppContent: React.FC = () => {
         let isSuccess = false;
         try {
             // Set up fetch with 20000ms timeout to support backend multi-node fallbacks
-            const fetchPromise = fetch("/api/binance/order", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    apiKey,
-                    apiSecret,
-                    symbol: cleanSymbol,
-                    side: side,
-                    action: "OPEN",
-                    quantity: exactQty,
-                    amountUsdt: exactQty !== undefined ? undefined : amountUsdt,
-                    leverage: position.leverage || 20,
-                    isHedge: true,
-                    isManual: false,
-                    reason: '自动防爆对冲策略开仓',
-                    price: hedgePrice
+            const fetchPromise = posExchange === 'OKX'
+                ? fetch("/api/okx/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side: side,
+                        action: "OPEN",
+                        quantity: exactQty,
+                        amountUsdt: exactQty !== undefined ? undefined : amountUsdt,
+                        leverage: position.leverage || 20
+                    })
                 })
-            });
+                : fetch("/api/binance/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        symbol: cleanSymbol,
+                        side: side,
+                        action: "OPEN",
+                        quantity: exactQty,
+                        amountUsdt: exactQty !== undefined ? undefined : amountUsdt,
+                        leverage: position.leverage || 20,
+                        isHedge: true,
+                        isManual: false,
+                        reason: '自动防爆对冲策略开仓',
+                        price: hedgePrice
+                    })
+                });
 
             const timeoutPromise = new Promise<never>((_, reject) =>
                 setTimeout(() => reject(new Error("Timeout")), 20000)
@@ -2915,7 +3491,8 @@ const AppContent: React.FC = () => {
                     const finalHedgePrice = resData.price || hedgePrice;
                     const finalHedgeQty = Number(resData.qty || estimatedHedgeQty || 0);
                     const finalHedgeUsdt = (finalHedgeQty * finalHedgePrice).toFixed(2);
-                    simulatorRef.current.addLog("SUCCESS", `⚡ [币安实盘确认] 【自动策略信号】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${position.leverage || 20}x | 成交均价: ${finalHedgePrice} USDT | 成交数量: ${finalHedgeQty.toFixed(4)} | 成交金额: ${finalHedgeUsdt} USDT | 币安订单号: ${resData.orderId}`);
+                    const exSuccessTag = posExchange === 'OKX' ? (isOkxSimulated ? '欧易模拟盘确认' : '欧易实盘确认') : '币安实盘确认';
+                    simulatorRef.current.addLog("SUCCESS", `⚡ [${exSuccessTag}] 【自动策略信号】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${position.leverage || 20}x | 成交均价: ${finalHedgePrice} USDT | 成交数量: ${finalHedgeQty.toFixed(4)} | 成交金额: ${finalHedgeUsdt} USDT | 订单号: ${resData.orderId}`);
                     
                     const simPositions = simulatorRef.current.getPositions();
                     const mainPos = simPositions.find(p => p.entryId === position.entryId || (normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side));
@@ -2940,7 +3517,8 @@ const AppContent: React.FC = () => {
                         triggerReason: reason || '自动防爆对冲',
                         correlationId: position.correlationId,
                         reopenCount: position.reopenCount,
-                        leverage: position.leverage || 20
+                        leverage: position.leverage || 20,
+                        exchange: posExchange
                     };
 
                     const finalHedgeCost = finalHedgeQty * finalHedgePrice;
@@ -3017,7 +3595,11 @@ const AppContent: React.FC = () => {
                 const speechText = `${cleanSym}${sideName}方向${isSecondary ? '二次' : ''}对冲已开启`;
                 audioService.speak(speechText, true);
 
-                if (typeof (window as any).triggerApiSync === "function") {
+                if (posExchange === 'OKX') {
+                    if (typeof (window as any).triggerOkxSync === "function") {
+                        (window as any).triggerOkxSync(true);
+                    }
+                } else if (typeof (window as any).triggerApiSync === "function") {
                     (window as any).triggerApiSync(true, cleanSymbol);
                 }
             } else {
@@ -3037,8 +3619,12 @@ const AppContent: React.FC = () => {
                 }
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog("DANGER", `🚨 [对冲响应失败] 自动对冲开仓失败: ${errMsg}${isRateLimited ? ' (触发币安限频，已开启60秒退避保护)' : '，正在启动对账同步...'}`);
-                    if (!isRateLimited && typeof (window as any).triggerApiSync === "function") {
-                        (window as any).triggerApiSync(false, cleanSymbol);
+                    if (!isRateLimited) {
+                        if (posExchange === 'OKX') {
+                            if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(false);
+                        } else if (typeof (window as any).triggerApiSync === "function") {
+                            (window as any).triggerApiSync(false, cleanSymbol);
+                        }
                     }
                     // Reset main position isHedged flag so future ticks/scans can retry after cooldown
                     const simPositions = simulatorRef.current.getPositions();
@@ -3056,7 +3642,9 @@ const AppContent: React.FC = () => {
         } catch (e: any) {
             if (simulatorRef.current) {
                 simulatorRef.current.addLog("DANGER", `🚨 [对冲响应异常] 自动对冲网络异常或未收到响应: ${e.message || e}，正在启动对账同步...`);
-                if (typeof (window as any).triggerApiSync === "function") {
+                if (posExchange === 'OKX') {
+                    if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(true);
+                } else if (typeof (window as any).triggerApiSync === "function") {
                     (window as any).triggerApiSync(true, cleanSymbol);
                 }
                 // Reset main position isHedged flag on network error so future ticks/scans can retry
@@ -3080,15 +3668,19 @@ const AppContent: React.FC = () => {
 
     const handleAutoClose = useCallback(async (position: Position, reason: string, customQty?: number, ratio?: number, isManual = false) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
-        const apiKey = settingsRef.current.system.binanceApiKey;
-        const apiSecret = settingsRef.current.system.binanceApiSecret;
-        if (!apiKey || !apiSecret) {
-            console.error("[Auto Close] API keys not configured");
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const apiKey = posExchange === 'OKX' ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+        const apiSecret = posExchange === 'OKX' ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+        const okxPassphrase = settingsRef.current.system.okxPassphrase;
+        if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
+            console.error(`[Auto Close] ${posExchange} API keys not configured`);
             return;
         }
 
         const lockKey = `${cleanSymbol}_${position.side}`;
-        if (pendingClosesRef.current.has(lockKey)) {
+        const isInFlightAmp = customQty !== undefined && ratio !== undefined && simulatorRef.current?.isInFlightAmputation(cleanSymbol, position.side);
+        if (pendingClosesRef.current.has(lockKey) || isInFlightAmp) {
             if (simulatorRef.current) {
                 simulatorRef.current.addLog("INFO", `⚡ [自动平仓拦截] ${cleanSymbol} 平仓/砍仓正在处理中，拒绝重复提交。`);
             }
@@ -3142,58 +3734,92 @@ const AppContent: React.FC = () => {
             ? `AMP_${cleanSymbol}_${position.side}_${Date.now()}`
             : `CLS_${cleanSymbol}_${position.side}_${Date.now()}`).slice(0, 36);
 
+        if (simulatorRef.current && customQty !== undefined && ratio !== undefined) {
+            simulatorRef.current.registerInFlightAmputation(position, closeQty, ratio, clientOrderId);
+        }
+
         try {
             // Set up fetch with 25000ms timeout to support backend multi-node fallbacks
-            const fetchPromise = fetch("/api/binance/order", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    apiKey,
-                    apiSecret,
-                    symbol: cleanSymbol,
-                    side: position.side,
-                    action: "CLOSE",
-                    quantity: closeQty,
-                    price: position.markPrice || position.entryPrice,
-                    isHedge,
-                    isAmputation: ratio !== undefined,
-                    amputationRatio: ratio,
-                    isManual: isManualOp,
-                    reason: ratio !== undefined ? (isManualOp ? `手动断臂求生减仓 ${ratio}%` : `自动断臂求生减仓 ${ratio}%`) : (isHedge ? '自动对冲平仓/止盈止损' : (isManualOp ? '手动市价平仓' : '自动止盈止损策略平仓')),
-                    clientOrderId
+            const fetchPromise = (posExchange === 'OKX'
+                ? fetch("/api/okx/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side: position.side,
+                        action: "CLOSE",
+                        quantity: closeQty
+                    })
                 })
-            }).then(async res => {
+                : fetch("/api/binance/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        symbol: cleanSymbol,
+                        side: position.side,
+                        action: "CLOSE",
+                        quantity: closeQty,
+                        price: position.markPrice || position.entryPrice,
+                        isHedge,
+                        isAmputation: ratio !== undefined,
+                        amputationRatio: ratio,
+                        isManual: isManualOp,
+                        reason: ratio !== undefined ? (isManualOp ? `手动断臂求生减仓 ${ratio}%` : `自动断臂求生减仓 ${ratio}%`) : (isHedge ? '自动对冲平仓/止盈止损' : (isManualOp ? '手动市价平仓' : '自动止盈止损策略平仓')),
+                        clientOrderId
+                    })
+                })
+            ).then(async res => {
                 const ok = res.ok;
                 const json = await res.json().catch(() => null);
                 return { isFromWs: false, ok, data: json };
             }).catch(err => ({ isFromWs: false, ok: false, data: null, error: err }));
 
-            // ⚡ 双通道毫秒级竞速确认：只要 WebSocket 监听到成交 (通常仅需 20~50ms)，立即抢先完成平仓/砍仓确认！
+            // ⚡ 双通道毫秒级竞速确认：仅在订单终态 FILLED 且成交量完整时抢先完成平仓/砍仓确认，防止分笔 PARTIALLY_FILLED 抢跑！
             let cleanupTradeListener: (() => void) | null = null;
-            const wsFastTrackPromise = new Promise<any>((resolve) => {
-                const onTrade = (e: Event) => {
-                    const trade = (e as CustomEvent).detail;
-                    if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
-                    const isMatchClientOrder = trade.clientOrderId && trade.clientOrderId === clientOrderId;
-                    const isClose = isMatchClientOrder || trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== 0) || (trade.orderStatus === "FILLED");
-                    if (isClose) {
-                        resolve({
-                            isFromWs: true,
-                            ok: true,
-                            data: {
-                                success: true,
-                                orderId: trade.orderId,
-                                price: trade.lastFilledPrice || trade.avgPrice,
-                                realizedPnl: trade.realizedPnl,
+            const wsFastTrackPromise = posExchange === 'BINANCE'
+                ? new Promise<any>((resolve) => {
+                    const onTrade = (e: Event) => {
+                        const trade = (e as CustomEvent).detail;
+                        if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
+                        if (trade.action === "OPEN") return;
+
+                        const expectedOrderSide = position.side === PositionSide.LONG ? 'SELL' : 'BUY';
+                        const isSameDirection = !trade.side || trade.side === expectedOrderSide;
+                        const isMatchClientOrder = Boolean(trade.clientOrderId && trade.clientOrderId === clientOrderId);
+                        const isOrderFilled = trade.orderStatus === "FILLED" || trade.orderStatus === "CLOSED";
+                        const cumQty = Number(trade.cumFilledQty || 0);
+                        const expectedQty = Number(trade.origQty || closeQty || 0);
+                        const isQtyComplete = expectedQty <= 0 || (cumQty > 0 && cumQty >= expectedQty * 0.99);
+                        const isClose = isMatchClientOrder || trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== undefined && trade.realizedPnl !== 0);
+
+                        if (isSameDirection && isClose && isOrderFilled && isQtyComplete) {
+                            resolve({
                                 isFromWs: true,
-                                tradeData: trade
-                            }
-                        });
-                    }
-                };
-                window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-            });
+                                ok: true,
+                                data: {
+                                    success: true,
+                                    orderId: trade.orderId,
+                                    price: trade.avgPrice || trade.lastFilledPrice || trade.price,
+                                    qty: cumQty > 0 ? cumQty : expectedQty,
+                                    // 🔒 币安 ORDER_TRADE_UPDATE 的 o.rp 仅代表单笔分笔成交盈亏，严禁未经全单汇总直接透传覆盖整单亏损
+                                    realizedPnl: trade.isAggregatedOrderPnl ? trade.realizedPnl : 0,
+                                    isAggregatedOrderPnl: Boolean(trade.isAggregatedOrderPnl),
+                                    isFromWs: true,
+                                    tradeData: trade
+                                }
+                            });
+                        }
+                    };
+                    window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                    cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                })
+                : new Promise<any>(() => {});
 
             const timeoutPromise = new Promise<{ isFromWs: false, ok: false, data: null, error: any }>((_, reject) =>
                 setTimeout(() => reject(new Error("Timeout")), 25000)
@@ -3218,28 +3844,46 @@ const AppContent: React.FC = () => {
                     const execClosePrice = resData.price || position.markPrice || position.entryPrice || 0;
                     const execCloseQty = Number(resData.qty || closeQty || 0);
                     const execCloseUsdt = (execCloseQty * execClosePrice).toFixed(2);
-                    simulatorRef.current.addLog("SUCCESS", `⚡ [币安实盘确认] 【自动策略信号】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${position.side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 成交均价: ${execClosePrice} USDT | 成交数量: ${execCloseQty.toFixed(4)} | 成交金额: ${execCloseUsdt} USDT | 币安订单号: ${resData.orderId}${raceResult?.isFromWs ? ' (WebSocket极速直通)' : ''}`);
+                    const exCloseTag = posExchange === 'OKX' ? (isOkxSimulated ? '欧易模拟盘确认' : '欧易实盘确认') : '币安实盘确认';
+                    simulatorRef.current.addLog("SUCCESS", `⚡ [${exCloseTag}] 【自动策略信号】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${position.side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 成交均价: ${execClosePrice} USDT | 成交数量: ${execCloseQty.toFixed(4)} | 成交金额: ${execCloseUsdt} USDT | 订单号: ${resData.orderId}${raceResult?.isFromWs ? ' (WebSocket极速直通)' : ''}`);
                     if (customQty !== undefined && ratio !== undefined) {
                         // 🔒 [断臂求生实盘成功回调] 精确计算砍仓亏损金额并100%计入单币独立负债
                         const currentMark = resData.price || realPrices[cleanSymbol] || position.markPrice || position.entryPrice;
                         const priceDiff = position.side === 'LONG' ? currentMark - position.entryPrice : position.entryPrice - currentMark;
-                        const cutAmount = customQty;
+                        const cutAmount = Number(resData.qty || customQty || 0);
                         const calculatedPnl = priceDiff * cutAmount;
-                        const realizedPnL = (resData.realizedPnl !== undefined && resData.realizedPnl !== 0) ? resData.realizedPnl : calculatedPnl;
-                        const isLoss = realizedPnL < 0;
-                        const lossAmount = isLoss ? Math.abs(realizedPnL) : 0;
+
+                        let aggregatedTradesPnl: number | undefined;
+                        if (Array.isArray(resData.trades) && resData.trades.length > 0 && resData.orderId) {
+                            const sameOrderFills = resData.trades.filter((t: any) => String(t.orderId) === String(resData.orderId));
+                            const fillsQty = sameOrderFills.reduce((sum: number, t: any) => sum + parseFloat(t.qty || '0'), 0);
+                            if (sameOrderFills.length > 0 && (cutAmount <= 0 || fillsQty >= cutAmount * 0.99)) {
+                                aggregatedTradesPnl = sameOrderFills.reduce((sum: number, t: any) => sum + parseFloat(t.realizedPnl || '0'), 0);
+                            }
+                        }
+
+                        // 🔒 仅当确认是按 orderId 汇总全部 fills 后的整单已实现盈亏时才采信外部 realizedPnl；绝不允许单笔分笔 o.rp 覆盖 calculatedPnl！
+                        const realizedPnL = (aggregatedTradesPnl !== undefined && aggregatedTradesPnl !== 0)
+                            ? aggregatedTradesPnl
+                            : ((resData.isAggregatedOrderPnl && resData.realizedPnl !== undefined && resData.realizedPnl !== 0)
+                                ? resData.realizedPnl
+                                : calculatedPnl);
+
                         simulatorRef.current.handleRealAmputationSuccess(
                             cleanSymbol,
                             position.side,
-                            customQty,
+                            cutAmount,
                             ratio,
                             reason,
                             realizedPnL,
-                            resData
+                            resData,
+                            position
                         );
-                        // 🔒 判定是否全额砍光归零：handleRealAmputationSuccess 已对 position.amount 执行过扣减，此处直接检查扣减后的剩余持仓数量
-                        const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || position.amount <= 0.0001;
+                        // 🔒 判定是否全额砍光归零：检查权威模拟器扣减后的真实剩余持仓，避免误读旧引用 position.amount
+                        const updatedPosAfterAmp = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side);
+                        const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || !updatedPosAfterAmp || (updatedPosAfterAmp.amount || 0) <= 0.0001 || execCloseQty >= (position.amount * 0.999);
                         if (isFullyAmputated) {
+                            recentlyClosedPositionsRef.current.set(lockKey, Date.now());
                             // 🔒 100%全额砍仓：记录全额砍仓负债，并同步给该币对手单，然后移除已砍光仓位
                             simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
                             const updatedSimPositions = simulatorRef.current.getPositions();
@@ -3255,12 +3899,16 @@ const AppContent: React.FC = () => {
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
                     } else {
                         // 🔒 全额平仓：记录整仓关闭流水
-                        simulatorRef.current.recordRealTradeLog(position, reason, resData);
+                        const okxCalcPnl = posExchange === 'OKX' && resData.realizedPnl === undefined && position.entryPrice > 0 && execClosePrice > 0
+                            ? (position.side === PositionSide.LONG ? (execClosePrice - position.entryPrice) * execCloseQty : (position.entryPrice - execClosePrice) * execCloseQty)
+                            : resData.realizedPnl;
+                        const closePayload = posExchange === 'OKX' ? { ...resData, realizedPnl: okxCalcPnl } : resData;
+                        simulatorRef.current.recordRealTradeLog(position, reason, closePayload);
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
                         if (closeQty >= (position.amount * 0.999)) {
                             simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
-                            setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
-                            setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
+                            setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                            setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
                         }
                     }
                     if (resData.trades && Array.isArray(resData.trades) && resData.trades.length > 0) {
@@ -3279,7 +3927,11 @@ const AppContent: React.FC = () => {
                     audioService.speak(`${cleanSym}${sideName}方向已平仓`, true);
                 }
 
-                if (typeof (window as any).triggerApiSync === "function") {
+                if (posExchange === 'OKX') {
+                    if (typeof (window as any).triggerOkxSync === "function") {
+                        (window as any).triggerOkxSync(false);
+                    }
+                } else if (typeof (window as any).triggerApiSync === "function") {
                     (window as any).triggerApiSync(false, cleanSymbol);
                 }
             } else {
@@ -3298,7 +3950,7 @@ const AppContent: React.FC = () => {
 
                 // 🛡️ [实盘超时/未获确认主动对账保全引擎]（若明确因 -1003 限频被拒，严禁继续发射反查探针风暴）
                 let reconciled = false;
-                if (apiKey && apiSecret && !isRateLimitedClose) {
+                if (posExchange === 'BINANCE' && apiKey && apiSecret && !isRateLimitedClose) {
                     try {
                         if (simulatorRef.current) {
                             simulatorRef.current.addLog("WARNING", `⚠️ [平仓未获确认] 正在启动对账通道核查币安实盘执行状态: ${cleanSymbol}...`);
@@ -3347,10 +3999,22 @@ const AppContent: React.FC = () => {
                         if (queriedOrder || matchingTrade || amountDecreased) {
                             reconciled = true;
                             isSuccess = true;
-                            const execPrice = queriedOrder ? parseFloat(queriedOrder.avgPrice || queriedOrder.price || '0') : (matchingTrade ? parseFloat(matchingTrade.price || '0') : (position.markPrice || position.entryPrice));
-                            const execQty = queriedOrder ? parseFloat(queriedOrder.executedQty || closeQty) : (matchingTrade ? parseFloat(matchingTrade.qty || '0') : (position.amount - currentLiveAmount));
-                            const tradePnl = matchingTrade ? parseFloat(matchingTrade.realizedPnl || '0') : 0;
                             const execOrderId = queriedOrder ? String(queriedOrder.orderId) : (matchingTrade ? String(matchingTrade.orderId || matchingTrade.id || '') : undefined);
+                            const orderFills = execOrderId
+                                ? recentTrades.filter((t: any) => String(t.orderId || '') === execOrderId)
+                                : (matchingTrade ? [matchingTrade] : []);
+                            const fillsTotalQty = orderFills.reduce((sum: number, t: any) => sum + parseFloat(t.qty || '0'), 0);
+                            const fillsTotalQuote = orderFills.reduce((sum: number, t: any) => sum + (parseFloat(t.price || '0') * parseFloat(t.qty || '0')), 0);
+                            const fillsTotalPnl = orderFills.reduce((sum: number, t: any) => sum + parseFloat(t.realizedPnl || '0'), 0);
+
+                            const execPrice = queriedOrder
+                                ? parseFloat(queriedOrder.avgPrice || queriedOrder.price || '0')
+                                : ((fillsTotalQty > 0 && fillsTotalQuote > 0) ? (fillsTotalQuote / fillsTotalQty) : (matchingTrade ? parseFloat(matchingTrade.price || '0') : (position.markPrice || position.entryPrice)));
+                            const execQty = queriedOrder
+                                ? parseFloat(queriedOrder.executedQty || closeQty)
+                                : (fillsTotalQty > 0 ? fillsTotalQty : (position.amount - currentLiveAmount));
+                            const isFillsComplete = orderFills.length > 0 && (execQty <= 0 || fillsTotalQty >= execQty * 0.99);
+                            const tradePnl = isFillsComplete ? fillsTotalPnl : 0;
 
                             const reconData = {
                                 success: true,
@@ -3358,7 +4022,8 @@ const AppContent: React.FC = () => {
                                 price: execPrice,
                                 qty: execQty,
                                 realizedPnl: tradePnl,
-                                trades: matchingTrade ? [matchingTrade] : []
+                                isAggregatedOrderPnl: isFillsComplete,
+                                trades: orderFills
                             };
 
                             if (simulatorRef.current) {
@@ -3366,23 +4031,25 @@ const AppContent: React.FC = () => {
                                     simulatorRef.current.registerExecutedOrderId(execOrderId);
                                 }
                                 const execUsdtVal = (execQty * execPrice).toFixed(2);
-                                simulatorRef.current.addLog("SUCCESS", `⚡ [实盘对账成功] 证实币安已真实成交: ${cleanSymbol} ${position.side} | 数量: ${execQty.toFixed(4)} (约 ${execUsdtVal} USDT) | 真实盈亏: ${tradePnl >= 0 ? '+' : ''}${tradePnl.toFixed(4)} USDT | 立即补全系统负债与流水！`);
+                                const displayReconPnl = isFillsComplete ? tradePnl : ((position.side === 'LONG' ? execPrice - position.entryPrice : position.entryPrice - execPrice) * execQty);
+                                simulatorRef.current.addLog("SUCCESS", `⚡ [实盘对账成功] 证实币安已真实成交: ${cleanSymbol} ${position.side} | 数量: ${execQty.toFixed(4)} (约 ${execUsdtVal} USDT) | 真实盈亏: ${displayReconPnl >= 0 ? '+' : ''}${displayReconPnl.toFixed(4)} USDT | 立即补全系统负债与流水！`);
 
                                 if (customQty !== undefined && ratio !== undefined) {
                                     const currentMark = execPrice || realPrices[cleanSymbol] || position.markPrice || position.entryPrice;
                                     const priceDiff = position.side === 'LONG' ? currentMark - position.entryPrice : position.entryPrice - currentMark;
-                                    const cutAmount = customQty;
+                                    const cutAmount = execQty > 0 ? execQty : customQty;
                                     const calculatedPnl = priceDiff * cutAmount;
-                                    const realizedPnL = tradePnl !== 0 ? tradePnl : calculatedPnl;
+                                    const realizedPnL = (isFillsComplete && tradePnl !== 0) ? tradePnl : calculatedPnl;
 
                                     simulatorRef.current.handleRealAmputationSuccess(
                                         cleanSymbol,
                                         position.side,
-                                        customQty,
+                                        cutAmount,
                                         ratio,
                                         reason,
                                         realizedPnL,
-                                        reconData
+                                        reconData,
+                                        position
                                     );
 
                                     const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || position.amount <= 0.0001;
@@ -3402,8 +4069,8 @@ const AppContent: React.FC = () => {
                                         setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
                                     }
                                 }
-                                if (matchingTrade) {
-                                    simulatorRef.current.reconcileRealTradesFromBinance([matchingTrade]);
+                                if (orderFills.length > 0) {
+                                    simulatorRef.current.reconcileRealTradesFromBinance(orderFills);
                                 }
                                 simulatorRef.current.emitUpdate(true);
                             }
@@ -3427,7 +4094,7 @@ const AppContent: React.FC = () => {
         } catch (e: any) {
             // 🛡️ [实盘超时/异常主动对账保全引擎]
             let reconciled = false;
-            if (apiKey && apiSecret) {
+            if (posExchange === 'BINANCE' && apiKey && apiSecret) {
                 try {
                     if (simulatorRef.current) {
                         simulatorRef.current.addLog("WARNING", `⚠️ [平仓网络超时/异常] 正在启动对账通道核查币安实盘执行状态: ${cleanSymbol} (${e.message || e})...`);
@@ -3476,10 +4143,22 @@ const AppContent: React.FC = () => {
                     if (queriedOrder || matchingTrade || amountDecreased) {
                         reconciled = true;
                         isSuccess = true;
-                        const execPrice = queriedOrder ? parseFloat(queriedOrder.avgPrice || queriedOrder.price || '0') : (matchingTrade ? parseFloat(matchingTrade.price || '0') : (position.markPrice || position.entryPrice));
-                        const execQty = queriedOrder ? parseFloat(queriedOrder.executedQty || closeQty) : (matchingTrade ? parseFloat(matchingTrade.qty || '0') : (position.amount - currentLiveAmount));
-                        const tradePnl = matchingTrade ? parseFloat(matchingTrade.realizedPnl || '0') : 0;
                         const execOrderId = queriedOrder ? String(queriedOrder.orderId) : (matchingTrade ? String(matchingTrade.orderId || matchingTrade.id || '') : undefined);
+                        const orderFills = execOrderId
+                            ? recentTrades.filter((t: any) => String(t.orderId || '') === execOrderId)
+                            : (matchingTrade ? [matchingTrade] : []);
+                        const fillsTotalQty = orderFills.reduce((sum: number, t: any) => sum + parseFloat(t.qty || '0'), 0);
+                        const fillsTotalQuote = orderFills.reduce((sum: number, t: any) => sum + (parseFloat(t.price || '0') * parseFloat(t.qty || '0')), 0);
+                        const fillsTotalPnl = orderFills.reduce((sum: number, t: any) => sum + parseFloat(t.realizedPnl || '0'), 0);
+
+                        const execPrice = queriedOrder
+                            ? parseFloat(queriedOrder.avgPrice || queriedOrder.price || '0')
+                            : ((fillsTotalQty > 0 && fillsTotalQuote > 0) ? (fillsTotalQuote / fillsTotalQty) : (matchingTrade ? parseFloat(matchingTrade.price || '0') : (position.markPrice || position.entryPrice)));
+                        const execQty = queriedOrder
+                            ? parseFloat(queriedOrder.executedQty || closeQty)
+                            : (fillsTotalQty > 0 ? fillsTotalQty : (position.amount - currentLiveAmount));
+                        const isFillsComplete = orderFills.length > 0 && (execQty <= 0 || fillsTotalQty >= execQty * 0.99);
+                        const tradePnl = isFillsComplete ? fillsTotalPnl : 0;
 
                         const reconData = {
                             success: true,
@@ -3487,7 +4166,8 @@ const AppContent: React.FC = () => {
                             price: execPrice,
                             qty: execQty,
                             realizedPnl: tradePnl,
-                            trades: matchingTrade ? [matchingTrade] : []
+                            isAggregatedOrderPnl: isFillsComplete,
+                            trades: orderFills
                         };
 
                         if (simulatorRef.current) {
@@ -3495,23 +4175,25 @@ const AppContent: React.FC = () => {
                                 simulatorRef.current.registerExecutedOrderId(execOrderId);
                             }
                             const execUsdtVal = (execQty * execPrice).toFixed(2);
-                            simulatorRef.current.addLog("SUCCESS", `⚡ [实盘超时对账成功] 证实币安已真实成交: ${cleanSymbol} ${position.side} | 数量: ${execQty.toFixed(4)} (约 ${execUsdtVal} USDT) | 真实盈亏: ${tradePnl >= 0 ? '+' : ''}${tradePnl.toFixed(4)} USDT | 立即补全系统负债与流水！`);
+                            const displayReconPnl = isFillsComplete ? tradePnl : ((position.side === 'LONG' ? execPrice - position.entryPrice : position.entryPrice - execPrice) * execQty);
+                            simulatorRef.current.addLog("SUCCESS", `⚡ [实盘超时对账成功] 证实币安已真实成交: ${cleanSymbol} ${position.side} | 数量: ${execQty.toFixed(4)} (约 ${execUsdtVal} USDT) | 真实盈亏: ${displayReconPnl >= 0 ? '+' : ''}${displayReconPnl.toFixed(4)} USDT | 立即补全系统负债与流水！`);
 
                             if (customQty !== undefined && ratio !== undefined) {
                                 const currentMark = execPrice || realPrices[cleanSymbol] || position.markPrice || position.entryPrice;
                                 const priceDiff = position.side === 'LONG' ? currentMark - position.entryPrice : position.entryPrice - currentMark;
-                                const cutAmount = customQty;
+                                const cutAmount = execQty > 0 ? execQty : customQty;
                                 const calculatedPnl = priceDiff * cutAmount;
-                                const realizedPnL = tradePnl !== 0 ? tradePnl : calculatedPnl;
+                                const realizedPnL = (isFillsComplete && tradePnl !== 0) ? tradePnl : calculatedPnl;
 
                                 simulatorRef.current.handleRealAmputationSuccess(
                                     cleanSymbol,
                                     position.side,
-                                    customQty,
+                                    cutAmount,
                                     ratio,
                                     reason,
                                     realizedPnL,
-                                    reconData
+                                    reconData,
+                                    position
                                 );
 
                                 const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || position.amount <= 0.0001;
@@ -3531,8 +4213,8 @@ const AppContent: React.FC = () => {
                                     setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
                                 }
                             }
-                            if (matchingTrade) {
-                                simulatorRef.current.reconcileRealTradesFromBinance([matchingTrade]);
+                            if (orderFills.length > 0) {
+                                simulatorRef.current.reconcileRealTradesFromBinance(orderFills);
                             }
                             simulatorRef.current.emitUpdate(true);
                         }
@@ -3555,6 +4237,9 @@ const AppContent: React.FC = () => {
         } finally {
             // ⚡【一键清仓级极速释放】立即清理在途锁，杜绝无意义的2秒睡眠等待
             pendingClosesRef.current.delete(lockKey);
+            if (simulatorRef.current && customQty !== undefined && ratio !== undefined) {
+                simulatorRef.current.clearInFlightAmputation(cleanSymbol, position.side);
+            }
         }
     }, []);
 
@@ -3572,30 +4257,71 @@ const AppContent: React.FC = () => {
         }
         inFlightRefillRef.current.set(refillLockKey, now);
 
-        const apiKey = settingsRef.current.system.binanceApiKey;
-        const apiSecret = settingsRef.current.system.binanceApiSecret;
-        if (!apiKey || !apiSecret) {
-            console.error("[Auto Refill] API keys not configured");
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const apiKey = posExchange === 'OKX' ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+        const apiSecret = posExchange === 'OKX' ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+        const okxPassphrase = settingsRef.current.system.okxPassphrase;
+        if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
+            console.error(`[Auto Refill] ${posExchange} API keys not configured`);
             return;
         }
 
-        // 🛡️ [Hedge State Lock for Real Refill]
-        if (simulatorRef.current && !isRescueRefill) {
+        // 🛡️ [Hedge State & 1-Cut-1-Refill Hard Lock for Real Refill]
+        if (simulatorRef.current) {
             const activePositions = simulatorRef.current.getPositions();
+            const liveSelfPos = activePositions.find(p =>
+                normalizeSymbol(p.symbol) === cleanSymbol &&
+                p.side === position.side
+            );
             const oppositePos = activePositions.find(p => 
                 normalizeSymbol(p.symbol) === cleanSymbol && 
                 p.side !== position.side && 
                 p.amount > 0
             );
 
-            if (oppositePos && Math.abs(position.amount - oppositePos.amount) <= Math.max(position.amount, oppositePos.amount) * 0.05) {
-                simulatorRef.current.addLog("WARNING", `🛡️ [有效对冲禁补] ${cleanSymbol} 原仓位与对冲仓位数量一致(${position.amount.toFixed(4)})处于有效对冲状态，安全铁律拦截，绝对严禁补仓！`);
+            const totalAmpCount = Math.max(
+                position.amputationCount || 0,
+                liveSelfPos?.amputationCount || 0,
+                oppositePos?.amputationCount || 0
+            );
+            const totalRefillCount = Math.max(
+                position.refillCount || 0,
+                liveSelfPos?.refillCount || 0,
+                oppositePos?.refillCount || 0
+            );
+
+            if (!isManualOp && totalAmpCount > 0 && totalRefillCount >= totalAmpCount) {
+                position.isAmputated = false;
+                position.amputatedAmount = 0;
+                if (liveSelfPos) {
+                    liveSelfPos.isAmputated = false;
+                    liveSelfPos.amputatedAmount = 0;
+                    delete liveSelfPos.amputationEntryPrice;
+                }
+                simulatorRef.current.syncPositionsToStorage(false);
+                console.warn(`[Auto Refill Intercepted] 🛡️ 一砍一补实盘门禁拦截: ${cleanSymbol} ${position.side} 补仓次数(${totalRefillCount})已达到砍仓次数(${totalAmpCount})，已清零待补标记并持久化落盘！`);
                 return;
             }
 
-            if (oppositePos) {
-                simulatorRef.current.addLog("WARNING", `🛡️ [对冲实盘补仓拦截] ${cleanSymbol} 处于双向持仓对冲状态，安全锁已激活，拒绝发送补仓指令。`);
-                return;
+            if (!isManualOp && isRescueRefill) {
+                const selfAmputatedAmt = Math.max(position.amputatedAmount || 0, liveSelfPos?.amputatedAmount || 0);
+                if ((!position.isAmputated && !liveSelfPos?.isAmputated) || selfAmputatedAmt <= 0) {
+                    console.warn(`[Auto Refill Intercepted] 🛡️ 实盘断臂补仓拦截: ${cleanSymbol} ${position.side} 当前未处于被砍待补状态`);
+                    return;
+                }
+            }
+
+            if (!isRescueRefill) {
+                if (oppositePos && Math.abs(position.amount - oppositePos.amount) <= Math.max(position.amount, oppositePos.amount) * 0.05) {
+                    simulatorRef.current.addLog("WARNING", `🛡️ [有效对冲禁补] ${cleanSymbol} 原仓位与对冲仓位数量一致(${position.amount.toFixed(4)})处于有效对冲状态，安全铁律拦截，绝对严禁补仓！`);
+                    return;
+                }
+
+                if (oppositePos) {
+                    simulatorRef.current.addLog("WARNING", `🛡️ [对冲实盘补仓拦截] ${cleanSymbol} 处于双向持仓对冲状态，安全锁已激活，拒绝发送补仓指令。`);
+                    return;
+                }
             }
         }
 
@@ -3611,56 +4337,76 @@ const AppContent: React.FC = () => {
         let refillBackoffMs = 15000;
 
         try {
-            const fetchPromise = fetch("/api/binance/order", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    apiKey,
-                    apiSecret,
-                    symbol: cleanSymbol,
-                    side: position.side,
-                    action: "OPEN",
-                    quantity: qty,
-                    amountUsdt: qty * (position.markPrice || position.entryPrice || 0),
-                    isRefill: true,
-                    allowExisting: true,
-                    isManual: isManualOp,
-                    reason: isManualOp ? '交易员手动回踩补仓' : '策略自动加仓补位',
-                    clientOrderId
+            const fetchPromise = (posExchange === 'OKX'
+                ? fetch("/api/okx/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side: position.side,
+                        action: "OPEN",
+                        quantity: qty,
+                        amountUsdt: qty * (position.markPrice || position.entryPrice || 0),
+                        leverage: position.leverage || 20
+                    })
                 })
-            }).then(async res => {
+                : fetch("/api/binance/order", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        symbol: cleanSymbol,
+                        side: position.side,
+                        action: "OPEN",
+                        quantity: qty,
+                        amountUsdt: qty * (position.markPrice || position.entryPrice || 0),
+                        isRefill: true,
+                        allowExisting: true,
+                        isManual: isManualOp,
+                        reason: isManualOp ? '交易员手动回踩补仓' : '策略自动加仓补位',
+                        clientOrderId
+                    })
+                })
+            ).then(async res => {
                 const ok = res.ok;
                 const json = await res.json().catch(() => null);
                 return { isFromWs: false, ok, data: json };
             }).catch(err => ({ isFromWs: false, ok: false, data: null, error: err }));
 
             // ⚡ 双通道毫秒级竞速确认：只要 WebSocket 监听到成交 (通常仅需 20~50ms)，立即抢先完成补仓确认！
-            const wsFastTrackPromise = new Promise<any>((resolve) => {
-                const onTrade = (e: Event) => {
-                    const trade = (e as CustomEvent).detail;
-                    if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
-                    const isMatchClientOrder = trade.clientOrderId && trade.clientOrderId === clientOrderId;
-                    const targetSide = position.side === 'LONG' ? 'BUY' : 'SELL';
-                    const isMatchSide = (trade.side === targetSide) || (trade.positionSide === position.side && trade.side === targetSide);
-                    const isFill = trade.orderStatus === "FILLED" || trade.executionType === "TRADE" || (trade.lastFilledQty && trade.lastFilledQty > 0);
-                    if ((isMatchClientOrder || isMatchSide) && isFill) {
-                        resolve({
-                            isFromWs: true,
-                            ok: true,
-                            data: {
-                                success: true,
-                                orderId: trade.orderId,
-                                price: trade.lastFilledPrice || trade.avgPrice,
-                                qty: trade.cumFilledQty || trade.lastFilledQty || qty,
+            const wsFastTrackPromise = posExchange === 'BINANCE'
+                ? new Promise<any>((resolve) => {
+                    const onTrade = (e: Event) => {
+                        const trade = (e as CustomEvent).detail;
+                        if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
+                        const isMatchClientOrder = trade.clientOrderId && trade.clientOrderId === clientOrderId;
+                        const targetSide = position.side === 'LONG' ? 'BUY' : 'SELL';
+                        const isMatchSide = (trade.side === targetSide) || (trade.positionSide === position.side && trade.side === targetSide);
+                        const isFill = trade.orderStatus === "FILLED" || trade.executionType === "TRADE" || (trade.lastFilledQty && trade.lastFilledQty > 0);
+                        if ((isMatchClientOrder || isMatchSide) && isFill) {
+                            resolve({
                                 isFromWs: true,
-                                tradeData: trade
-                            }
-                        });
-                    }
-                };
-                window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-            });
+                                ok: true,
+                                data: {
+                                    success: true,
+                                    orderId: trade.orderId,
+                                    price: trade.lastFilledPrice || trade.avgPrice,
+                                    qty: trade.cumFilledQty || trade.lastFilledQty || qty,
+                                    isFromWs: true,
+                                    tradeData: trade
+                                }
+                            });
+                        }
+                    };
+                    window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                    cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                })
+                : new Promise<any>(() => {});
 
             const timeoutPromise = new Promise<{ isFromWs: false, ok: false, data: null, error: any }>((_, reject) =>
                 setTimeout(() => reject(new Error("Timeout")), 6000)
@@ -3699,7 +4445,7 @@ const AppContent: React.FC = () => {
             let execRefillPrice = Number(resData?.price || position.markPrice || position.entryPrice || 0);
             let execOrderId = resData?.orderId;
 
-            if (!isRefillConfirmed && !isRateLimitedRefill) {
+            if (!isRefillConfirmed && !isRateLimitedRefill && posExchange === 'BINANCE') {
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog("WARNING", `⚠️ [补仓探针启动] 正在向币安反查订单(${clientOrderId})与实盘持仓以确认补仓状态: ${cleanSymbol}...`);
                 }
@@ -3775,7 +4521,11 @@ const AppContent: React.FC = () => {
                 const cleanSym = position.symbol.replace('USDT', '');
                 audioService.speak(`${cleanSym}已自动补仓`, true);
 
-                if (typeof (window as any).triggerApiSync === "function") {
+                if (posExchange === 'OKX') {
+                    if (typeof (window as any).triggerOkxSync === "function") {
+                        (window as any).triggerOkxSync(false);
+                    }
+                } else if (typeof (window as any).triggerApiSync === "function") {
                     (window as any).triggerApiSync(false, cleanSymbol);
                 }
             } else {
@@ -3786,9 +4536,11 @@ const AppContent: React.FC = () => {
                     }
                 } else {
                     if (simulatorRef.current) {
-                        simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 自动补位未获确认: ${errMsg}，将在冷却后对账同步...`);
+                        simulatorRef.current.addLog("DANGER", `⚡ [${posExchange === 'OKX' ? '欧易' : '币安'}] 自动补位未获确认: ${errMsg}，将在冷却后对账同步...`);
                     }
-                    if (typeof (window as any).triggerApiSync === "function") {
+                    if (posExchange === 'OKX') {
+                        if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(false);
+                    } else if (typeof (window as any).triggerApiSync === "function") {
                         (window as any).triggerApiSync(false, cleanSymbol);
                     }
                 }
@@ -3796,7 +4548,7 @@ const AppContent: React.FC = () => {
             }
         } catch (e: any) {
             if (simulatorRef.current) {
-                simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 自动补位网络异常: ${e.message || e}`);
+                simulatorRef.current.addLog("DANGER", `⚡ [${posExchange === 'OKX' ? '欧易' : '币安'}] 自动补位网络异常: ${e.message || e}`);
             }
         } finally {
             if (cleanupTradeListener) cleanupTradeListener();
@@ -3810,16 +4562,18 @@ const AppContent: React.FC = () => {
 
     const handleAutoReopen = useCallback(async (symbol: string, side: PositionSide, amountUsdt: number, reason: string, extraProps?: Partial<Position>) => {
         const cleanSymbol = normalizeSymbol(symbol);
-        const apiKey = settingsRef.current.system.binanceApiKey;
-        const apiSecret = settingsRef.current.system.binanceApiSecret;
-        if (!apiKey || !apiSecret) {
-            console.error("[Auto Reopen] API keys not configured");
+        const posExchange: 'BINANCE' | 'OKX' = extraProps?.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const apiKey = posExchange === 'OKX' ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+        const apiSecret = posExchange === 'OKX' ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+        const okxPassphrase = settingsRef.current.system.okxPassphrase;
+        if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
+            console.error(`[Auto Reopen] ${posExchange} API keys not configured`);
             return;
         }
 
         // ⚡【平仓同时秒级同步复开】彻底移除轮询卡顿等待，平仓触发的瞬间同步毫秒级提交复开订单！
         if (simulatorRef.current) {
-            simulatorRef.current.addLog("INFO", `⚡ [自动复开极速触发] 平仓已发出，正在向币安无缝提交开仓指令以完全复开原仓位: ${cleanSymbol} ${side} | 原始金额: ${amountUsdt.toFixed(2)} USDT | 原因: ${reason}`);
+            simulatorRef.current.addLog("INFO", `⚡ [自动复开极速触发] 平仓已发出，正在向${posExchange === 'OKX' ? '欧易' : '币安'}无缝提交开仓指令以完全复开原仓位: ${cleanSymbol} ${side} | 原始金额: ${amountUsdt.toFixed(2)} USDT | 原因: ${reason}`);
         }
 
         // 🔒 [开仓参考价准确抓取] 优先使用平仓价或最新实时推送价作为基准，彻底消除开仓价显示 0.00000000 问题
@@ -3831,6 +4585,8 @@ const AppContent: React.FC = () => {
         try {
             await handleOpenPosition(cleanSymbol, side, amountUsdt, refPrice, '1m', undefined, undefined, {
                 ...extraProps,
+                exchange: posExchange,
+                targetExchange: posExchange,
                 isReopened: true,
                 entryPrice: refPrice > 0 ? refPrice : (regPrice > 0 ? regPrice : undefined)
             });
@@ -3850,7 +4606,7 @@ const AppContent: React.FC = () => {
     // @LOCKED: Manually closed state logic
 const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(new Set());
 
-    const handleClosePosition = useCallback(async (symbol: string, side: PositionSide) => {
+    const handleClosePosition = useCallback(async (symbol: string, side: PositionSide, targetExchange?: 'BINANCE' | 'OKX') => {
         const cleanSymbol = normalizeSymbol(symbol);
         const lockKey = `${cleanSymbol}_${side}`;
         const now = Date.now();
@@ -3866,35 +4622,46 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             return next;
         }), 15000);
 
+        // Get position to close to find exact quantity & exchange from latest synced state or active UI positions
+        const posToClose =
+            combinedPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (!targetExchange || (p.exchange || 'BINANCE') === targetExchange)) ||
+            binanceRealPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (!targetExchange || (p.exchange || 'BINANCE') === targetExchange)) ||
+            simulatorRef.current?.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (!targetExchange || (p.exchange || 'BINANCE') === targetExchange));
+
+        const resolvedExchange: 'BINANCE' | 'OKX' = targetExchange || posToClose?.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
         const isReal = settingsRef.current.system.realTrading;
-        if (isReal) {
-            const apiKey = settingsRef.current.system.binanceApiKey;
-            const apiSecret = settingsRef.current.system.binanceApiSecret;
-            if (!apiKey || !apiSecret) {
-                alert("错误: 实盘交易已开启，但未配置币安 API Key 或 Secret Key！");
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const isOkxRoute = resolvedExchange === 'OKX' && (isReal || isOkxSimulated);
+        const isBinanceRoute = resolvedExchange === 'BINANCE' && isReal;
+
+        if (isOkxRoute || isBinanceRoute) {
+            const apiKey = isOkxRoute ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+            const apiSecret = isOkxRoute ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+            const okxPassphrase = settingsRef.current.system.okxPassphrase;
+            if (!apiKey || !apiSecret || (isOkxRoute && !okxPassphrase)) {
+                alert(`错误: ${isOkxRoute ? '欧易 (OKX)' : '币安'}交易已激活，但未配置完整 API 密钥${isOkxRoute ? '与 Passphrase' : ''}！`);
                 if (simulatorRef.current) {
-                    simulatorRef.current.addLog("DANGER", "手动平仓失败: 未配置实盘 API 密钥");
+                    simulatorRef.current.addLog("DANGER", `手动平仓失败: 未配置 ${resolvedExchange} API 密钥`);
                 }
                 return;
             }
 
-            // Get position to close to find exact quantity from latest synced state or active UI positions
-            const posToClose = combinedPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side) || binanceRealPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === side);
             if (!posToClose) {
-                alert("错误: 未在当前实盘持仓中找到该仓位！");
+                alert("错误: 未在当前持仓中找到该仓位！");
                 return;
             }
 
             const isHedge = !!posToClose.isHedge || !!posToClose.mainPositionId;
             const posTag = isHedge ? '【防爆对冲仓位】' : '【原主仓位】';
             const actLabel = isHedge ? '【防爆对冲减仓/平仓】' : '【市价平仓】';
+            const exDisplayName = isOkxRoute ? (isOkxSimulated ? '欧易模拟盘' : '欧易实盘') : '币安实盘';
 
             // ⚡【一键清仓级极速响应】立即进行前端与本地内存毫秒级物理预清空，并同步落盘，UI零卡顿零延迟！
-            setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side)));
-            const remainingRealPositions = positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side));
+            setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === resolvedExchange)));
+            const remainingRealPositions = positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === resolvedExchange));
             positionsRef.current = remainingRealPositions;
             setPositions(remainingRealPositions);
-            saveState('SAVIOR_POSITIONS_LIVE', remainingRealPositions);
+            saveState(isReal ? 'SAVIOR_POSITIONS_LIVE' : 'SAVIOR_POSITIONS_SIM', remainingRealPositions);
             saveState('SAVIOR_POSITIONS', remainingRealPositions);
             if (remainingRealPositions.length === 0) {
                 try {
@@ -3920,47 +4687,64 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 simulatorRef.current.removePositionLocally(cleanSymbol, side);
                 const closePrice = posToClose.markPrice || posToClose.entryPrice || 0;
                 const closeUsdt = (posToClose.amount * closePrice).toFixed(2);
-                simulatorRef.current.addLog("INFO", `⚡ [实盘平仓直通] 【手动操作】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 数量: ${posToClose.amount.toFixed(4)} (约 ${closeUsdt} USDT)`);
+                simulatorRef.current.addLog("INFO", `⚡ [${exDisplayName}平仓直通] 【手动操作】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 数量: ${posToClose.amount.toFixed(4)} (约 ${closeUsdt} USDT)`);
             }
 
             audioService.speak("平仓指令已发送");
 
             try {
-                const fetchPromise = fetch("/api/binance/order", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        apiKey,
-                        apiSecret,
-                        symbol: cleanSymbol,
-                        side: side,
-                        action: "CLOSE",
-                        quantity: posToClose.amount,
-                        isManual: true,
-                        isHedge,
-                        reason: `用户手动市价平仓 (${isHedge ? '平对冲仓' : '平原主仓'})`
+                const fetchPromise = isOkxRoute
+                    ? fetch("/api/okx/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            passphrase: okxPassphrase,
+                            isSimulated: isOkxSimulated,
+                            symbol: cleanSymbol,
+                            side: side,
+                            action: "CLOSE",
+                            quantity: posToClose.amount
+                        })
                     })
-                });
+                    : fetch("/api/binance/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            symbol: cleanSymbol,
+                            side: side,
+                            action: "CLOSE",
+                            quantity: posToClose.amount,
+                            isManual: true,
+                            isHedge,
+                            reason: `用户手动市价平仓 (${isHedge ? '平对冲仓' : '平原主仓'})`
+                        })
+                    });
 
                 // ⚡ 双通道毫秒级竞速确认：只要 WebSocket 监听到成交 (通常仅需 20~50ms)，立即抢先完成平仓确认！
                 let cleanupTradeListener: (() => void) | null = null;
-                const wsFastTrackPromise = new Promise<any>((resolve) => {
-                    const onTrade = (e: Event) => {
-                        const trade = (e as CustomEvent).detail;
-                        if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
-                        const isClose = trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== 0) || (trade.orderStatus === "FILLED");
-                        if (isClose) {
-                            resolve({
-                                success: true,
-                                orderId: trade.orderId,
-                                isFromWs: true,
-                                tradeData: trade
-                            });
-                        }
-                    };
-                    window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                    cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                });
+                const wsFastTrackPromise = isBinanceRoute
+                    ? new Promise<any>((resolve) => {
+                        const onTrade = (e: Event) => {
+                            const trade = (e as CustomEvent).detail;
+                            if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
+                            const isClose = trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== 0) || (trade.orderStatus === "FILLED");
+                            if (isClose) {
+                                resolve({
+                                    success: true,
+                                    orderId: trade.orderId,
+                                    isFromWs: true,
+                                    tradeData: trade
+                                });
+                            }
+                        };
+                        window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                        cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                    })
+                    : new Promise<any>(() => {});
 
                 const fetchWrapPromise = fetchPromise.then(async res => {
                     const ok = res.ok;
@@ -3969,7 +4753,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 }).catch(err => ({ ok: false, success: false, error: err.message || err }));
 
                 const timeoutPromise = new Promise<any>(resolve =>
-                    setTimeout(() => resolve({ isTimeout: true, error: "币安平仓网络响应超时 (25秒)，请检查网络连接或持仓状态" }), 25000)
+                    setTimeout(() => resolve({ isTimeout: true, error: `${exDisplayName}平仓网络响应超时 (25秒)，请检查网络连接或持仓状态` }), 25000)
                 );
 
                 const winner = await Promise.race([
@@ -3986,7 +4770,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         if (finalOrderId) {
                             simulatorRef.current.registerExecutedOrderId(finalOrderId);
                         }
-                        const channelTag = winner.isFromWs ? "⚡ [极速流通道]" : "⚡ [API直通]";
+                        const channelTag = winner.isFromWs ? "⚡ [极速流通道]" : `⚡ [${exDisplayName}直通]`;
                         const closePrice = (winner.tradeData?.price || winner.resData?.price) || posToClose.markPrice || posToClose.entryPrice || 0;
                         const closeUsdt = (posToClose.amount * closePrice).toFixed(2);
 
@@ -4005,7 +4789,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         }
 
                         const pnlFormatted = calcPnl >= 0 ? `+${calcPnl.toFixed(4)}` : `${calcPnl.toFixed(4)}`;
-                        simulatorRef.current.addLog("SUCCESS", `${channelTag} 【手动操作】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 成交均价: ${closePrice} USDT | 成交数量: ${posToClose.amount.toFixed(4)} | 成交金额: ${closeUsdt} USDT | 实际盈亏: ${pnlFormatted} USDT | 币安订单号: ${finalOrderId}`);
+                        simulatorRef.current.addLog("SUCCESS", `${channelTag} 【手动操作】|${actLabel}|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 成交均价: ${closePrice} USDT | 成交数量: ${posToClose.amount.toFixed(4)} | 成交金额: ${closeUsdt} USDT | 实际盈亏: ${pnlFormatted} USDT | 订单号: ${finalOrderId}`);
                         
                         const execPayload = {
                             ...(winner.resData || winner.tradeData || {}),
@@ -4021,10 +4805,14 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         }
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
                     }
-                    audioService.speak("实盘平仓执行成功");
+                    audioService.speak(isOkxRoute ? "欧易平仓执行成功" : "实盘平仓执行成功");
 
                     // Sync real-time positions & fast-grab trade records instantly after order placement
-                    if (typeof (window as any).triggerApiSync === "function") {
+                    if (isOkxRoute) {
+                        if (typeof (window as any).triggerOkxSync === "function") {
+                            (window as any).triggerOkxSync(true);
+                        }
+                    } else if (typeof (window as any).triggerApiSync === "function") {
                         (window as any).triggerApiSync(true, cleanSymbol);
                     }
                 } else {
@@ -4038,7 +4826,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     }
                     const restoredPos = { ...posToClose, isClosing: false, isBeingClosed: false };
                     const restoredList = [
-                        ...positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side)),
+                        ...positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === resolvedExchange)),
                         restoredPos
                     ];
                     positionsRef.current = restoredList;
@@ -4047,21 +4835,25 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
 
                     if (winner && winner.isTimeout) {
                         if (simulatorRef.current) {
-                            simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 平仓网络/超时异常: ${winner.error}，已解除本地平仓锁并启动对账同步...`);
+                            simulatorRef.current.addLog("DANGER", `⚡ [${exDisplayName}] 平仓网络/超时异常: ${winner.error}，已解除本地平仓锁并启动对账同步...`);
                         }
-                        if (typeof (window as any).triggerApiSync === "function") {
+                        if (isOkxRoute) {
+                            if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(true);
+                        } else if (typeof (window as any).triggerApiSync === "function") {
                             (window as any).triggerApiSync(true, cleanSymbol);
                         }
-                        alert(`币安实盘平仓网络/超时异常:\n${winner.error}`);
+                        alert(`${exDisplayName}平仓网络/超时异常:\n${winner.error}`);
                     } else {
                         const errMsg = winner?.resData?.error || winner?.resData?.message || winner?.error || "未知交易所错误";
                         if (simulatorRef.current) {
-                            simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 平仓未获成功确认: ${errMsg}，已在持仓列表回显该仓位`);
+                            simulatorRef.current.addLog("DANGER", `⚡ [${exDisplayName}] 平仓未获成功确认: ${errMsg}，已在持仓列表回显该仓位`);
                         }
-                        if (typeof (window as any).triggerApiSync === "function") {
+                        if (isOkxRoute) {
+                            if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(true);
+                        } else if (typeof (window as any).triggerApiSync === "function") {
                             (window as any).triggerApiSync(true, cleanSymbol);
                         }
-                        alert(`币安实盘平仓未获成功确认:\n${errMsg}`);
+                        alert(`${exDisplayName}平仓未获成功确认:\n${errMsg}`);
                         audioService.speak("实盘平仓失败");
                     }
                 }
@@ -4072,20 +4864,22 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 pendingClosesRef.current.delete(cleanSymbol);
                 if (simulatorRef.current) {
                     simulatorRef.current.unmarkPositionClosed(cleanSymbol, side);
-                    simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 平仓网络/超时异常: ${e.message || e}，已在持仓列表回显该仓位`);
+                    simulatorRef.current.addLog("DANGER", `⚡ [${exDisplayName}] 平仓网络/超时异常: ${e.message || e}，已在持仓列表回显该仓位`);
                 }
                 const restoredPos = { ...posToClose, isClosing: false, isBeingClosed: false };
                 const restoredList = [
-                    ...positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side)),
+                    ...positionsRef.current.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === resolvedExchange)),
                     restoredPos
                 ];
                 positionsRef.current = restoredList;
                 setPositions(restoredList);
                 setBinanceRealPositions(restoredList);
-                if (typeof (window as any).triggerApiSync === "function") {
+                if (isOkxRoute) {
+                    if (typeof (window as any).triggerOkxSync === "function") (window as any).triggerOkxSync(true);
+                } else if (typeof (window as any).triggerApiSync === "function") {
                     (window as any).triggerApiSync(true, cleanSymbol);
                 }
-                alert(`币安实盘平仓网络/超时异常:\n${e.message || e}`);
+                alert(`${exDisplayName}平仓网络/超时异常:\n${e.message || e}`);
             }
         } else {
             simulatorRef.current?.closePosition(cleanSymbol, side, 'MANUAL');
@@ -4129,18 +4923,361 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         }
     }, [positions, handleClosePosition, handleLog]);
 
+    // 🛰️ 保存最新 account 与 handleOpenPosition 引用，确保 registerAdapter 仅在挂载时执行一次（防 WS 重复重启）
+    const accountForCopyRef = useRef(account);
+    accountForCopyRef.current = account;
+    const handleOpenPositionForCopyRef = useRef(handleOpenPosition);
+    handleOpenPositionForCopyRef.current = handleOpenPosition;
+    const exchangeSymbolFiltersRef = useRef<Map<string, { stepSize: number; minQty: number; minNotional: number }>>(new Map());
+
+    // 🛰️ 注册「侦察兵跟单映射 (Copy-Signal Bridge)」主账号适配器（生命周期仅注册一次）
+    useEffect(() => {
+        // 加载并异步预热币安合约 exchangeInfo 的真实 stepSize 与 minNotional 缓存
+        try {
+            const cachedRaw = localStorage.getItem('SAVIOR_EXCHANGE_SYMBOL_FILTERS_V1');
+            if (cachedRaw) {
+                const parsed = JSON.parse(cachedRaw);
+                if (parsed && Array.isArray(parsed.entries)) {
+                    exchangeSymbolFiltersRef.current = new Map(parsed.entries);
+                }
+            }
+        } catch (_) {}
+
+        (async () => {
+            try {
+                // 优先读取后端已缓存的轻量级过滤规则，避免启动时重复直接下载 ~2MB exchangeInfo 或因浏览器直连超时阻塞
+                const localRes = await fetch('/api/binance/symbol-filters');
+                if (localRes.ok) {
+                    const localData = await localRes.json();
+                    if (localData && localData.success && localData.filters && typeof localData.filters === 'object') {
+                        const nextMap = new Map<string, { stepSize: number; minQty: number; minNotional: number }>();
+                        for (const [sym, info] of Object.entries<any>(localData.filters)) {
+                            if (info && Number(info.stepSize) > 0) {
+                                nextMap.set(normalizeSymbol(sym), {
+                                    stepSize: Number(info.stepSize),
+                                    minQty: Number.isFinite(Number(info.minQty)) && Number(info.minQty) > 0 ? Number(info.minQty) : Number(info.stepSize),
+                                    minNotional: Number.isFinite(Number(info.minNotional)) && Number(info.minNotional) > 0 ? Math.max(5, Number(info.minNotional)) : 5
+                                });
+                            }
+                        }
+                        if (nextMap.size > 0) {
+                            exchangeSymbolFiltersRef.current = nextMap;
+                            try {
+                                localStorage.setItem('SAVIOR_EXCHANGE_SYMBOL_FILTERS_V1', JSON.stringify({
+                                    timestamp: Date.now(),
+                                    entries: Array.from(nextMap.entries())
+                                }));
+                            } catch (_) {}
+                            return;
+                        }
+                    }
+                }
+            } catch (_) {}
+
+            try {
+                const res = await fetch('https://fapi.binance.com/fapi/v1/exchangeInfo', { signal: AbortSignal.timeout(8000) });
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data && Array.isArray(data.symbols)) {
+                    const nextMap = new Map<string, { stepSize: number; minQty: number; minNotional: number }>();
+                    for (const s of data.symbols) {
+                        if (!s || !s.symbol) continue;
+                        const cleanSym = normalizeSymbol(String(s.symbol));
+                        const lotFilter = Array.isArray(s.filters) ? s.filters.find((f: any) => f.filterType === 'LOT_SIZE') : null;
+                        const notionalFilter = Array.isArray(s.filters) ? s.filters.find((f: any) => f.filterType === 'NOTIONAL' || f.filterType === 'MIN_NOTIONAL') : null;
+                        const stepSize = lotFilter ? parseFloat(lotFilter.stepSize || '0') : 0;
+                        const minQty = lotFilter ? parseFloat(lotFilter.minQty || '0') : 0;
+                        const minNotional = notionalFilter ? parseFloat(notionalFilter.notional || notionalFilter.minNotional || '5') : 5;
+                        if (stepSize > 0) {
+                            nextMap.set(cleanSym, {
+                                stepSize,
+                                minQty: Number.isFinite(minQty) && minQty > 0 ? minQty : stepSize,
+                                minNotional: Number.isFinite(minNotional) && minNotional > 0 ? Math.max(5, minNotional) : 5
+                            });
+                        }
+                    }
+                    if (nextMap.size > 0) {
+                        exchangeSymbolFiltersRef.current = nextMap;
+                        try {
+                            localStorage.setItem('SAVIOR_EXCHANGE_SYMBOL_FILTERS_V1', JSON.stringify({
+                                timestamp: Date.now(),
+                                entries: Array.from(nextMap.entries())
+                            }));
+                        } catch (_) {}
+                    }
+                }
+            } catch (_) {}
+        })();
+
+        copySignalEngine.registerAdapter({
+            getMarkPrice: (symbol: string) => {
+                const cleanSym = normalizeSymbol(symbol);
+                return priceRegistry.getPrice(cleanSym) || priceBufferRef.current[cleanSym];
+            },
+            get24hVolumeUsdt: (symbol: string) => {
+                const cleanSym = normalizeSymbol(symbol);
+                const tickers = priceRegistry.getMarketTickers();
+                const found = tickers.find(t => t && normalizeSymbol(t.symbol) === cleanSym);
+                if (!found) return undefined;
+                const vol = parseFloat(found.quoteVolume || found.quoteAssetVolume || '0');
+                return Number.isFinite(vol) && vol > 0 ? vol : undefined;
+            },
+            getMarginStatus: () => {
+                const curAcc = accountForCopyRef.current;
+                const totalMarginUsdt = curAcc.marginBalance || curAcc.totalBalance || 10000;
+                const lev = settingsRef.current?.system?.defaultLeverage || 20;
+                const activeSlots = copySignalStore.getState().slots.filter(s => s.status === 'ACTIVE');
+                const usedCopyMarginUsdt = activeSlots.reduce((sum, s) => {
+                    const mark = priceRegistry.getPrice(normalizeSymbol(s.symbol)) || s.entryPrice || 0;
+                    return sum + (s.exactQty * mark) / Math.max(1, lev);
+                }, 0);
+                return { totalMarginUsdt, usedCopyMarginUsdt };
+            },
+            getMainAccountActualQty: (symbol: string, side: 'LONG' | 'SHORT', targetExchange?: 'BINANCE' | 'OKX') => {
+                const cleanSym = normalizeSymbol(symbol);
+                const activeList = simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current;
+                const matched = activeList.find(p =>
+                    normalizeSymbol(p.symbol) === cleanSym &&
+                    p.side === side &&
+                    !p.isBeingClosed &&
+                    (!targetExchange || (p.exchange || 'BINANCE') === targetExchange)
+                );
+                return matched ? Number(matched.amount || 0) : 0;
+            },
+            isMainAccountHedgeMode: async () => {
+                return true;
+            },
+            formatOrderQty: (symbol: string, rawQty: number, price: number) => {
+                if (!Number.isFinite(rawQty) || rawQty <= 0 || !Number.isFinite(price) || price <= 0) return 0;
+                const cleanSym = normalizeSymbol(symbol);
+                const filter = exchangeSymbolFiltersRef.current.get(cleanSym);
+
+                if (filter && filter.stepSize > 0) {
+                    const { stepSize, minQty, minNotional } = filter;
+                    const stepStr = stepSize.toString();
+                    const decimals = stepStr.includes('e-')
+                        ? parseInt(stepStr.split('e-')[1], 10)
+                        : (stepStr.split('.')[1]?.replace(/0+$/, '').length || 0);
+                    const aligned = Number((Math.floor(rawQty / stepSize) * stepSize).toFixed(Math.min(8, decimals)));
+                    const effectiveMinNotional = Math.max(5, minNotional || 5);
+                    if (aligned < minQty || aligned * price < effectiveMinNotional) return 0;
+                    return aligned;
+                }
+
+                // 无 exchangeInfo 缓存时的降级逻辑
+                if (rawQty * price < 5) return 0;
+                const factor = price >= 1000 ? 1000 : price >= 10 ? 100 : price >= 1 ? 10 : 1;
+                const rounded = Math.floor(rawQty * factor) / factor;
+                return rounded * price >= 5 ? rounded : 0;
+            },
+            executeMainOpenOrder: async ({ symbol, side, qty, targetNotionalUsdt, targetExchange }) => {
+                const cleanSym = normalizeSymbol(symbol);
+                const refPrice =
+                    priceRegistry.getPrice(cleanSym) ||
+                    priceBufferRef.current[cleanSym] ||
+                    (qty > 0 && typeof targetNotionalUsdt === 'number' && targetNotionalUsdt > 0
+                        ? targetNotionalUsdt / qty
+                        : 0);
+                const amountUsdt =
+                    typeof targetNotionalUsdt === 'number' && targetNotionalUsdt > 0
+                        ? targetNotionalUsdt
+                        : qty * (refPrice || 1);
+                const posSide = side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+                const resolvedExchange: 'BINANCE' | 'OKX' = targetExchange || settingsRef.current.system.activeExchange || 'BINANCE';
+                const isReal = settingsRef.current.system.realTrading;
+                const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+
+                // 🔒 对齐主界面实盘总开关安全校验：既非实盘、又非欧易官方模拟盘时，仅走本地模拟器开仓
+                if (!isReal && !(resolvedExchange === 'OKX' && isOkxSimulated)) {
+                    simulatorRef.current?.openPosition(
+                        cleanSym,
+                        posSide,
+                        amountUsdt,
+                        refPrice,
+                        '5m',
+                        undefined,
+                        undefined,
+                        {
+                            exchange: resolvedExchange,
+                            strategyId: '侦察兵映射跟单',
+                            triggerReason: '侦察兵信号同步开仓',
+                            isHedged: false,
+                            isUnshackled: false
+                        }
+                    );
+                    const simQty = refPrice > 0 ? amountUsdt / refPrice : qty;
+                    return { filledQty: simQty, avgPrice: refPrice, targetExchange: resolvedExchange };
+                }
+
+                const opened = await handleOpenPositionForCopyRef.current(cleanSym, posSide, amountUsdt, refPrice, '5m', undefined, undefined, {
+                    targetExchange: resolvedExchange,
+                    exchange: resolvedExchange,
+                    isManual: false,
+                    strategyName: '侦察兵映射跟单',
+                    reason: '侦察兵信号同步开仓',
+                    allowExisting: true,
+                    isHedged: false,
+                    isUnshackled: false
+                } as any);
+                if (!opened) {
+                    throw new Error(`${resolvedExchange} 主账号开仓被拦截或下单失败，已取消创建虚拟槽位`);
+                }
+
+                const recentLog = simulatorRef.current?.tradeLogs?.find(
+                    (l) =>
+                        normalizeSymbol(l.symbol) === cleanSym &&
+                        l.direction === posSide &&
+                        l.status === 'OPEN' &&
+                        Date.now() - (l.entry_timestamp || 0) < 15000
+                );
+                const recordedQty = Number(recentLog?.current_amount || recentLog?.events?.[0]?.amount || 0);
+                const recordedPrice = Number(recentLog?.entry_price || 0);
+                const fillPrice = recordedPrice > 0 ? recordedPrice : (priceRegistry.getPrice(cleanSym) || refPrice);
+                const actualFilledQty = recordedQty > 0 ? recordedQty : (fillPrice > 0 ? amountUsdt / fillPrice : qty);
+
+                return { filledQty: actualFilledQty, avgPrice: fillPrice, targetExchange: resolvedExchange };
+            },
+            executeMainCloseOrder: async ({ symbol, side, qty, targetExchange }) => {
+                const cleanSym = normalizeSymbol(symbol);
+                const posSide = side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+                const resolvedExchange: 'BINANCE' | 'OKX' = targetExchange || settingsRef.current.system.activeExchange || 'BINANCE';
+                const isReal = settingsRef.current.system.realTrading;
+                const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+
+                if (resolvedExchange === 'OKX' && (isReal || isOkxSimulated)) {
+                    const apiKey = settingsRef.current.system.okxApiKey;
+                    const apiSecret = settingsRef.current.system.okxApiSecret;
+                    const passphrase = settingsRef.current.system.okxPassphrase;
+                    if (!apiKey || !apiSecret || !passphrase) return false;
+                    const response = await fetch("/api/okx/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            passphrase,
+                            isSimulated: isOkxSimulated,
+                            symbol: cleanSym,
+                            side: posSide,
+                            action: "CLOSE",
+                            quantity: qty
+                        })
+                    });
+                    const resData = await response.json();
+                    const ok = Boolean(response.ok && resData.success);
+                    if (ok) {
+                        simulatorRef.current?.removePositionLocally(cleanSym, posSide);
+                        if (simulatorRef.current) {
+                            const updated = simulatorRef.current.getPositions();
+                            setPositions(updated);
+                            setBinanceRealPositions(updated);
+                        }
+                        if (typeof (window as any).triggerOkxSync === "function") {
+                            (window as any).triggerOkxSync(true);
+                        }
+                    }
+                    return ok;
+                }
+
+                if (isReal) {
+                    const apiKey = settingsRef.current.system.binanceApiKey;
+                    const apiSecret = settingsRef.current.system.binanceApiSecret;
+                    if (!apiKey || !apiSecret) return false;
+                    const response = await fetch("/api/binance/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            symbol: cleanSym,
+                            side: posSide,
+                            action: "CLOSE",
+                            quantity: qty,
+                            isManual: true,
+                            isHedge: false,
+                            reason: "侦察兵独立槽位平仓 (COPY_SIGNAL)"
+                        })
+                    });
+                    const resData = await response.json();
+                    const ok = Boolean(response.ok && resData.success);
+                    if (ok && typeof (window as any).triggerApiSync === "function") {
+                        (window as any).triggerApiSync(true, cleanSym);
+                    }
+                    return ok;
+                } else {
+                    simulatorRef.current?.closePosition(cleanSym, posSide, 'COPY_SIGNAL_CLOSE');
+                    return true;
+                }
+            },
+            handoffToAntiLiquidationEngine: (slot) => {
+                const cleanSym = normalizeSymbol(slot.symbol);
+                const posSide = slot.positionSide === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+                const resolvedExchange = slot.targetExchange || settingsRef.current.system.activeExchange || 'BINANCE';
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog(
+                        'WARNING',
+                        `🛡️ [侦察兵防爆仓单向接管] ${slot.scoutName} 的 ${cleanSym} (${slot.positionSide} · ${resolvedExchange}) 槽位已移交主系统防爆仓/动态补仓队列托管`
+                    );
+                    const simPositions = simulatorRef.current.getPositions();
+                    const existing = simPositions.find(
+                        p => normalizeSymbol(p.symbol) === cleanSym && p.side === posSide && !p.isBeingClosed && (p.amount || 0) > 0.0001
+                    );
+                    if (existing) {
+                        const hasActiveOpposing = simPositions.some(
+                            p => normalizeSymbol(p.symbol) === cleanSym && p.side !== posSide && (p.amount || 0) > 0.0001
+                        );
+                        if (!hasActiveOpposing) {
+                            existing.isHedged = false;
+                        }
+                        existing.isUnshackled = false;
+                        if (slot.targetExchange) existing.exchange = slot.targetExchange;
+                        simulatorRef.current.setPositions([...simPositions]);
+                        simulatorRef.current.emitUpdate(true);
+                    } else if (!settingsRef.current.system.realTrading && !(resolvedExchange === 'OKX' && settingsRef.current.system.okxSimulated)) {
+                        simulatorRef.current.openPosition(
+                            cleanSym,
+                            posSide,
+                            slot.exactQty * slot.entryPrice,
+                            slot.entryPrice,
+                            '5m',
+                            undefined,
+                            undefined,
+                            {
+                                exchange: resolvedExchange,
+                                triggerReason: `侦察兵防爆接管: ${slot.scoutName}`,
+                                isHedged: false,
+                                isUnshackled: false
+                            }
+                        );
+                    }
+                }
+            }
+        });
+    }, []);
+
     const handleBatchClose = useCallback(async () => {
         const isReal = settingsRef.current.system.realTrading;
-        if (isReal) {
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const activeEx = settingsRef.current.system.activeExchange || 'BINANCE';
+        const positionsToClose = combinedPositions.length > 0 ? combinedPositions : binanceRealPositions;
+        const activePositionsToClose = positionsToClose.filter(p => p && p.amount > 0 && !p.isAmputatedToZero);
+        const hasOkxPositions = activePositionsToClose.some(p => (p.exchange || activeEx) === 'OKX');
+        const hasBinancePositions = activePositionsToClose.some(p => (p.exchange || activeEx) === 'BINANCE');
+
+        if (isReal || (isOkxSimulated && (activeEx === 'OKX' || hasOkxPositions))) {
             const apiKey = settingsRef.current.system.binanceApiKey;
             const apiSecret = settingsRef.current.system.binanceApiSecret;
-            if (!apiKey || !apiSecret) {
+            const okxApiKey = settingsRef.current.system.okxApiKey;
+            const okxApiSecret = settingsRef.current.system.okxApiSecret;
+            const okxPassphrase = settingsRef.current.system.okxPassphrase;
+            if ((hasBinancePositions || (isReal && activeEx === 'BINANCE' && !hasOkxPositions)) && (!apiKey || !apiSecret)) {
                 alert("错误: 实盘交易已开启，但未配置币安 API Key 或 Secret Key！");
                 return;
             }
-
-            const positionsToClose = combinedPositions.length > 0 ? combinedPositions : binanceRealPositions;
-            const activePositionsToClose = positionsToClose.filter(p => p && p.amount > 0 && !p.isAmputatedToZero);
+            if ((hasOkxPositions || activeEx === 'OKX') && (!okxApiKey || !okxApiSecret || !okxPassphrase)) {
+                alert("错误: 存在欧易 (OKX) 持仓，但未配置欧易 API Key / Secret / Passphrase！");
+                return;
+            }
 
             const now = Date.now();
             if (activePositionsToClose.length > 0) {
@@ -4170,7 +5307,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     simulatorRef.current.addLog("INFO", `[实盘一键清仓] 启动全量极速平仓，共 ${activePositionsToClose.length} 个仓位，全并发实时平仓提交...`);
                     simulatorRef.current.registerInFlightBatchClose(activePositionsToClose);
                 }
-            } else {
+            } else if (isReal && apiKey && apiSecret) {
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog("INFO", `[实盘一键清仓] 本地列表当前为空，正在直接穿透核验币安合约底层账本 (/fapi/v2/positionRisk) 并强制清剿任何残留仓位...`);
                 }
@@ -4197,46 +5334,64 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     const posTag = isHedge ? '【防爆对冲仓位】' : '【原主仓位】';
                     const posMarkEst = pos.markPrice || pos.entryPrice || 0;
                     const posUsdtEst = (pos.amount * posMarkEst).toFixed(2);
+                    const posEx: 'BINANCE' | 'OKX' = pos.exchange || activeEx || 'BINANCE';
                     try {
                         if (simulatorRef.current) {
-                            simulatorRef.current.addLog("INFO", `⚡ [实盘一键清仓] 【手动操作】|【一键全量批量平仓】|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${pos.side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 数量: ${pos.amount.toFixed(4)} (约 ${posUsdtEst} USDT)`);
+                            simulatorRef.current.addLog("INFO", `⚡ [${posEx === 'OKX' ? '欧易' : '币安'}一键清仓] 【手动操作】|【一键全量批量平仓】|${posTag}| 币种: ${formatCoin(cleanSymbol)} | 方向: ${pos.side === 'LONG' ? '卖出平多 (平多)' : '买入平空 (平空)'} | 数量: ${pos.amount.toFixed(4)} (约 ${posUsdtEst} USDT)`);
                         }
-                        const fetchPromise = fetch("/api/binance/order", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                apiKey,
-                                apiSecret,
-                                symbol: cleanSymbol,
-                                side: pos.side,
-                                action: "CLOSE",
-                                quantity: pos.amount,
-                                isManual: true,
-                                isHedge,
-                                isBatch: true,
-                                reason: `一键全量批量平仓 (${isHedge ? '平对冲仓' : '平原主仓'})`
+                        const fetchPromise = posEx === 'OKX'
+                            ? fetch("/api/okx/order", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                    apiKey: okxApiKey,
+                                    apiSecret: okxApiSecret,
+                                    passphrase: okxPassphrase,
+                                    isSimulated: isOkxSimulated,
+                                    symbol: cleanSymbol,
+                                    side: pos.side,
+                                    action: "CLOSE",
+                                    quantity: pos.amount
+                                })
                             })
-                        });
+                            : fetch("/api/binance/order", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                    apiKey,
+                                    apiSecret,
+                                    symbol: cleanSymbol,
+                                    side: pos.side,
+                                    action: "CLOSE",
+                                    quantity: pos.amount,
+                                    isManual: true,
+                                    isHedge,
+                                    isBatch: true,
+                                    reason: `一键全量批量平仓 (${isHedge ? '平对冲仓' : '平原主仓'})`
+                                })
+                            });
 
-                        // ⚡ 双通道毫秒级竞速确认：只要 WebSocket 监听到成交，立即抢先完成平仓确认！
+                        // ⚡ 双通道毫秒级竞速确认：仅币安仓位监听币安 WebSocket 极速确认，欧易仓位等待 /api/okx/order 返回
                         let cleanupTradeListener: (() => void) | null = null;
-                        const wsFastTrackPromise = new Promise<any>((resolve) => {
-                            const onTrade = (e: Event) => {
-                                const trade = (e as CustomEvent).detail;
-                                if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
-                                const isClose = trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== 0) || (trade.orderStatus === "FILLED");
-                                if (isClose) {
-                                    resolve({
-                                        success: true,
-                                        orderId: trade.orderId,
-                                        isFromWs: true,
-                                        tradeData: trade
-                                    });
-                                }
-                            };
-                            window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                            cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
-                        });
+                        const wsFastTrackPromise = posEx === 'BINANCE'
+                            ? new Promise<any>((resolve) => {
+                                const onTrade = (e: Event) => {
+                                    const trade = (e as CustomEvent).detail;
+                                    if (!trade || normalizeSymbol(trade.symbol) !== cleanSymbol) return;
+                                    const isClose = trade.action === "CLOSE" || trade.reduceOnly || trade.closePosition || (trade.realizedPnl !== 0) || (trade.orderStatus === "FILLED");
+                                    if (isClose) {
+                                        resolve({
+                                            success: true,
+                                            orderId: trade.orderId,
+                                            isFromWs: true,
+                                            tradeData: trade
+                                        });
+                                    }
+                                };
+                                window.addEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                                cleanupTradeListener = () => window.removeEventListener("BINANCE_TRADE_CONFIRMED", onTrade);
+                            })
+                            : new Promise<any>(() => {});
 
                         const fetchWrapPromise = fetchPromise.then(async res => {
                             const ok = res.ok;
@@ -4326,36 +5481,41 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 }
             }
 
-            // 🛡️ 【服务端权威全仓核验与兜底追平闭环】：直接读取币安 /fapi/v2/positionRisk 真实持仓，确保任何首轮漏平、数量偏差或手机 App 残留仓位被 100% 追平或真实回显！
+            // 🛡️ 【服务端权威全仓核验与兜底追平闭环】：仅在存在币安持仓或币安为主平台且已配置币安密钥时执行币安清剿
             let remainingOnBinance: Position[] | null = null;
-            try {
-                const sweepRes = await fetch("/api/binance/close-all-positions", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ apiKey, apiSecret }),
-                    signal: AbortSignal.timeout(25000)
-                });
-                if (sweepRes.ok) {
-                    const sweepJson = await sweepRes.json().catch(() => null);
-                    if (sweepJson && Array.isArray(sweepJson.closedPositions) && sweepJson.closedPositions.length > 0) {
-                        sweepJson.closedPositions.forEach((cp: any) => {
-                            if (simulatorRef.current && cp.orderId && cp.orderId !== "ALREADY_CLOSED") {
-                                simulatorRef.current.addLog(
-                                    "SUCCESS",
-                                    `🛡️ [服务端权威兜底追平成功] 币种: ${formatCoin(cp.symbol)} | 方向: ${cp.side} | 真实平仓数量: ${cp.qty} | 订单号: ${cp.orderId}`
-                                );
-                            }
-                        });
+            if (isReal && apiKey && apiSecret && (hasBinancePositions || activeEx === 'BINANCE')) {
+                try {
+                    const sweepRes = await fetch("/api/binance/close-all-positions", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ apiKey, apiSecret }),
+                        signal: AbortSignal.timeout(25000)
+                    });
+                    if (sweepRes.ok) {
+                        const sweepJson = await sweepRes.json().catch(() => null);
+                        if (sweepJson && Array.isArray(sweepJson.closedPositions) && sweepJson.closedPositions.length > 0) {
+                            sweepJson.closedPositions.forEach((cp: any) => {
+                                if (simulatorRef.current && cp.orderId && cp.orderId !== "ALREADY_CLOSED") {
+                                    simulatorRef.current.addLog(
+                                        "SUCCESS",
+                                        `🛡️ [服务端权威兜底追平成功] 币种: ${formatCoin(cp.symbol)} | 方向: ${cp.side} | 真实平仓数量: ${cp.qty} | 订单号: ${cp.orderId}`
+                                    );
+                                }
+                            });
+                        }
+                        if (sweepJson && Array.isArray(sweepJson.remainingPositions)) {
+                            remainingOnBinance = sweepJson.remainingPositions.map((p: any) => ({ ...p, exchange: 'BINANCE' as const }));
+                        }
                     }
-                    if (sweepJson && Array.isArray(sweepJson.remainingPositions)) {
-                        remainingOnBinance = sweepJson.remainingPositions;
-                    }
+                } catch (sweepErr: any) {
+                    console.warn("[BatchClose] Authoritative close-all sweep warning:", sweepErr?.message || sweepErr);
                 }
-            } catch (sweepErr: any) {
-                console.warn("[BatchClose] Authoritative close-all sweep warning:", sweepErr?.message || sweepErr);
             }
 
-            const finalRemainingPositions = remainingOnBinance !== null ? remainingOnBinance : failedClosePositions;
+            const failedOkxPositions = failedClosePositions.filter(p => (p.exchange || activeEx) === 'OKX');
+            const finalRemainingPositions = remainingOnBinance !== null
+                ? [...remainingOnBinance, ...failedOkxPositions]
+                : failedClosePositions;
 
             if (finalRemainingPositions.length === 0) {
                 // ✅ 100% 权威确认币安合约账户已无任何残留持仓！
@@ -4417,8 +5577,11 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             }
 
             // Sync real-time positions instantly after order placement
-            if (typeof (window as any).triggerApiSync === "function") {
+            if ((hasBinancePositions || activeEx === 'BINANCE') && typeof (window as any).triggerApiSync === "function") {
                 (window as any).triggerApiSync(true);
+            }
+            if ((hasOkxPositions || activeEx === 'OKX') && typeof (window as any).triggerOkxSync === "function") {
+                (window as any).triggerOkxSync(true);
             }
         } else {
             // Simulated Batch Close
@@ -4501,15 +5664,21 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         simulatorRef.current?.openBatchPositions('BTCUSDT', 'RANDOM', 5, 100, false, 'BOTH', '24H', 10);
     };
 
-    // 🔒【单币主动刷新与币安实际持仓/流水对账引擎】
+    // 🔒【单币主动刷新与币安/欧易实际持仓/流水对账引擎】
     const handleVerifyPosition = async (position: Position | string) => {
         let cleanSymbol = typeof position === 'string' ? normalizeSymbol(position) : normalizeSymbol(position.symbol);
         if (isMemeScaledCoin(cleanSymbol) && !cleanSymbol.startsWith('1000')) {
             cleanSymbol = '1000' + cleanSymbol;
         }
         const isReal = settingsRef.current.system.realTrading;
+        const posExchange: 'BINANCE' | 'OKX' =
+            (typeof position !== 'string' ? position.exchange : undefined) ||
+            settingsRef.current.system.activeExchange ||
+            'BINANCE';
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const isOkxRoute = posExchange === 'OKX' && (isReal || isOkxSimulated);
 
-        if (!isReal) {
+        if (!isReal && !isOkxRoute) {
             // 模拟模式：核对本地交易记录与持仓开仓价
             if (typeof position !== 'string') {
                 simulatorRef.current?.verifyPosition(position, tradeLogs);
@@ -4522,6 +5691,70 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 } else {
                     simulatorRef.current?.addLog('INFO', `ℹ️ [模拟模式] 已查询 ${cleanSymbol}：当前本地无此币模拟持仓记录`);
                 }
+            }
+            return;
+        }
+
+        if (isOkxRoute) {
+            const okxApiKey = settingsRef.current.system.okxApiKey;
+            const okxApiSecret = settingsRef.current.system.okxApiSecret;
+            const okxPassphrase = settingsRef.current.system.okxPassphrase;
+            if (!okxApiKey || !okxApiSecret || !okxPassphrase) {
+                simulatorRef.current?.addLog('WARNING', `⚠️ [单币对账] 欧易 (${isOkxSimulated ? '模拟盘' : '实盘'}) 已开启，但未配置完整欧易 API 密钥与 Passphrase`);
+                return;
+            }
+            simulatorRef.current?.addLog('INFO', `🔄 [欧易单币主动对账] 正在向欧易${isOkxSimulated ? '模拟盘' : '实盘'}核对 ${cleanSymbol} 的真实 SWAP 持仓...`);
+            try {
+                const okxRes = await fetch('/api/okx/account', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        apiKey: okxApiKey,
+                        apiSecret: okxApiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated
+                    })
+                }).then(r => r.json()).catch(err => ({ success: false, error: err.message || err }));
+
+                if (okxRes && okxRes.success && Array.isArray(okxRes.activePositions)) {
+                    const matched = okxRes.activePositions
+                        .filter((p: any) => normalizeSymbol(String(p.symbol || '')) === cleanSymbol && Number(p.amount || 0) > 0.000001)
+                        .map((p: any) => ({ ...p, exchange: 'OKX' as const }));
+
+                    if (simulatorRef.current) {
+                        const currentPositions = simulatorRef.current.getPositions();
+                        const otherPositions = currentPositions.filter(
+                            p => !(normalizeSymbol(p.symbol) === cleanSymbol && (p.exchange || 'BINANCE') === 'OKX')
+                        );
+                        if (matched.length > 0) {
+                            const combined = [...otherPositions, ...matched];
+                            simulatorRef.current.setPositions(combined);
+                            const enriched = simulatorRef.current.getPositions();
+                            setBinanceRealPositions(enriched);
+                            setPositions(enriched);
+                            matched.forEach((mp: any) => {
+                                simulatorRef.current?.addLog('SUCCESS', `🟢 [欧易单币对账成功] 持有 ${cleanSymbol} ${mp.side} | 数量: ${mp.amount} | 开仓均价: ${mp.entryPrice} | 浮盈: ${mp.unrealizedPnL >= 0 ? '+' : ''}${Number(mp.unrealizedPnL || 0).toFixed(4)} USDT`);
+                            });
+                            audioService.speak(`${cleanSymbol}已同步欧易持仓`);
+                        } else {
+                            simulatorRef.current.addLog('INFO', `⚪ [欧易单币对账反馈] 欧易实际持仓为 0：${cleanSymbol} 当前无 SWAP 持仓`);
+                            const existing = currentPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && (p.exchange || 'BINANCE') === 'OKX');
+                            const isRecentlyOpened = existing && existing.entryTime && (Date.now() - existing.entryTime < 30000);
+                            if (existing && !isRecentlyOpened) {
+                                simulatorRef.current.setPositions(otherPositions);
+                                const enriched = simulatorRef.current.getPositions();
+                                setBinanceRealPositions(enriched);
+                                setPositions(enriched);
+                                simulatorRef.current.addLog('WARNING', `⚠️ [欧易单币对账校准] 检测到 ${cleanSymbol} 在欧易实际持仓为 0，已同步清理本地悬空持仓`);
+                            }
+                        }
+                    }
+                } else {
+                    const err = okxRes?.error || '欧易账户查询异常';
+                    simulatorRef.current?.addLog('WARNING', `⚠️ [欧易单币对账提示] ${err}`);
+                }
+            } catch (e: any) {
+                simulatorRef.current?.addLog('DANGER', `🚨 [欧易单币对账失败] 主动刷新异常: ${e.message || e}`);
             }
             return;
         }
@@ -4596,16 +5829,17 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             unrealizedPnLPercentage: (entryPrice > 0) ? (unPnl / (amt * entryPrice)) * 100 : 0,
                             leverage,
                             maintMargin,
-                            entryTime: Date.now()
+                            entryTime: Date.now(),
+                            exchange: 'BINANCE'
                         } as Position);
 
                         simulatorRef.current?.addLog('SUCCESS', `🟢 [单币对账成功] 币安实际持有 ${cleanSymbol} ${side} | 数量: ${amt} (约 ${totalVal} USDT) | 开仓均价: ${entryPrice} | 浮动盈亏: ${unPnl >= 0 ? '+' : ''}${unPnl.toFixed(4)} USDT | 已精准同步持仓与流水！`);
                     }
 
-                    // 保留其他币种持仓不变，仅更新/替换该指定币种的真实持仓
+                    // 保留其他币种与其他交易所持仓不变，仅更新/替换该指定币种的币安真实持仓
                     if (simulatorRef.current) {
                         const currentPositions = simulatorRef.current.getPositions();
-                        const otherPositions = currentPositions.filter(p => normalizeSymbol(p.symbol) !== cleanSymbol);
+                        const otherPositions = currentPositions.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && (p.exchange || 'BINANCE') === 'BINANCE'));
                         const combined = [...otherPositions, ...incomingPositions];
                         simulatorRef.current.setPositions(combined);
                         const enriched = simulatorRef.current.getPositions();
@@ -4619,7 +5853,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     
                     // 检查本地若存在超过 30 秒的悬空持仓，则同步校准清理
                     if (simulatorRef.current) {
-                        const existing = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol);
+                        const existing = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && (p.exchange || 'BINANCE') === 'BINANCE');
                         const isRecentlyOpened = existing && existing.entryTime && (Date.now() - existing.entryTime < 30000);
                         if (existing && !isRecentlyOpened) {
                             simulatorRef.current.removePositionLocally(cleanSymbol, existing.side);
@@ -4699,16 +5933,22 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
     const handleManualHedge = async (position: Position) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
         const hedgeSide = position.side === PositionSide.LONG ? PositionSide.SHORT : PositionSide.LONG;
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const isReal = settings.system.realTrading;
+        const isOkxSimulated = !!settings.system.okxSimulated;
+        const isOkxRoute = posExchange === 'OKX' && (isReal || isOkxSimulated);
+        const isBinanceRoute = posExchange === 'BINANCE' && isReal;
         
         // Prevent manual hedge duplication
         if (simulatorRef.current) {
             const activePositions = simulatorRef.current.getPositions();
             const existingHedge = activePositions.find(p => 
                 normalizeSymbol(p.symbol) === cleanSymbol && 
-                p.side === hedgeSide
+                p.side === hedgeSide &&
+                (p.exchange || 'BINANCE') === posExchange
             );
             if (existingHedge) {
-                alert(`🛡️ [手动对冲拦截] 该品种已存在 ${hedgeSide} 方向的对冲单，请勿重复开仓！`);
+                alert(`🛡️ [手动对冲拦截] 该品种 (${posExchange}) 已存在 ${hedgeSide} 方向的对冲单，请勿重复开仓！`);
                 return;
             }
         }
@@ -4725,38 +5965,56 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         const initialCostUsdt = originalQty * (position.entryPrice || livePrice);
         const hedgeAmountUsdt = initialCostUsdt * (activeHedgeRatio / 100);
 
-        if (settings.system.realTrading) {
-            const apiKey = settings.system.binanceApiKey;
-            const apiSecret = settings.system.binanceApiSecret;
-            if (!apiKey || !apiSecret) {
-                alert("错误: 实盘交易已开启，但未配置币安 API Key 或 Secret Key！");
+        if (isOkxRoute || isBinanceRoute) {
+            const apiKey = isOkxRoute ? settings.system.okxApiKey : settings.system.binanceApiKey;
+            const apiSecret = isOkxRoute ? settings.system.okxApiSecret : settings.system.binanceApiSecret;
+            const okxPassphrase = settings.system.okxPassphrase;
+            if (!apiKey || !apiSecret || (isOkxRoute && !okxPassphrase)) {
+                alert(`错误: ${isOkxRoute ? '欧易 (OKX)' : '币安'}交易已激活，但未配置完整 API 密钥${isOkxRoute ? '与 Passphrase' : ''}！`);
                 if (simulatorRef.current) {
-                    simulatorRef.current.addLog("DANGER", "手动对冲失败: 未配置实盘 API 密钥");
+                    simulatorRef.current.addLog("DANGER", `手动对冲失败: 未配置 ${posExchange} API 密钥`);
                 }
                 return;
             }
 
+            const exLabel = isOkxRoute ? (isOkxSimulated ? '欧易模拟盘' : '欧易实盘') : '币安实盘';
             if (simulatorRef.current) {
                 const estQty = (hedgeAmountUsdt / (livePrice || 1)).toFixed(4);
-                simulatorRef.current.addLog("INFO", `⚡ [实盘手动对冲] 【手动操作】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${hedgeSide === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 委托数量: ${estQty} | 委托金额: ${hedgeAmountUsdt.toFixed(2)} USDT`);
+                simulatorRef.current.addLog("INFO", `⚡ [${exLabel}手动对冲] 【手动操作】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${hedgeSide === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 委托数量: ${estQty} | 委托金额: ${hedgeAmountUsdt.toFixed(2)} USDT`);
             }
 
             try {
-                const response = await fetch("/api/binance/order", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        apiKey,
-                        apiSecret,
-                        symbol: cleanSymbol,
-                        side: hedgeSide,
-                        action: "OPEN",
-                        amountUsdt: hedgeAmountUsdt,
-                        isManual: true,
-                        isHedge: true,
-                        reason: `用户手动防爆对冲开仓 (${hedgeSide === 'LONG' ? '做多' : '做空'})`
+                const response = isOkxRoute
+                    ? await fetch("/api/okx/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            passphrase: okxPassphrase,
+                            isSimulated: isOkxSimulated,
+                            symbol: cleanSymbol,
+                            side: hedgeSide,
+                            action: "OPEN",
+                            amountUsdt: hedgeAmountUsdt,
+                            leverage: position.leverage || settings.system.defaultLeverage || 20
+                        })
                     })
-                });
+                    : await fetch("/api/binance/order", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            apiKey,
+                            apiSecret,
+                            symbol: cleanSymbol,
+                            side: hedgeSide,
+                            action: "OPEN",
+                            amountUsdt: hedgeAmountUsdt,
+                            isManual: true,
+                            isHedge: true,
+                            reason: `用户手动防爆对冲开仓 (${hedgeSide === 'LONG' ? '做多' : '做空'})`
+                        })
+                    });
 
                 const resData = await response.json();
                 if (response.ok && resData.success) {
@@ -4767,11 +6025,13 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         const hedgePrice = resData.price || livePrice;
                         const hedgeQty = Number(resData.qty || (hedgeAmountUsdt / hedgePrice) || 0);
                         const hedgeUsdt = (hedgeQty * hedgePrice).toFixed(2);
-                        simulatorRef.current.addLog("SUCCESS", `⚡ [币安实盘确认] 【手动操作】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${hedgeSide === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 成交均价: ${hedgePrice} USDT | 成交数量: ${hedgeQty.toFixed(4)} | 成交金额: ${hedgeUsdt} USDT | 币安订单号: ${resData.orderId}`);
+                        simulatorRef.current.addLog("SUCCESS", `⚡ [${exLabel}确认] 【手动操作】|【防爆对冲开仓】|【防爆对冲仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${hedgeSide === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 成交均价: ${hedgePrice} USDT | 成交数量: ${hedgeQty.toFixed(4)} | 成交金额: ${hedgeUsdt} USDT | 订单号: ${resData.orderId}`);
                     }
-                    audioService.speak("实盘手动对冲成功");
+                    audioService.speak("手动对冲成功");
 
-                    if (typeof (window as any).triggerApiSync === "function") {
+                    if (isOkxRoute && typeof (window as any).triggerOkxSync === "function") {
+                        (window as any).triggerOkxSync(true);
+                    } else if (!isOkxRoute && typeof (window as any).triggerApiSync === "function") {
                         (window as any).triggerApiSync();
                     }
 
@@ -4803,7 +6063,8 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             mainPositionId: position.entryId,
                             triggerReason: '手动点击对冲',
                             correlationId: position.correlationId,
-                            reopenCount: position.reopenCount
+                            reopenCount: position.reopenCount,
+                            exchange: posExchange
                         };
                         
                         // Add single unified TradeLog for the hedge position BEFORE setPositions to prevent duplicate creation
@@ -4851,22 +6112,24 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         setPositions([...updatedPositions]);
                         setBinanceRealPositions([...updatedPositions]);
 
-                        if (typeof (window as any).triggerApiSync === "function") {
+                        if (isOkxRoute && typeof (window as any).triggerOkxSync === "function") {
+                            (window as any).triggerOkxSync(true);
+                        } else if (!isOkxRoute && typeof (window as any).triggerApiSync === "function") {
                             (window as any).triggerApiSync(true, cleanSymbol);
                         }
                     }
                 } else {
                     const errMsg = resData.error || "未知交易所错误";
                     if (simulatorRef.current) {
-                        simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 手动对冲失败: ${errMsg}`);
+                        simulatorRef.current.addLog("DANGER", `⚡ [${exLabel}] 手动对冲失败: ${errMsg}`);
                     }
-                    alert(`币安实盘手动对冲失败:\n${errMsg}`);
+                    alert(`${exLabel}手动对冲失败:\n${errMsg}`);
                 }
             } catch (e: any) {
                 if (simulatorRef.current) {
-                    simulatorRef.current.addLog("DANGER", `⚡ [币安实盘] 手动对冲网络异常: ${e.message || e}`);
+                    simulatorRef.current.addLog("DANGER", `⚡ [${exLabel}] 手动对冲网络异常: ${e.message || e}`);
                 }
-                alert(`币安实盘手动对冲网络异常:\n${e.message || e}`);
+                alert(`${exLabel}手动对冲网络异常:\n${e.message || e}`);
             }
         } else {
             if (simulatorRef.current) {
@@ -4887,9 +6150,11 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             return;
         }
         const cutAmount = currentAmount * (cutRatio / 100);
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
+        const shouldDispatch = settingsRef.current.system.realTrading || (posExchange === 'OKX' && !!settingsRef.current.system.okxSimulated);
         
-        if (settingsRef.current.system.realTrading) {
-            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在向币安发送市价砍仓请求: ${cleanSymbol} ${position.side} | 削减比例: ${cutRatio}% | 数量: ${cutAmount.toFixed(4)}...`);
+        if (shouldDispatch) {
+            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在向${posExchange === 'OKX' ? '欧易' : '币安'}发送市价砍仓请求: ${cleanSymbol} ${position.side} | 削减比例: ${cutRatio}% | 数量: ${cutAmount.toFixed(4)}...`);
             audioService.speak(`${cleanSymbol}手动断臂砍仓`);
             await handleAutoClose(position, `3. 手动断臂求生: 交易员手动砍仓 ${cutRatio}%`, cutAmount, cutRatio, true);
         } else {
@@ -4907,8 +6172,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
     // 🔒 [手动断臂求生：补仓]
     const handleManualRefill = async (position: Position) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
         const allPositions = simulatorRef.current ? simulatorRef.current.getPositions() : positions;
-        const opposingPos = allPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side !== position.side);
+        const opposingPos = allPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side !== position.side && (p.exchange || 'BINANCE') === posExchange);
         
         let refillAmount = position.amputatedAmount || 0;
         if (refillAmount <= 0.0001 && opposingPos && opposingPos.amount > position.amount) {
@@ -4923,8 +6189,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             return;
         }
 
-        if (settingsRef.current.system.realTrading) {
-            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在向币安发送市价补仓请求: ${cleanSymbol} ${position.side} | 补回数量: ${refillAmount.toFixed(4)}...`);
+        const shouldDispatch = settingsRef.current.system.realTrading || (posExchange === 'OKX' && !!settingsRef.current.system.okxSimulated);
+        if (shouldDispatch) {
+            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在向${posExchange === 'OKX' ? '欧易' : '币安'}发送市价补仓请求: ${cleanSymbol} ${position.side} | 补回数量: ${refillAmount.toFixed(4)}...`);
             audioService.speak(`${cleanSymbol}手动回踩补仓`);
             await handleAutoOpenRefill(position, refillAmount, `3. 手动断臂求生: 交易员手动回踩补仓`, true);
         } else {
@@ -4945,19 +6212,21 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
     // 🔒 [手动断臂求生：成对清仓]
     const handleManualClosePair = async (position: Position) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
+        const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
         const allPositions = simulatorRef.current ? simulatorRef.current.getPositions() : positions;
-        const opposingPos = allPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side !== position.side);
+        const opposingPos = allPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side !== position.side && (p.exchange || 'BINANCE') === posExchange);
         
         audioService.speak(`${cleanSymbol}手动成对清仓`);
-        simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在对 ${cleanSymbol} 执行成对双向清仓...`);
+        simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在对 ${cleanSymbol} (${posExchange}) 执行成对双向清仓...`);
 
-        if (settingsRef.current.system.realTrading) {
+        const shouldDispatch = settingsRef.current.system.realTrading || (posExchange === 'OKX' && !!settingsRef.current.system.okxSimulated);
+        if (shouldDispatch) {
             const promises: Promise<any>[] = [];
             if (opposingPos && opposingPos.amount > 0.0001) {
-                promises.push(handleClosePosition(opposingPos.symbol, opposingPos.side));
+                promises.push(handleClosePosition(opposingPos.symbol, opposingPos.side, opposingPos.exchange || posExchange));
             }
             if (position.amount > 0.0001) {
-                promises.push(handleClosePosition(position.symbol, position.side));
+                promises.push(handleClosePosition(position.symbol, position.side, position.exchange || posExchange));
             }
             await Promise.all(promises);
             if (simulatorRef.current) {
@@ -4967,7 +6236,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 setPositions(updated);
                 setTradeLogs([...simulatorRef.current.tradeLogs]);
             }
-            if (typeof (window as any).triggerApiSync === "function") {
+            if (posExchange === 'OKX' && typeof (window as any).triggerOkxSync === "function") {
+                (window as any).triggerOkxSync(true);
+            } else if (posExchange === 'BINANCE' && typeof (window as any).triggerApiSync === "function") {
                 (window as any).triggerApiSync(true, cleanSymbol);
             }
         } else {
@@ -5138,6 +6409,11 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         }
     }, [settings]);
 
+    // 同步当前活跃持仓到独立 K 线数据库（预存 300 根信号/通用周期 K 线并守护 WS 广播流）
+    useEffect(() => {
+        positionKlineStore.syncActivePositions(positions);
+    }, [positions]);
+
     if (bootError) {
         return (
             <div className="h-screen w-full bg-slate-950 flex flex-col items-center justify-center p-6 text-center">
@@ -5239,6 +6515,33 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         }));
                         if (realPositions) {
                             setBinanceRealPositions(realPositions);
+                        }
+                    }}
+                    onUpdateOkxRealBalance={(equity, available, realPositions) => {
+                        const safeEquity = typeof equity === 'number' && !isNaN(equity) ? equity : (Number(equity) || 0);
+                        const safeAvail = typeof available === 'number' && !isNaN(available) ? available : safeEquity;
+                        const activeEx = settingsRef.current.system.activeExchange || 'BINANCE';
+                        if (simulatorRef.current && activeEx === 'OKX' && safeEquity > 0) {
+                            simulatorRef.current.updateRealBalance(safeEquity);
+                        }
+                        setAccount(prev => ({
+                            ...prev,
+                            okxRealBalance: safeEquity,
+                            okxAvailableBalance: safeAvail,
+                            ...(activeEx === 'OKX' ? {
+                                marginBalance: safeEquity,
+                                totalBalance: safeEquity,
+                                maintenanceMargin: realPositions ? realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) : 0,
+                                marginRatio: realPositions && realPositions.length > 0 && safeEquity > 0 ? (realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) / safeEquity * 100) : 0
+                            } : {})
+                        }));
+                        if (realPositions && simulatorRef.current) {
+                            const taggedOkx = realPositions.map((p: any) => ({ ...p, exchange: 'OKX' as const }));
+                            const nonOkx = simulatorRef.current.getPositions().filter(p => p && p.exchange !== 'OKX');
+                            simulatorRef.current.setPositions([...nonOkx, ...taggedOkx]);
+                            const enriched = simulatorRef.current.getPositions();
+                            setBinanceRealPositions(enriched);
+                            setPositions(enriched);
                         }
                     }}
                 />
@@ -5479,8 +6782,8 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 />
             )}
 
-            {/* 🛡️ IP 未加白-仅限模拟状态栏轻量提醒与点击复现入口 */}
-            {isIpUnconfirmed && !ipChangeAlertData && (
+            {/* 🛡️ IP 未加白-仅限模拟状态栏轻量提醒与点击复现入口（主平台为欧易时自动屏蔽） */}
+            {isIpUnconfirmed && !ipChangeAlertData && (settings.system.activeExchange || 'BINANCE') !== 'OKX' && (
                 <div className="fixed top-3 right-20 z-[9990] animate-in fade-in duration-300">
                     <button
                         type="button"

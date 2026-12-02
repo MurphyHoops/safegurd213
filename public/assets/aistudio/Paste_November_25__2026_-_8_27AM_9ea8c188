@@ -1,0 +1,1450 @@
+# 任务指令：直接落盘「侦察兵获取运行（Copy-Signal Bridge）」完整代码并挂载至顶栏
+
+请严格按照以下提供的完整文件代码，在项目中创建独立目录 `src/copySignal/` 下的 4 个文件，并在主界面顶栏将原 `打开智能扫描器` 按钮拆分为左右 50% / 50% 双按钮布局进行挂载。
+
+## 严格执行纪律（禁止自由发挥破坏现有逻辑）
+1. **零侵入旧代码：** 严禁修改现有 List 1~6 选币漏斗、原有扫描器组件内部逻辑、K线指标或核心防爆仓算法。
+2. **文件原样落盘：** 下方提供的 4 个文件已包含完整中文 UI、冷启动历史仓位免疫、重启持久化防复开、多侦察兵虚拟子账本隔离、单向防爆仓接管状态机（`SCOUT_CONTROL` -> `RESCUE_TAKEOVER`）及模拟盘隔离，请完整写入对应路径，仅在最后对接主账号真实下单回调函数与标记价格查询函数（适配器模式）。
+3. **顶栏挂载位置：** 找到主界面「实盘控制台」区域中原本渲染 `打开智能扫描器` 的按钮位置，将其包裹在一个 `grid grid-cols-2 gap-2`（或 `flex gap-2` 左右各 `flex-1`）的容器中：左边保留原 `打开智能扫描器` 按钮，右边渲染下方提供的 `<ScoutLauncherButton />` 并在外层挂载 `<CopySignalModal />`。
+
+---
+
+## 文件 1：`src/copySignal/copySignalTypes.ts`（全量类型与常量定义）
+
+```typescript
+export type CopyRunMode = 'SIMULATION' | 'LIVE';
+
+export type ExitStrategyMode =
+  | 'ASYMMETRIC_RESCUE' // 盈利跟单员 + 亏损交防爆仓（默认推荐）
+  | 'STRICT_FOLLOW'     // 完全同步跟随带单员平仓
+  | 'RESCUE_ONLY';      // 仅跟开仓，全程交由防爆仓接管
+
+export type SlotControlOwner =
+  | 'SCOUT_CONTROL'     // 带单员控制中（防爆仓静默）
+  | 'RESCUE_TAKEOVER';  // 防爆仓已单向接管（已屏蔽带单员割肉平仓信号）
+
+export type SlotStatus =
+  | 'ACTIVE'            // 持仓活跃中
+  | 'CLOSED_BY_SCOUT'   // 跟随带单员正常平仓
+  | 'CLOSED_BY_RESCUE'  // 防爆仓解套或硬止损平仓
+  | 'CLOSED_MANUAL'     // 用户在面板点击独立平仓
+  | 'CLOSED_EXTERNALLY';// 核销发现交易所主账号实际持仓已归零
+
+export interface ScoutAccountConfig {
+  id: string;
+  name: string;                 // 侦察兵备注名，如：侦察兵1号 - 稳健波段王
+  apiKey: string;               // 只读 API Key
+  apiSecret: string;            // 只读 Secret Key
+  enabled: boolean;             // 单路启停开关
+  notionalUsdt: number;         // 单笔开仓名义价值（USDT 合约总价值，免疫杠杆差异）
+  maxSlippagePct: number;       // 最大允许滑点百分比，如 1.5
+  onlyFirstEntryPerSymbol: boolean; // 同币种同方向仅跟首单，防连续加仓
+  exitStrategy: ExitStrategyMode;
+  rescueTriggerLossPct: number; // 触发防爆仓接管的浮亏阈值（负数，如 -8.0）
+  wsStatus: 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'ERROR';
+  lastHeartbeat?: number;
+  errorMsg?: string;
+}
+
+export interface GlobalCopyConfig {
+  runMode: CopyRunMode;             // 默认 SIMULATION（模拟演练，绝不发实盘单且不弹IP告警）
+  maxTotalMarginPct: number;        // 跟单总保证金占主账号资金上限（%），默认 30
+  maxConcurrentRescues: number;     // 防爆仓同时接管上限（币种数），默认 3
+  hardStopLossWhenFullPct: number;  // 接管队列满额时的硬止损线（%），默认 -12
+  min24hVolumeUsdt: number;         // 最小 24H 成交额过滤（USDT），默认 20_000_000
+  symbolBlacklist: string[];        // 币种黑名单，如 ['PEPEUSDT']
+}
+
+export interface VirtualPositionSlot {
+  slotId: string;               // 唯一虚拟槽位 ID
+  scoutId: string;              // 归属侦察兵 ID
+  scoutName: string;            // 归属侦察兵名称
+  sourceOrderId: string;        // 侦察兵原始成交订单号
+  symbol: string;               // 交易对，如 ETHUSDT
+  positionSide: 'LONG' | 'SHORT';
+  entryPrice: number;           // 主账号实际（或模拟）开仓均价
+  exactQty: number;             // 主账号该槽位专属精确张数（含防爆仓补仓累加）
+  initialNotionalUsdt: number;  // 初始名义价值
+  controlOwner: SlotControlOwner;
+  status: SlotStatus;
+  rescueAddCount: number;       // 防爆仓已补仓次数
+  openedAt: number;
+  closedAt?: number;
+  closeReason?: string;
+}
+
+export interface CopyAuditLog {
+  id: string;
+  timestamp: number;
+  scoutName: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  action: string;
+  detail: string;
+  level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
+}
+
+export interface CopySignalPersistedState {
+  globalConfig: GlobalCopyConfig;
+  scouts: ScoutAccountConfig[];
+  slots: VirtualPositionSlot[];
+  processedSignalIds: string[];     // 防重启复开指纹账本：`${scoutId}_${symbol}_${orderId}`
+  baselineIgnoredKeys: string[];    // 冷启动历史老仓位快照指纹：`${scoutId}_${symbol}_${positionSide}`
+  logs: CopyAuditLog[];
+}
+
+export const DEFAULT_GLOBAL_COPY_CONFIG: GlobalCopyConfig = {
+  runMode: 'SIMULATION',
+  maxTotalMarginPct: 30,
+  maxConcurrentRescues: 3,
+  hardStopLossWhenFullPct: -12,
+  min24hVolumeUsdt: 20_000_000,
+  symbolBlacklist: [],
+};
+文件 2：src/copySignal/copySignalStore.ts（持久化防重账本 + 状态管理）
+TypeScript
+import {
+  CopyAuditLog,
+  CopySignalPersistedState,
+  DEFAULT_GLOBAL_COPY_CONFIG,
+  GlobalCopyConfig,
+  ScoutAccountConfig,
+  VirtualPositionSlot,
+} from './copySignalTypes';
+
+const STORAGE_KEY = 'SAFEGUARD_COPY_SIGNAL_LEDGER_V1';
+const MAX_LOGS = 200;
+const MAX_PROCESSED_IDS = 3000;
+
+type Listener = (state: CopySignalPersistedState) => void;
+
+class CopySignalStore {
+  private state: CopySignalPersistedState;
+  private listeners: Set<Listener> = new Set();
+
+  constructor() {
+    this.state = this.loadFromDisk();
+  }
+
+  private loadFromDisk(): CopySignalPersistedState {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CopySignalPersistedState>;
+        // 重启时所有侦察兵 WS 状态重置为 DISCONNECTED，等待引擎重新做冷启动快照后连接
+        const scouts = (parsed.scouts || []).map((s) => ({
+          ...s,
+          wsStatus: 'DISCONNECTED' as const,
+          errorMsg: undefined,
+        }));
+        return {
+          globalConfig: { ...DEFAULT_GLOBAL_COPY_CONFIG, ...(parsed.globalConfig || {}) },
+          scouts,
+          slots: parsed.slots || [],
+          processedSignalIds: parsed.processedSignalIds || [],
+          baselineIgnoredKeys: parsed.baselineIgnoredKeys || [],
+          logs: parsed.logs || [],
+        };
+      }
+    } catch (err) {
+      console.error('[CopySignalStore] 读取持久化账本失败，初始化默认状态:', err);
+    }
+    return {
+      globalConfig: { ...DEFAULT_GLOBAL_COPY_CONFIG },
+      scouts: [],
+      slots: [],
+      processedSignalIds: [],
+      baselineIgnoredKeys: [],
+      logs: [],
+    };
+  }
+
+  private saveToDisk(): void {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+    } catch (err) {
+      console.error('[CopySignalStore] 写入持久化账本失败:', err);
+    }
+  }
+
+  private emit(): void {
+    this.saveToDisk();
+    this.listeners.forEach((fn) => fn(this.state));
+  }
+
+  public getState(): CopySignalPersistedState {
+    return this.state;
+  }
+
+  public subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  public updateGlobalConfig(patch: Partial<GlobalCopyConfig>): void {
+    this.state = {
+      ...this.state,
+      globalConfig: { ...this.state.globalConfig, ...patch },
+    };
+    this.emit();
+  }
+
+  public upsertScout(scout: ScoutAccountConfig): void {
+    const idx = this.state.scouts.findIndex((s) => s.id === scout.id);
+    const nextScouts = [...this.state.scouts];
+    if (idx >= 0) {
+      nextScouts[idx] = scout;
+    } else {
+      nextScouts.push(scout);
+    }
+    this.state = { ...this.state, scouts: nextScouts };
+    this.emit();
+  }
+
+  public updateScoutPatch(scoutId: string, patch: Partial<ScoutAccountConfig>): void {
+    const nextScouts = this.state.scouts.map((s) =>
+      s.id === scoutId ? { ...s, ...patch } : s
+    );
+    this.state = { ...this.state, scouts: nextScouts };
+    this.emit();
+  }
+
+  public removeScout(scoutId: string): void {
+    this.state = {
+      ...this.state,
+      scouts: this.state.scouts.filter((s) => s.id !== scoutId),
+    };
+    this.emit();
+  }
+
+  public isSignalProcessed(fingerprint: string): boolean {
+    return this.state.processedSignalIds.includes(fingerprint);
+  }
+
+  public markSignalProcessed(fingerprint: string): void {
+    if (this.isSignalProcessed(fingerprint)) return;
+    const next = [fingerprint, ...this.state.processedSignalIds].slice(0, MAX_PROCESSED_IDS);
+    this.state = { ...this.state, processedSignalIds: next };
+    this.emit();
+  }
+
+  public setBaselineIgnoredKeys(scoutId: string, keys: string[]): void {
+    const filtered = this.state.baselineIgnoredKeys.filter((k) => !k.startsWith(`${scoutId}_`));
+    this.state = {
+      ...this.state,
+      baselineIgnoredKeys: [...filtered, ...keys],
+    };
+    this.emit();
+  }
+
+  public addSlot(slot: VirtualPositionSlot): void {
+    this.state = {
+      ...this.state,
+      slots: [slot, ...this.state.slots],
+    };
+    this.emit();
+  }
+
+  public updateSlot(slotId: string, patch: Partial<VirtualPositionSlot>): void {
+    const nextSlots = this.state.slots.map((slot) =>
+      slot.slotId === slotId ? { ...slot, ...patch } : slot
+    );
+    this.state = { ...this.state, slots: nextSlots };
+    this.emit();
+  }
+
+  public appendLog(entry: Omit<CopyAuditLog, 'id' | 'timestamp'>): void {
+    const log: CopyAuditLog = {
+      ...entry,
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+    };
+    this.state = {
+      ...this.state,
+      logs: [log, ...this.state.logs].slice(0, MAX_LOGS),
+    };
+    this.emit();
+  }
+}
+
+export const copySignalStore = new CopySignalStore();
+文件 3：src/copySignal/copySignalEngine.ts（冷启动快照 + WS 监听 + 精准映射 + 单向防爆仓移交引擎）
+TypeScript
+import { copySignalStore } from './copySignalStore';
+import { ScoutAccountConfig, VirtualPositionSlot } from './copySignalTypes';
+
+/**
+ * 宿主系统适配器接口：请将现有主账号下单、价格缓存与防爆仓队列函数注入此处
+ */
+export interface MainAccountBridgeAdapter {
+  /** 获取主账号某币种当前最新标记价格/市价 */
+  getMarkPrice: (symbol: string) => number | undefined;
+  /** 获取某币种 24H 成交额（USDT） */
+  get24hVolumeUsdt: (symbol: string) => number | undefined;
+  /** 获取主账号总可用保证金（USDT）与当前跟单已占保证金 */
+  getMarginStatus: () => { totalMarginUsdt: number; usedCopyMarginUsdt: number };
+  /** 获取主账号在交易所的实际持仓张数（用于平仓防溢出与外部平仓核销） */
+  getMainAccountActualQty: (symbol: string, side: 'LONG' | 'SHORT') => number;
+  /** 获取主账号持仓模式是否为双向持仓 */
+  isMainAccountHedgeMode: () => Promise<boolean>;
+  /** 按交易所 stepSize 向下取整张数并校验 minNotional */
+  formatOrderQty: (symbol: string, rawQty: number, price: number) => number;
+  /** 主账号执行真实开仓（仅 LIVE 模式调用） */
+  executeMainOpenOrder: (params: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    qty: number;
+    sourceTag: 'COPY_SIGNAL';
+  }) => Promise<{ filledQty: number; avgPrice: number }>;
+  /** 主账号执行真实只减仓平仓（仅 LIVE 模式调用） */
+  executeMainCloseOrder: (params: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    qty: number;
+  }) => Promise<boolean>;
+  /** 将深度亏损的虚拟槽位单向移交至现有防爆仓/动态补仓队列 */
+  handoffToAntiLiquidationEngine: (slot: VirtualPositionSlot) => void;
+}
+
+class CopySignalEngine {
+  private adapter: MainAccountBridgeAdapter | null = null;
+  private wsMap: Map<string, WebSocket> = new Map();
+  private keepAliveTimers: Map<string, number> = new Map();
+  private monitorTimer: number | null = null;
+
+  public registerAdapter(adapter: MainAccountBridgeAdapter): void {
+    this.adapter = adapter;
+    this.startRiskAndReconcileLoop();
+    // 自动恢复已启用的侦察兵监听
+    const { scouts } = copySignalStore.getState();
+    scouts.forEach((s) => {
+      if (s.enabled) {
+        this.startScoutWatcher(s.id);
+      }
+    });
+  }
+
+  /**
+   * 启动单路侦察兵：持仓模式校验 -> 冷启动老仓位快照免疫 -> 建立 UserDataStream WS
+   */
+  public async startScoutWatcher(scoutId: string): Promise<void> {
+    const scout = copySignalStore.getState().scouts.find((s) => s.id === scoutId);
+    if (!scout || !scout.apiKey || !scout.apiSecret) return;
+
+    this.stopScoutWatcher(scoutId, false);
+    copySignalStore.updateScoutPatch(scoutId, { wsStatus: 'CONNECTING', errorMsg: undefined });
+
+    try {
+      // 1. 前置校验：侦察兵与主账号持仓模式（双向/单向）必须一致，根除 -4061
+      const scoutHedgeMode = await this.fetchScoutDualSidePosition(scout);
+      if (this.adapter) {
+        const mainHedgeMode = await this.adapter.isMainAccountHedgeMode();
+        if (scoutHedgeMode !== mainHedgeMode) {
+          throw new Error(
+            `持仓模式冲突：侦察兵为${scoutHedgeMode ? '双向' : '单向'}，主账号为${mainHedgeMode ? '双向' : '单向'}，请先在交易所统一`
+          );
+        }
+      }
+
+      // 2. 冷启动历史老仓位快照免疫：启动瞬间已有的老仓位只做基准记录，绝不触发新开单
+      const existingPositions = await this.fetchScoutCurrentPositions(scout);
+      const baselineKeys = existingPositions.map(
+        (p) => `${scout.id}_${p.symbol}_${p.positionSide}`
+      );
+      copySignalStore.setBaselineIgnoredKeys(scout.id, baselineKeys);
+
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol: 'SYSTEM',
+        side: 'LONG',
+        action: '冷启动快照完成',
+        detail: `已登记 ${baselineKeys.length} 个历史存量持仓为基准免疫状态，仅监听后续新增成交`,
+        level: 'INFO',
+      });
+
+      // 3. 申请 listenKey 并连接币安合约 User Data Stream WebSocket
+      const listenKey = await this.createListenKey(scout.apiKey);
+      const ws = new WebSocket(`wss://[fstream.binance.com/ws/$](https://fstream.binance.com/ws/$){listenKey}`);
+
+      ws.onopen = () => {
+        copySignalStore.updateScoutPatch(scoutId, {
+          wsStatus: 'CONNECTED',
+          lastHeartbeat: Date.now(),
+          errorMsg: undefined,
+        });
+      };
+
+      ws.onmessage = (evt) => {
+        copySignalStore.updateScoutPatch(scoutId, { lastHeartbeat: Date.now() });
+        this.handleWsMessage(scoutId, evt.data);
+      };
+
+      ws.onerror = () => {
+        copySignalStore.updateScoutPatch(scoutId, {
+          wsStatus: 'ERROR',
+          errorMsg: 'WebSocket 连接异常，等待重连',
+        });
+      };
+
+      ws.onclose = () => {
+        const latest = copySignalStore.getState().scouts.find((s) => s.id === scoutId);
+        if (latest && latest.enabled) {
+          copySignalStore.updateScoutPatch(scoutId, { wsStatus: 'CONNECTING' });
+          window.setTimeout(() => this.startScoutWatcher(scoutId), 5000);
+        }
+      };
+
+      this.wsMap.set(scoutId, ws);
+
+      // 每 30 分钟自动续期 listenKey（防止 60 分钟过期断流）
+      const timer = window.setInterval(() => {
+        this.keepAliveListenKey(scout.apiKey).catch(() => {});
+      }, 30 * 60 * 1000);
+      this.keepAliveTimers.set(scoutId, timer);
+    } catch (err: any) {
+      copySignalStore.updateScoutPatch(scoutId, {
+        wsStatus: 'ERROR',
+        errorMsg: err?.message || '启动监听失败',
+      });
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol: 'SYSTEM',
+        side: 'LONG',
+        action: '监听启动阻断',
+        detail: err?.message || '未知错误',
+        level: 'ERROR',
+      });
+    }
+  }
+
+  public stopScoutWatcher(scoutId: string, markDisabled = true): void {
+    const ws = this.wsMap.get(scoutId);
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      this.wsMap.delete(scoutId);
+    }
+    const timer = this.keepAliveTimers.get(scoutId);
+    if (timer) {
+      window.clearInterval(timer);
+      this.keepAliveTimers.delete(scoutId);
+    }
+    copySignalStore.updateScoutPatch(scoutId, {
+      enabled: markDisabled ? false : undefined,
+      wsStatus: 'DISCONNECTED',
+    });
+  }
+
+  /**
+   * 处理侦察兵 WebSocket 成交事件（ORDER_TRADE_UPDATE）
+   */
+  private async handleWsMessage(scoutId: string, rawData: string): Promise<void> {
+    try {
+      const msg = JSON.parse(rawData);
+      if (msg.e !== 'ORDER_TRADE_UPDATE') return;
+      const o = msg.o;
+      // 仅处理已成交事件
+      if (o.X !== 'FILLED') return;
+
+      const symbol: string = o.s;
+      const orderId: string = String(o.i);
+      const side: 'BUY' | 'SELL' = o.S;
+      const posSideRaw: 'BOTH' | 'LONG' | 'SHORT' = o.ps;
+      const reduceOnly: boolean = Boolean(o.R);
+      const avgPrice: number = parseFloat(o.ap || o.L || '0');
+
+      const fingerprint = `${scoutId}_${symbol}_${orderId}`;
+      if (copySignalStore.isSignalProcessed(fingerprint)) return;
+      copySignalStore.markSignalProcessed(fingerprint);
+
+      // 判定方向与开平仓动作
+      let targetSide: 'LONG' | 'SHORT';
+      let isOpenAction: boolean;
+
+      if (posSideRaw === 'LONG' || posSideRaw === 'SHORT') {
+        targetSide = posSideRaw;
+        isOpenAction =
+          (posSideRaw === 'LONG' && side === 'BUY') ||
+          (posSideRaw === 'SHORT' && side === 'SELL');
+      } else {
+        targetSide = side === 'BUY' ? 'LONG' : 'SHORT';
+        isOpenAction = !reduceOnly;
+      }
+
+      if (isOpenAction) {
+        await this.onScoutOpenSignal(scoutId, symbol, targetSide, avgPrice, orderId);
+      } else {
+        await this.onScoutCloseSignal(scoutId, symbol, targetSide, avgPrice);
+      }
+    } catch (err) {
+      console.error('[CopySignalEngine] 解析推送消息异常:', err);
+    }
+  }
+
+  /**
+   * 侦察兵触发【开仓】信号处理链路
+   */
+  private async onScoutOpenSignal(
+    scoutId: string,
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    scoutAvgPrice: number,
+    orderId: string
+  ): Promise<void> {
+    const state = copySignalStore.getState();
+    const scout = state.scouts.find((s) => s.id === scoutId);
+    if (!scout || !scout.enabled || !this.adapter) return;
+
+    const { globalConfig } = state;
+
+    // 1. 黑名单与流动性过滤
+    if (globalConfig.symbolBlacklist.includes(symbol.toUpperCase())) {
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol,
+        side,
+        action: '开仓已拦截',
+        detail: '命中全局币种黑名单',
+        level: 'WARN',
+      });
+      return;
+    }
+
+    const vol24h = this.adapter.get24hVolumeUsdt(symbol);
+    if (vol24h !== undefined && vol24h < globalConfig.min24hVolumeUsdt) {
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol,
+        side,
+        action: '开仓已拦截',
+        detail: `24H成交额(${(vol24h / 1e6).toFixed(1)}M)低于门槛`,
+        level: 'WARN',
+      });
+      return;
+    }
+
+    // 2. 同侦察兵同币种防叠加校验（仅跟首单）
+    if (scout.onlyFirstEntryPerSymbol) {
+      const hasActiveSame = state.slots.some(
+        (sl) =>
+          sl.scoutId === scoutId &&
+          sl.symbol === symbol &&
+          sl.positionSide === side &&
+          sl.status === 'ACTIVE'
+      );
+      if (hasActiveSame) {
+        copySignalStore.appendLog({
+          scoutName: scout.name,
+          symbol,
+          side,
+          action: '重复加仓拦截',
+          detail: '已开启「同币种仅跟首单」，跳过该带单员的后续加仓',
+          level: 'INFO',
+        });
+        return;
+      }
+    }
+
+    // 3. 全局总保证金安全垫检查
+    const marginInfo = this.adapter.getMarginStatus();
+    if (
+      marginInfo.totalMarginUsdt > 0 &&
+      (marginInfo.usedCopyMarginUsdt / marginInfo.totalMarginUsdt) * 100 >=
+        globalConfig.maxTotalMarginPct
+    ) {
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol,
+        side,
+        action: '资金上限拦截',
+        detail: `跟单占用保证金已达 ${globalConfig.maxTotalMarginPct}% 全局上限`,
+        level: 'WARN',
+      });
+      return;
+    }
+
+    // 4. 滑点熔断保护
+    const currentPrice = this.adapter.getMarkPrice(symbol) || scoutAvgPrice;
+    const slippagePct =
+      scoutAvgPrice > 0 ? (Math.abs(currentPrice - scoutAvgPrice) / scoutAvgPrice) * 100 : 0;
+    if (slippagePct > scout.maxSlippagePct) {
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol,
+        side,
+        action: '滑点熔断跳过',
+        detail: `侦察兵价 ${scoutAvgPrice} vs 当前价 ${currentPrice}，滑点 ${slippagePct.toFixed(2)}% > ${scout.maxSlippagePct}%`,
+        level: 'WARN',
+      });
+      return;
+    }
+
+    // 5. 按名义价值计算张数（彻底免疫杠杆差异）
+    const rawQty = scout.notionalUsdt / currentPrice;
+    const exactQty = this.adapter.formatOrderQty(symbol, rawQty, currentPrice);
+    if (exactQty <= 0) {
+      copySignalStore.appendLog({
+        scoutName: scout.name,
+        symbol,
+        side,
+        action: '精度/最小额不足',
+        detail: `设定名义价值 ${scout.notionalUsdt}U 换算张数低于交易所最小限制`,
+        level: 'ERROR',
+      });
+      return;
+    }
+
+    // 6. 分模式执行（模拟演练 vs 实盘下单）
+    let finalQty = exactQty;
+    let finalPrice = currentPrice;
+
+    if (globalConfig.runMode === 'LIVE') {
+      const res = await this.adapter.executeMainOpenOrder({
+        symbol,
+        side,
+        qty: exactQty,
+        sourceTag: 'COPY_SIGNAL',
+      });
+      finalQty = res.filledQty;
+      finalPrice = res.avgPrice;
+    }
+
+    const initialOwner =
+      scout.exitStrategy === 'RESCUE_ONLY' ? 'RESCUE_TAKEOVER' : 'SCOUT_CONTROL';
+
+    const newSlot: VirtualPositionSlot = {
+      slotId: `SLOT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      scoutId: scout.id,
+      scoutName: scout.name,
+      sourceOrderId: orderId,
+      symbol,
+      positionSide: side,
+      entryPrice: finalPrice,
+      exactQty: finalQty,
+      initialNotionalUsdt: finalQty * finalPrice,
+      controlOwner: initialOwner,
+      status: 'ACTIVE',
+      rescueAddCount: 0,
+      openedAt: Date.now(),
+    };
+
+    copySignalStore.addSlot(newSlot);
+
+    if (initialOwner === 'RESCUE_TAKEOVER') {
+      this.adapter.handoffToAntiLiquidationEngine(newSlot);
+    }
+
+    copySignalStore.appendLog({
+      scoutName: scout.name,
+      symbol,
+      side,
+      action: globalConfig.runMode === 'LIVE' ? '实盘映射开仓成功' : '模拟映射开仓成功',
+      detail: `均价 ${finalPrice}，专属张数 ${finalQty}（约 ${(finalQty * finalPrice).toFixed(1)}U），滑点 ${slippagePct.toFixed(2)}%`,
+      level: 'SUCCESS',
+    });
+  }
+
+  /**
+   * 侦察兵触发【平仓】信号处理链路（同币种精准张数平仓 + 防爆仓接管割肉拦截）
+   */
+  private async onScoutCloseSignal(
+    scoutId: string,
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    scoutClosePrice: number
+  ): Promise<void> {
+    const state = copySignalStore.getState();
+    const scout = state.scouts.find((s) => s.id === scoutId);
+    if (!scout || !this.adapter) return;
+
+    // 仅查找归属于【当前侦察兵】的同币种同向活跃槽位，绝不碰其他侦察兵的同币种持仓
+    const targetSlots = state.slots.filter(
+      (sl) =>
+        sl.scoutId === scoutId &&
+        sl.symbol === symbol &&
+        sl.positionSide === side &&
+        sl.status === 'ACTIVE'
+    );
+
+    if (targetSlots.length === 0) return;
+
+    for (const slot of targetSlots) {
+      // 核心保护：一旦进入防爆仓单向接管，彻底屏蔽带单员后续割肉平仓信号
+      if (slot.controlOwner === 'RESCUE_TAKEOVER') {
+        copySignalStore.appendLog({
+          scoutName: scout.name,
+          symbol,
+          side,
+          action: '已拦截带单员平仓',
+          detail: '该槽位已单向移交防爆仓接管，忽略带单员割肉信号，防止破坏补仓均价',
+          level: 'WARN',
+        });
+        continue;
+      }
+
+      await this.closeSingleSlot(slot, 'CLOSED_BY_SCOUT', `跟随带单员平仓(参考价 ${scoutClosePrice})`);
+    }
+  }
+
+  /**
+   * 精准平掉单个虚拟槽位（双保险防溢出，绝不误平其他带单员的同币种仓位）
+   */
+  public async closeSingleSlot(
+    slot: VirtualPositionSlot,
+    closeStatus: 'CLOSED_BY_SCOUT' | 'CLOSED_BY_RESCUE' | 'CLOSED_MANUAL',
+    reason: string
+  ): Promise<void> {
+    if (!this.adapter || slot.status !== 'ACTIVE') return;
+    const { globalConfig } = copySignalStore.getState();
+
+    if (globalConfig.runMode === 'LIVE') {
+      const actualMainQty = this.adapter.getMainAccountActualQty(slot.symbol, slot.positionSide);
+      const safeCloseQty = this.adapter.formatOrderQty(
+        slot.symbol,
+        Math.min(slot.exactQty, actualMainQty),
+        slot.entryPrice
+      );
+
+      if (safeCloseQty > 0) {
+        await this.adapter.executeMainCloseOrder({
+          symbol: slot.symbol,
+          side: slot.positionSide,
+          qty: safeCloseQty,
+        });
+      }
+    }
+
+    copySignalStore.updateSlot(slot.slotId, {
+      status: closeStatus,
+      closedAt: Date.now(),
+      closeReason: reason,
+    });
+
+    copySignalStore.appendLog({
+      scoutName: slot.scoutName,
+      symbol: slot.symbol,
+      side: slot.positionSide,
+      action: '独立槽位平仓完成',
+      detail: `${reason} | 精准平仓张数: ${slot.exactQty}`,
+      level: 'SUCCESS',
+    });
+  }
+
+  /**
+   * 后台定时循环（每 10 秒）：
+   * 1. 检查 SCOUT_CONTROL 槽位是否触及亏损接管线 -> 单向移交防爆仓
+   * 2. 检查主账号交易所实际持仓是否已被外部手动平光 -> 自动核销本地虚拟槽位
+   */
+  private startRiskAndReconcileLoop(): void {
+    if (this.monitorTimer) window.clearInterval(this.monitorTimer);
+    this.monitorTimer = window.setInterval(async () => {
+      if (!this.adapter) return;
+      const state = copySignalStore.getState();
+      const { globalConfig, slots, scouts } = state;
+
+      const activeSlots = slots.filter((s) => s.status === 'ACTIVE');
+      if (activeSlots.length === 0) return;
+
+      // 统计当前正在防爆仓接管中的独立币种数量
+      const currentRescueSymbols = new Set(
+        activeSlots
+          .filter((s) => s.controlOwner === 'RESCUE_TAKEOVER')
+          .map((s) => `${s.symbol}_${s.positionSide}`)
+      );
+
+      for (const slot of activeSlots) {
+        // 1. 实盘模式下外部手动平仓自动核销
+        if (globalConfig.runMode === 'LIVE') {
+          const actualQty = this.adapter.getMainAccountActualQty(slot.symbol, slot.positionSide);
+          if (actualQty <= 0) {
+            copySignalStore.updateSlot(slot.slotId, {
+              status: 'CLOSED_EXTERNALLY',
+              closedAt: Date.now(),
+              closeReason: '主账号交易所实际持仓已归零（外部手动/一键清仓核销）',
+            });
+            continue;
+          }
+        }
+
+        // 2. 非对称风控：检查是否触及亏损移交防爆仓线
+        const scout = scouts.find((sc) => sc.id === slot.scoutId);
+        if (!scout || slot.controlOwner !== 'SCOUT_CONTROL') continue;
+        if (scout.exitStrategy !== 'ASYMMETRIC_RESCUE') continue;
+
+        const markPrice = this.adapter.getMarkPrice(slot.symbol);
+        if (!markPrice || slot.entryPrice <= 0) continue;
+
+        const pnlPct =
+          slot.positionSide === 'LONG'
+            ? ((markPrice - slot.entryPrice) / slot.entryPrice) * 100
+            : ((slot.entryPrice - markPrice) / slot.entryPrice) * 100;
+
+        if (pnlPct <= scout.rescueTriggerLossPct) {
+          const symbolKey = `${slot.symbol}_${slot.positionSide}`;
+          const canJoinExisting = currentRescueSymbols.has(symbolKey);
+          const hasQuota = currentRescueSymbols.size < globalConfig.maxConcurrentRescues;
+
+          if (canJoinExisting || hasQuota) {
+            currentRescueSymbols.add(symbolKey);
+            copySignalStore.updateSlot(slot.slotId, { controlOwner: 'RESCUE_TAKEOVER' });
+            this.adapter.handoffToAntiLiquidationEngine({
+              ...slot,
+              controlOwner: 'RESCUE_TAKEOVER',
+            });
+            copySignalStore.appendLog({
+              scoutName: slot.name,
+              symbol: slot.symbol,
+              side: slot.positionSide,
+              action: '单向移交防爆仓接管',
+              detail: `浮亏 ${pnlPct.toFixed(2)}% 触及 ${scout.rescueTriggerLossPct}%，已锁定控制权并切断带单员割肉指令`,
+              level: 'WARN',
+            });
+          } else if (pnlPct <= globalConfig.hardStopLossWhenFullPct) {
+            // 接管队列已满，触发全局硬止损保大盘
+            await this.closeSingleSlot(
+              slot,
+              'CLOSED_BY_RESCUE',
+              `防爆仓接管队列已满(${globalConfig.maxConcurrentRescues}个)，触发全局硬止损 ${pnlPct.toFixed(2)}%`
+            );
+          }
+        }
+      }
+    }, 10_000);
+  }
+
+  // --- 以下为币安合约标准只读接口封装 ---
+  private async createListenKey(apiKey: string): Promise<string> {
+    const res = await fetch('[https://fapi.binance.com/fapi/v1/listenKey](https://fapi.binance.com/fapi/v1/listenKey)', {
+      method: 'POST',
+      headers: { 'X-MBX-APIKEY': apiKey },
+    });
+    const data = await res.json();
+    if (!data.listenKey) throw new Error(data.msg || '获取 listenKey 失败');
+    return data.listenKey;
+  }
+
+  private async keepAliveListenKey(apiKey: string): Promise<void> {
+    await fetch('[https://fapi.binance.com/fapi/v1/listenKey](https://fapi.binance.com/fapi/v1/listenKey)', {
+      method: 'PUT',
+      headers: { 'X-MBX-APIKEY': apiKey },
+    });
+  }
+
+  private async signQuery(query: string, secret: string): Promise<string> {
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(query));
+    return Array.from(new Uint8Array(sig))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  private async fetchScoutDualSidePosition(scout: ScoutAccountConfig): Promise<boolean> {
+    const ts = Date.now();
+    const query = `timestamp=${ts}`;
+    const sig = await this.signQuery(query, scout.apiSecret);
+    const res = await fetch(
+      `[https://fapi.binance.com/fapi/v1/positionSide/dual?$](https://fapi.binance.com/fapi/v1/positionSide/dual?$){query}&signature=${sig}`,
+      { headers: { 'X-MBX-APIKEY': scout.apiKey } }
+    );
+    const data = await res.json();
+    if (typeof data.dualSidePosition !== 'boolean') {
+      throw new Error(data.msg || '校验侦察兵持仓模式失败，请检查只读API权限');
+    }
+    return data.dualSidePosition;
+  }
+
+  private async fetchScoutCurrentPositions(
+    scout: ScoutAccountConfig
+  ): Promise<Array<{ symbol: string; positionSide: 'LONG' | 'SHORT' }>> {
+    const ts = Date.now();
+    const query = `timestamp=${ts}`;
+    const sig = await this.signQuery(query, scout.apiSecret);
+    const res = await fetch(
+      `[https://fapi.binance.com/fapi/v2/positionRisk?$](https://fapi.binance.com/fapi/v2/positionRisk?$){query}&signature=${sig}`,
+      { headers: { 'X-MBX-APIKEY': scout.apiKey } }
+    );
+    const list = await res.json();
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((item: any) => Math.abs(parseFloat(item.positionAmt || '0')) > 0)
+      .map((item: any) => ({
+        symbol: item.symbol,
+        positionSide:
+          item.positionSide === 'BOTH'
+            ? parseFloat(item.positionAmt) > 0
+              ? 'LONG'
+              : 'SHORT'
+            : item.positionSide,
+      }));
+  }
+}
+
+export const copySignalEngine = new CopySignalEngine();
+文件 4：src/copySignal/CopySignalPanel.tsx（顶栏入口按钮 + 完整中文暗黑风控制台界面）
+TypeScript
+import React, { useEffect, useState } from 'react';
+import { copySignalEngine } from './copySignalEngine';
+import { copySignalStore } from './copySignalStore';
+import {
+  CopySignalPersistedState,
+  ExitStrategyMode,
+  ScoutAccountConfig,
+} from './copySignalTypes';
+
+/**
+ * 顶栏右侧按钮组件：与左侧「打开智能扫描器」50% / 50% 并排挂载
+ */
+export const ScoutLauncherButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
+  const [state, setState] = useState<CopySignalPersistedState>(() =>
+    copySignalStore.getState()
+  );
+
+  useEffect(() => copySignalStore.subscribe(setState), []);
+
+  const enabledScouts = state.scouts.filter((s) => s.enabled);
+  const connectedCount = enabledScouts.filter((s) => s.wsStatus === 'CONNECTED').length;
+  const hasError = enabledScouts.some((s) => s.wsStatus === 'ERROR');
+  const activeSlotsCount = state.slots.filter((s) => s.status === 'ACTIVE').length;
+  const isLive = state.globalConfig.runMode === 'LIVE';
+
+  let borderClass = 'border-slate-700/80 bg-slate-900/80 text-slate-300 hover:border-cyan-500/60';
+  let dotClass = 'bg-slate-500';
+  let statusText = '(未开启)';
+
+  if (hasError) {
+    borderClass = 'border-rose-500/80 bg-rose-950/30 text-rose-200 animate-pulse';
+    dotClass = 'bg-rose-500';
+    statusText = '[WS重连异常]';
+  } else if (enabledScouts.length > 0) {
+    if (isLive) {
+      borderClass = 'border-emerald-500/70 bg-emerald-950/25 text-emerald-200 hover:border-emerald-400';
+      dotClass = 'bg-emerald-400 animate-ping';
+      statusText = `[实盘中 · ${connectedCount}/${enabledScouts.length}路在线 · 持仓${activeSlotsCount}]`;
+    } else {
+      borderClass = 'border-amber-500/70 bg-amber-950/25 text-amber-200 hover:border-amber-400';
+      dotClass = 'bg-amber-400 animate-pulse';
+      statusText = `[模拟中 · ${connectedCount}/${enabledScouts.length}路在线 · 持仓${activeSlotsCount}]`;
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`w-full h-full min-h-[42px] px-4 rounded-lg border transition-all flex items-center justify-center gap-2.5 font-medium text-sm tracking-wide ${borderClass}`}
+    >
+      <span className="relative flex h-2.5 w-2.5">
+        <span className={`inline-flex rounded-full h-2.5 w-2.5 ${dotClass}`} />
+      </span>
+      <span>🛰️ 侦察兵获取运行</span>
+      <span className="text-xs opacity-90">{statusText}</span>
+    </button>
+  );
+};
+
+/**
+ * 侦察兵跟单映射完整控制台弹窗
+ */
+export const CopySignalModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  getMarkPrice?: (symbol: string) => number | undefined;
+}> = ({ open, onClose, getMarkPrice }) => {
+  const [state, setState] = useState<CopySignalPersistedState>(() =>
+    copySignalStore.getState()
+  );
+  const [blacklistDraft, setBlacklistDraft] = useState<string>(() =>
+    copySignalStore.getState().globalConfig.symbolBlacklist.join(', ')
+  );
+
+  useEffect(() => copySignalStore.subscribe(setState), []);
+
+  if (!open) return null;
+
+  const { globalConfig, scouts, slots, logs } = state;
+  const activeSlots = slots.filter((s) => s.status === 'ACTIVE');
+
+  const handleToggleRunMode = () => {
+    if (globalConfig.runMode === 'SIMULATION') {
+      const ok = window.confirm(
+        '确认切换为【实盘映射模式】吗？\n切换后，侦察兵捕获的新开仓信号将直接向你的带单主账号发送真实交易指令！'
+      );
+      if (!ok) return;
+      copySignalStore.updateGlobalConfig({ runMode: 'LIVE' });
+    } else {
+      copySignalStore.updateGlobalConfig({ runMode: 'SIMULATION' });
+    }
+  };
+
+  const handleAddScout = () => {
+    const idx = scouts.length + 1;
+    const newScout: ScoutAccountConfig = {
+      id: `SCOUT_${Date.now()}`,
+      name: `侦察兵${idx}号 - 带单员${idx}`,
+      apiKey: '',
+      apiSecret: '',
+      enabled: false,
+      notionalUsdt: 100,
+      maxSlippagePct: 1.5,
+      onlyFirstEntryPerSymbol: true,
+      exitStrategy: 'ASYMMETRIC_RESCUE',
+      rescueTriggerLossPct: -8.0,
+      wsStatus: 'DISCONNECTED',
+    };
+    copySignalStore.upsertScout(newScout);
+  };
+
+  const handleToggleScoutEnabled = (scout: ScoutAccountConfig) => {
+    if (!scout.enabled) {
+      if (!scout.apiKey.trim() || !scout.apiSecret.trim()) {
+        alert('请先填写该侦察兵普通合约账号的只读 API Key 和 Secret Key！');
+        return;
+      }
+      copySignalStore.updateScoutPatch(scout.id, { enabled: true });
+      copySignalEngine.startScoutWatcher(scout.id);
+    } else {
+      copySignalEngine.stopScoutWatcher(scout.id, true);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-6xl max-h-[92vh] bg-[#0b111e] border border-cyan-500/40 rounded-xl shadow-2xl flex flex-col overflow-hidden text-slate-200">
+        {/* 顶部标题与运行模式总闸 */}
+        <div className="px-5 py-3.5 bg-[#0f172a] border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <span className="text-lg font-bold text-cyan-400">
+              🛰️ 侦察兵跟单映射控制台（多源独立隔离 · 非对称防爆仓接管）
+            </span>
+            <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-400">
+              零侵入主策略 · 虚拟子账本独立控制
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={handleToggleRunMode}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                globalConfig.runMode === 'LIVE'
+                  ? 'bg-emerald-600/20 border-emerald-400 text-emerald-300'
+                  : 'bg-amber-500/20 border-amber-400 text-amber-300'
+              }`}
+            >
+              {globalConfig.runMode === 'LIVE'
+                ? '🟢 当前：实盘映射模式（点击切回模拟）'
+                : '🟡 当前：模拟演练模式（免IP弹窗 · 点击切实盘）'}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+            >
+              关闭面板 ✕
+            </button>
+          </div>
+        </div>
+
+        {/* 主体滚动区 */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* 区 1：全局资金与风控安全总闸 */}
+          <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-3">
+            <div className="text-xs font-bold text-cyan-400 uppercase tracking-wider">
+              一、全局资金安全垫与入口过滤总闸
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-400 mb-1">跟单总保证金占用上限 (%)</label>
+                <input
+                  type="text"
+                  defaultValue={globalConfig.maxTotalMarginPct}
+                  onBlur={(e) => {
+                    const v = parseFloat(e.target.value);
+                    copySignalStore.updateGlobalConfig({
+                      maxTotalMarginPct: Number.isFinite(v) && v > 0 ? v : 30,
+                    });
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">防爆仓同时接管上限 (币种数)</label>
+                <input
+                  type="text"
+                  defaultValue={globalConfig.maxConcurrentRescues}
+                  onBlur={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    copySignalStore.updateGlobalConfig({
+                      maxConcurrentRescues: Number.isFinite(v) && v > 0 ? v : 3,
+                    });
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">最小 24H 成交额门槛 (万 USDT)</label>
+                <input
+                  type="text"
+                  defaultValue={globalConfig.min24hVolumeUsdt / 10000}
+                  onBlur={(e) => {
+                    const v = parseFloat(e.target.value);
+                    copySignalStore.updateGlobalConfig({
+                      min24hVolumeUsdt: Number.isFinite(v) && v >= 0 ? v * 10000 : 20000000,
+                    });
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">全局币种黑名单 (逗号分隔)</label>
+                <input
+                  type="text"
+                  placeholder="如: PEPEUSDT, WIFUSDT"
+                  value={blacklistDraft}
+                  onChange={(e) => setBlacklistDraft(e.target.value)}
+                  onBlur={() => {
+                    const list = blacklistDraft
+                      .split(/[,，\s]+/)
+                      .map((s) => s.trim().toUpperCase())
+                      .filter(Boolean);
+                    copySignalStore.updateGlobalConfig({ symbolBlacklist: list });
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 区 2：多侦察兵账号配置卡片区 */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-bold text-cyan-400 uppercase tracking-wider">
+                二、多侦察兵账号与独立策略配置（仅需普通账号只读 API · 物理信号隔离）
+              </div>
+              <button
+                type="button"
+                onClick={handleAddScout}
+                className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold"
+              >
+                + 添加侦察兵账号
+              </button>
+            </div>
+
+            {scouts.length === 0 ? (
+              <div className="p-6 rounded-xl border border-dashed border-slate-700 text-center text-xs text-slate-400">
+                暂无侦察兵账号。点击右上角「+ 添加侦察兵账号」，绑定已跟单的普通合约账号只读 API 即可开始。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {scouts.map((scout) => (
+                  <div
+                    key={scout.id}
+                    className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                      <input
+                        type="text"
+                        value={scout.name}
+                        onChange={(e) =>
+                          copySignalStore.updateScoutPatch(scout.id, { name: e.target.value })
+                        }
+                        className="bg-transparent font-bold text-sm text-cyan-300 focus:outline-none border-b border-transparent focus:border-cyan-500"
+                      />
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                          {scout.wsStatus === 'CONNECTED'
+                            ? '🟢 监听中'
+                            : scout.wsStatus === 'ERROR'
+                            ? '🔴 异常'
+                            : '⚪ 未运行'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleScoutEnabled(scout)}
+                          className={`px-2.5 py-1 rounded text-xs font-semibold ${
+                            scout.enabled
+                              ? 'bg-amber-600/30 text-amber-200 border border-amber-500/50'
+                              : 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/50'
+                          }`}
+                        >
+                          {scout.enabled ? '暂停监听' : '启动监听'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            copySignalEngine.stopScoutWatcher(scout.id, true);
+                            copySignalStore.removeScout(scout.id);
+                          }}
+                          className="px-2 py-1 rounded bg-rose-950/60 text-rose-300 text-xs hover:bg-rose-900/60"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+
+                    {scout.errorMsg && (
+                      <div className="text-xs text-rose-400 bg-rose-950/40 px-2.5 py-1.5 rounded">
+                        ⚠️ {scout.errorMsg}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2.5 text-xs">
+                      <div>
+                        <label className="block text-slate-400 mb-1">侦察兵只读 API Key</label>
+                        <input
+                          type="text"
+                          placeholder="仅勾选允许读取权限"
+                          value={scout.apiKey}
+                          onChange={(e) =>
+                            copySignalStore.updateScoutPatch(scout.id, { apiKey: e.target.value })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">侦察兵 Secret Key</label>
+                        <input
+                          type="password"
+                          placeholder="••••••••••••"
+                          value={scout.apiSecret}
+                          onChange={(e) =>
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              apiSecret: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">
+                          单笔开仓名义价值 (USDT·免疫杠杆差)
+                        </label>
+                        <input
+                          type="text"
+                          defaultValue={scout.notionalUsdt}
+                          onBlur={(e) => {
+                            const v = parseFloat(e.target.value);
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              notionalUsdt: Number.isFinite(v) && v > 0 ? v : 100,
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">最大滑点熔断 (%)</label>
+                        <input
+                          type="text"
+                          defaultValue={scout.maxSlippagePct}
+                          onBlur={(e) => {
+                            const v = parseFloat(e.target.value);
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              maxSlippagePct: Number.isFinite(v) && v > 0 ? v : 1.5,
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">出场与防爆仓联动模式</label>
+                        <select
+                          value={scout.exitStrategy}
+                          onChange={(e) =>
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              exitStrategy: e.target.value as ExitStrategyMode,
+                            })
+                          }
+                          className="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        >
+                          <option value="ASYMMETRIC_RESCUE">盈利跟单员 + 亏损交防爆仓</option>
+                          <option value="STRICT_FOLLOW">完全同步跟随带单员平仓</option>
+                          <option value="RESCUE_ONLY">仅跟开仓，全程交防爆仓接管</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">
+                          触发防爆仓接管浮亏线 (%)
+                        </label>
+                        <input
+                          type="text"
+                          defaultValue={scout.rescueTriggerLossPct}
+                          onBlur={(e) => {
+                            const v = parseFloat(e.target.value);
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              rescueTriggerLossPct: Number.isFinite(v) && v < 0 ? v : -8.0,
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={scout.onlyFirstEntryPerSymbol}
+                        onChange={(e) =>
+                          copySignalStore.updateScoutPatch(scout.id, {
+                            onlyFirstEntryPerSymbol: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>同币种同方向仅跟首单（拦截该带单员的连续加仓，防重仓扛单）</span>
+                    </label>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 区 3：独立虚拟子账本持仓表（同币种不合并、各自控制） */}
+          <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2.5">
+            <div className="text-xs font-bold text-cyan-400 uppercase tracking-wider">
+              三、独立虚拟子账本监控（不同带单员同币种仓位完全隔离 · 各自独立控制）
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2 px-2">归属侦察兵</th>
+                    <th className="py-2 px-2">币种 / 方向</th>
+                    <th className="py-2 px-2">开仓均价</th>
+                    <th className="py-2 px-2">专属张数 / 价值</th>
+                    <th className="py-2 px-2">实时浮盈亏</th>
+                    <th className="py-2 px-2">当前控制权状态</th>
+                    <th className="py-2 px-2 text-right">独立操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeSlots.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-5 text-center text-slate-500">
+                        当前暂无活跃跟单虚拟持仓槽位
+                      </td>
+                    </tr>
+                  ) : (
+                    activeSlots.map((slot) => {
+                      const mark = getMarkPrice?.(slot.symbol) || slot.entryPrice;
+                      const pnlPct =
+                        slot.entryPrice > 0
+                          ? slot.positionSide === 'LONG'
+                            ? ((mark - slot.entryPrice) / slot.entryPrice) * 100
+                            : ((slot.entryPrice - mark) / slot.entryPrice) * 100
+                          : 0;
+                      return (
+                        <tr key={slot.slotId} className="border-b border-slate-800/60">
+                          <td className="py-2 px-2 font-medium text-cyan-300">{slot.scoutName}</td>
+                          <td className="py-2 px-2">
+                            <span className="font-bold">{slot.symbol}</span>{' '}
+                            <span
+                              className={
+                                slot.positionSide === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                              }
+                            >
+                              {slot.positionSide === 'LONG' ? '多' : '空'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2">{slot.entryPrice}</td>
+                          <td className="py-2 px-2">
+                            {slot.exactQty} ({(slot.exactQty * slot.entryPrice).toFixed(1)}U)
+                          </td>
+                          <td
+                            className={`py-2 px-2 font-bold ${
+                              pnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {pnlPct >= 0 ? `+${pnlPct.toFixed(2)}%` : `${pnlPct.toFixed(2)}%`}
+                          </td>
+                          <td className="py-2 px-2">
+                            {slot.controlOwner === 'SCOUT_CONTROL' ? (
+                              <span className="text-emerald-300">🟢 带单员控制中</span>
+                            ) : (
+                              <span className="text-amber-300">
+                                🛡️ 防爆仓接管中(已屏蔽割肉)
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copySignalEngine.closeSingleSlot(
+                                  slot,
+                                  'CLOSED_MANUAL',
+                                  '用户在侦察兵面板手动独立平仓'
+                                )
+                              }
+                              className="px-2.5 py-1 rounded bg-rose-600/30 hover:bg-rose-600/50 text-rose-200 border border-rose-500/40"
+                            >
+                              独立平仓
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 区 4：实时信号审计与黑匣子流水日志 */}
+          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+            <div className="text-xs font-bold text-cyan-400 uppercase tracking-wider">
+              四、实时信号审计与黑匣子流水日志
+            </div>
+            <div className="max-h-44 overflow-y-auto space-y-1 font-mono text-[11px]">
+              {logs.length === 0 ? (
+                <div className="text-slate-600">等待信号接入...</div>
+              ) : (
+                logs.map((log) => (
+                  <div key={log.id} className="flex items-start gap-2 text-slate-300">
+                    <span className="text-slate-500 shrink-0">
+                      [{new Date(log.timestamp).toLocaleTimeString()}]
+                    </span>
+                    <span className="text-cyan-400 shrink-0">[{log.scoutName}]</span>
+                    <span className="font-bold shrink-0">[{log.symbol}]</span>
+                    <span
+                      className={
+                        log.level === 'ERROR'
+                          ? 'text-rose-400'
+                          : log.level === 'WARN'
+                          ? 'text-amber-300'
+                          : log.level === 'SUCCESS'
+                          ? 'text-emerald-400'
+                          : 'text-slate-300'
+                      }
+                    >
+                      {log.action}：{log.detail}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+挂载接入说明（给 AI 编程助手的最后一步指引）
+在主界面顶栏渲染原 打开智能扫描器 按钮的位置，新增状态 const [scoutModalOpen, setScoutModalOpen] = useState(false);，将按钮拆分为左右 50% / 50% 并排结构：
+
+TypeScript
+<div className="grid grid-cols-2 gap-2 w-full">
+  {/* 左半边：原打开智能扫描器按钮（原封不动保留） */}
+  <button ...>打开智能扫描器</button>
+  {/* 右半边：新增侦察兵获取运行按钮 */}
+  <ScoutLauncherButton onClick="{()"> setScoutModalOpen(true)} />
+</div>
+<CopySignalModal onClose="{()" open="{scoutModalOpen}"> setScoutModalOpen(false)}
+  getMarkPrice={(symbol) => /* 传入现有行情缓存中的最新价格 */}
+/>
+在主系统初始化完成并加载完行情缓存与主账号下单方法后，调用一次 copySignalEngine.registerAdapter({ ... })，将现有系统的 getMarkPrice、get24hVolumeUsdt、formatOrderQty、主账号开平仓方法及防爆仓队列注册函数对接进去即可完成全部闭环。

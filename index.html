@@ -7,7 +7,21 @@
     <meta name="description" content="币安交易所终极风控系统 - 集成『救世实验室』内核分析与智能选币引擎，具备强大的异常自愈与实况监控能力。" />
     <meta property="og:title" content="0211自动找币防爆仓救世之星" />
     <meta property="og:description" content="币安交易所终极风控系统 - 集成『救世实验室』内核分析与智能选币引擎，具备强大的异常自愈与实况监控能力。" />
-    <script src="https://cdn.tailwindcss.com"></script>
+    <script
+      id="tailwind-cdn-script"
+      src="https://cdn.tailwindcss.com"
+      async
+      onload="window.__TAILWIND_CDN_STATE__='loaded'"
+      onerror="window.__TAILWIND_CDN_STATE__='error'"
+    ></script>
+    <script>
+      window.__TAILWIND_CDN_STATE__ = window.__TAILWIND_CDN_STATE__ || 'loading';
+      setTimeout(function() {
+        if (window.__TAILWIND_CDN_STATE__ === 'loading') {
+          window.__TAILWIND_CDN_STATE__ = 'timeout';
+        }
+      }, 6000);
+    </script>
     <style>
       body {
         background-color: #0f172a; /* Slate 900 */
@@ -61,9 +75,9 @@
 </head>
   <body>
     <div id="root">
-      <!-- 🛡️ 系统极速启动屏障：消除任何重启/升级后的蓝屏等待，毫秒级响应并自带自愈修复 -->
+      <!-- 🛡️ 系统极速启动屏障：毫秒级响应、根因精准定位、升级无感平滑自愈与防死循环保护 -->
       <div id="boot-shield" style="position:fixed;inset:0;background:radial-gradient(circle at center, #1e293b 0%, #0f172a 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;z-index:9999999;padding:24px;box-sizing:border-box;">
-        <div style="max-width:440px;width:100%;background:rgba(30,41,59,0.7);backdrop-filter:blur(16px);border:1px solid #334155;border-radius:24px;padding:32px 24px;text-align:center;box-shadow:0 20px 40px -15px rgba(0,0,0,0.7);">
+        <div style="max-width:460px;width:100%;background:rgba(30,41,59,0.78);backdrop-filter:blur(16px);border:1px solid #334155;border-radius:24px;padding:32px 24px;text-align:center;box-shadow:0 20px 40px -15px rgba(0,0,0,0.7);">
           <!-- 动态呼吸光环 -->
           <div style="position:relative;width:64px;height:64px;margin:0 auto 20px auto;">
             <div style="position:absolute;inset:0;border-radius:50%;border:2px solid #6366f1;animation:boot-spin 1.5s linear infinite;border-top-color:transparent;"></div>
@@ -72,16 +86,17 @@
             </div>
           </div>
           <h2 style="margin:0 0 8px 0;font-size:18px;font-weight:900;color:#f8fafc;letter-spacing:-0.02em;">防爆仓救世之星</h2>
-          <p id="boot-status-text" style="margin:0 0 20px 0;font-size:12px;color:#94a3b8;font-family:monospace;">正在载入风控核心引擎与交易系统...</p>
+          <p id="boot-status-text" style="margin:0 0 18px 0;font-size:12px;color:#94a3b8;font-family:monospace;">正在载入风控核心引擎与交易系统...</p>
           
           <!-- 启动进度条 -->
-          <div style="width:100%;height:4px;background:#1e293b;border-radius:999px;overflow:hidden;margin-bottom:20px;border:1px solid #334155;">
-            <div id="boot-progress-bar" style="width:25%;height:100%;background:linear-gradient(90deg,#4f46e5,#38bdf8);border-radius:999px;transition:width 0.6s ease;"></div>
+          <div style="width:100%;height:4px;background:#1e293b;border-radius:999px;overflow:hidden;margin-bottom:18px;border:1px solid #334155;">
+            <div id="boot-progress-bar" style="width:25%;height:100%;background:linear-gradient(90deg,#4f46e5,#38bdf8);border-radius:999px;transition:width 0.45s ease;"></div>
           </div>
 
-          <!-- 诊断与超时自愈选项 (在等待超过5秒或异常时自动展现) -->
+          <!-- 诊断与超时自愈选项 (在真正异常或超过宽限期时展现) -->
           <div id="boot-fallback-tools" style="display:none;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid #334155;">
-            <div id="boot-diag-msg" style="display:none;font-size:11px;color:#f87171;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.2);padding:8px 12px;border-radius:8px;margin-bottom:8px;text-align:left;word-break:break-all;"></div>
+            <div id="boot-diag-msg" style="display:none;font-size:11px;line-height:1.55;color:#fca5a5;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.28);padding:10px 12px;border-radius:10px;margin-bottom:6px;text-align:left;word-break:break-word;"></div>
+            <div id="boot-action-hint" style="display:none;font-size:11px;color:#86efac;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.25);padding:8px 10px;border-radius:8px;margin-bottom:4px;text-align:left;"></div>
             <button onclick="window.__SAVIOR_FORCE_RELOAD__()" style="background:#4f46e5;color:#fff;border:none;padding:10px;border-radius:10px;font-size:12px;font-weight:bold;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;">
               🔄 立即重新加载
             </button>
@@ -96,75 +111,323 @@
       </style>
       <script>
         (function() {
-          var CURRENT_BUILD_SIG = "2026.11.05.v5_AUTO_HEAL_SYNC";
+          var INJECTED_SIG = "__VITE_BUILD_SIG__";
           var bar = document.getElementById('boot-progress-bar');
           var text = document.getElementById('boot-status-text');
           var tools = document.getElementById('boot-fallback-tools');
           var diag = document.getElementById('boot-diag-msg');
+          var actionHint = document.getElementById('boot-action-hint');
           var shield = document.getElementById('boot-shield');
-          
-          // 🛡️ [1. 异步非阻塞版本迁移与缓存预热 (Async Non-blocking Cache Cleanup)]
+
+          var bootStartTs = Date.now();
+          var dismissed = false;
+          var fallbackShown = false;
+          var backendCheckState = { checked: false, ok: false, bootId: '', status: 0, error: '' };
+          var bootCapturedErrors = [];
+          var isUpgradeDetected = false;
+          var isStorageBloated = false;
+
+          // 严格受保护的用户核心键名：升级清理与一键修复缓存时 100% 绝对保留
+          var PROTECTED_KEY_FRAGMENTS = [
+            'SAVIOR_SETTINGS',
+            'SAVIOR_POSITIONS',
+            'SAVIOR_LAST_BATCH_CLOSE_TS',
+            'SAVIOR_TRADELOGS',
+            'SAVIOR_ACCOUNT',
+            'SCANNER_CONFIG',
+            'SCANNER_ACTION_CONFIG',
+            'SCANNER_SELECTED_STRATEGY_ID',
+            'SAVIOR_SCOUT_ACCOUNTS',
+            'SAFEGUARD_COPY_SIGNAL_LEDGER',
+            'BINANCE_API',
+            'SAVIOR_LAST_CONFIRMED_IP',
+            'SAVIOR_EXCHANGE_SYMBOL_FILTERS',
+            'SCANNER_USDT_PERPETUAL_SYMBOLS',
+            'SAVIOR_TRADING_MODE',
+            'SAVIOR_INSTALLED_BUILD_SIG'
+          ];
+
+          function isProtectedKey(keyName) {
+            if (!keyName) return true;
+            for (var i = 0; i < PROTECTED_KEY_FRAGMENTS.length; i++) {
+              if (keyName.indexOf(PROTECTED_KEY_FRAGMENTS[i]) !== -1) return true;
+            }
+            return false;
+          }
+
+          function isTransientCacheKey(keyName) {
+            if (!keyName || isProtectedKey(keyName)) return false;
+            return (
+              keyName.indexOf('CACHE_MAP') !== -1 ||
+              keyName.indexOf('SCANNER_CACHE') !== -1 ||
+              keyName.indexOf('SCANNER_LIST2_CACHE') !== -1 ||
+              keyName.indexOf('SCANNER_LIST3_CACHE') !== -1 ||
+              keyName.indexOf('SCANNER_LIST4_CACHE') !== -1 ||
+              keyName.indexOf('SCANNER_RAW_DATA') !== -1 ||
+              keyName.indexOf('EXPIRED') !== -1 ||
+              keyName.indexOf('SAVIOR_LOGS') !== -1 ||
+              keyName.indexOf('SAVIOR_SYSTEM_MONITOR_LOGS') !== -1 ||
+              keyName.indexOf('SAVIOR_CRASH_BLACKBOX') !== -1 ||
+              keyName.indexOf('SAVIOR_FLIGHT_RECORDER') !== -1 ||
+              keyName.indexOf('DOM_TRACKER') !== -1
+            );
+          }
+
+          function purgeTransientCachesSafely() {
+            var removed = [];
+            try {
+              var keysToPurge = [];
+              for (var j = 0; j < localStorage.length; j++) {
+                var keyName = localStorage.key(j);
+                if (isTransientCacheKey(keyName)) {
+                  keysToPurge.push(keyName);
+                }
+              }
+              keysToPurge.forEach(function(k) {
+                try {
+                  localStorage.removeItem(k);
+                  removed.push(k);
+                } catch(e) {}
+              });
+            } catch(e) {}
+            return removed;
+          }
+
+          function computeBuildSignature() {
+            var moduleScript = document.querySelector('script[type="module"]');
+            var scriptSrc = moduleScript ? (moduleScript.getAttribute('src') || '') : '';
+            var baseSig = (INJECTED_SIG && INJECTED_SIG.indexOf('__VITE_BUILD') === -1)
+              ? INJECTED_SIG
+              : 'fallback_sig';
+            return baseSig + '|' + scriptSrc;
+          }
+
+          function getLoopGuard() {
+            try {
+              var raw = sessionStorage.getItem('SAVIOR_BOOT_RECOVERY_STATE');
+              if (raw) {
+                var parsed = JSON.parse(raw);
+                if (parsed && typeof parsed.count === 'number' && (Date.now() - (parsed.firstAt || 0) < 60000)) {
+                  return parsed;
+                }
+              }
+            } catch(e) {}
+            return { count: 0, firstAt: Date.now(), lastReason: '' };
+          }
+
+          function bumpLoopGuard(reasonCode) {
+            try {
+              var cur = getLoopGuard();
+              cur.count = (cur.count || 0) + 1;
+              cur.lastReason = reasonCode || '';
+              if (!cur.firstAt) cur.firstAt = Date.now();
+              sessionStorage.setItem('SAVIOR_BOOT_RECOVERY_STATE', JSON.stringify(cur));
+              return cur;
+            } catch(e) {
+              return { count: 1, firstAt: Date.now(), lastReason: reasonCode || '' };
+            }
+          }
+
+          function resetLoopGuard() {
+            try { sessionStorage.removeItem('SAVIOR_BOOT_RECOVERY_STATE'); } catch(e) {}
+          }
+
+          function recordBootDiagnostic(categoryCode, categoryLabel, detailText, level) {
+            try {
+              var entry = {
+                id: 'boot_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+                timestamp: Date.now(),
+                timeStr: new Date().toLocaleString(),
+                category: categoryCode,
+                label: categoryLabel,
+                detail: detailText,
+                elapsedMs: Date.now() - bootStartTs,
+                backendOk: backendCheckState.ok,
+                tailwindState: window.__TAILWIND_CDN_STATE__ || 'unknown',
+                entryExecuted: !!window.__ENTRY_SCRIPT_EXECUTED__,
+                upgradeDetected: isUpgradeDetected
+              };
+
+              // 1. 写入独立启动诊断日志
+              var diagRaw = localStorage.getItem('SAVIOR_BOOT_DIAGNOSTICS');
+              var diagList = [];
+              if (diagRaw) {
+                try { diagList = JSON.parse(diagRaw) || []; } catch(e) { diagList = []; }
+              }
+              if (!Array.isArray(diagList)) diagList = [];
+              diagList.unshift(entry);
+              localStorage.setItem('SAVIOR_BOOT_DIAGNOSTICS', JSON.stringify(diagList.slice(0, 20)));
+
+              // 2. 同步写入系统监控日志与黑匣子
+              var monRaw = localStorage.getItem('SAVIOR_SYSTEM_MONITOR_LOGS');
+              var monList = [];
+              if (monRaw) {
+                try { monList = JSON.parse(monRaw) || []; } catch(e) { monList = []; }
+              }
+              if (!Array.isArray(monList)) monList = [];
+              monList.unshift({
+                id: entry.id,
+                timestamp: entry.timestamp,
+                level: level || 'WARN',
+                module: 'BOOT_DIAG',
+                message: '【启动自检:' + categoryLabel + '】' + detailText,
+                details: entry
+              });
+              localStorage.setItem('SAVIOR_SYSTEM_MONITOR_LOGS', JSON.stringify(monList.slice(0, 200)));
+
+              if (level === 'ERROR') {
+                var boxRaw = localStorage.getItem('SAVIOR_CRASH_BLACKBOX');
+                var boxList = [];
+                if (boxRaw) {
+                  try { boxList = JSON.parse(boxRaw) || []; } catch(e) { boxList = []; }
+                }
+                if (!Array.isArray(boxList)) boxList = [];
+                boxList.unshift({
+                  id: entry.id,
+                  timestamp: entry.timestamp,
+                  timeStr: entry.timeStr,
+                  module: 'BOOT_SHIELD',
+                  message: categoryLabel + ': ' + detailText,
+                  type: categoryCode
+                });
+                localStorage.setItem('SAVIOR_CRASH_BLACKBOX', JSON.stringify(boxList.slice(0, 20)));
+              }
+            } catch(e) {}
+          }
+
+          function classifyBootStall() {
+            var errJoined = bootCapturedErrors.join(' | ');
+            var isChunkErr = /dynamically imported module|Importing a module script failed|Failed to load module|Unexpected token '<'|404/i.test(errJoined);
+            var isNetErr = navigator.onLine === false || /ERR_CONNECTION|Failed to fetch|NetworkError|timed out|timeout/i.test(errJoined);
+
+            if (!backendCheckState.ok && backendCheckState.checked) {
+              return {
+                code: 'BACKEND_PORT_TIMEOUT',
+                label: '后端/本地服务端口未就绪或启动超时',
+                detail: '本地服务端口 3000 (/api/health) 暂未响应' + (backendCheckState.error ? ' (' + backendCheckState.error + ')' : '，可能后台引擎仍在初始化或服务进程尚未拉起') + '。'
+              };
+            }
+            if (isChunkErr || isUpgradeDetected || isStorageBloated) {
+              return {
+                code: 'UPGRADE_CACHE_CONFLICT',
+                label: '升级/代码变更后旧缓存或脚本清单不匹配',
+                detail: isChunkErr
+                  ? '检测到版本更新后旧版资源哈希与新服务不一致 (' + errJoined.slice(0, 120) + ')。'
+                  : '检测到系统刚完成版本更新或本地临时缓存体积过大，正在重新对齐渲染资源。'
+              };
+            }
+            if (window.__BOOT_FATAL_ERROR__ || !window.__ENTRY_SCRIPT_EXECUTED__ || window.__TAILWIND_CDN_STATE__ === 'error' || window.__TAILWIND_CDN_STATE__ === 'timeout') {
+              return {
+                code: 'RENDER_SCRIPT_TIMEOUT',
+                label: '渲染或外部脚本加载超时/异常',
+                detail: window.__BOOT_FATAL_ERROR__
+                  ? '前端初始化异常: ' + String(window.__BOOT_FATAL_ERROR__).slice(0, 160)
+                  : (!window.__ENTRY_SCRIPT_EXECUTED__
+                    ? '主入口脚本 (/index.tsx) 执行超时，可能 Vite 首次热编译耗时较长或资源被拦截。'
+                    : '外部样式脚本 (cdn.tailwindcss.com) 加载受阻 (' + window.__TAILWIND_CDN_STATE__ + ')，但不影响核心脚本运行。')
+              };
+            }
+            if (isNetErr) {
+              return {
+                code: 'NETWORK_PROXY_TIMEOUT',
+                label: '接口/网络/代理连接超时',
+                detail: navigator.onLine === false
+                  ? '检测到当前系统处于离线状态，无法完成本地/网络初始化。'
+                  : '网络或本地代理响应超时 (' + (errJoined.slice(0, 120) || '请检查本机代理或防火墙设置') + ')。'
+              };
+            }
+            return {
+              code: 'RENDER_SCRIPT_TIMEOUT',
+              label: '主程序模块初始化耗时过长',
+              detail: '后台接口已就绪，但前端交易面板首屏渲染超过预期时间（常见于升级后首次编译加载）。'
+            };
+          }
+
+          function probeBackendHealth(callback) {
+            try {
+              var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+              var timer = controller ? setTimeout(function() { try { controller.abort(); } catch(e) {} }, 1800) : null;
+              fetch('/api/health?t=' + Date.now(), {
+                cache: 'no-store',
+                signal: controller ? controller.signal : undefined
+              }).then(function(res) {
+                if (timer) clearTimeout(timer);
+                backendCheckState.checked = true;
+                backendCheckState.status = res.status;
+                if (!res.ok) {
+                  backendCheckState.ok = false;
+                  backendCheckState.error = 'HTTP ' + res.status;
+                  if (callback) callback(false);
+                  return null;
+                }
+                return res.json().catch(function() { return { status: 'ok' }; });
+              }).then(function(data) {
+                if (!data) return;
+                backendCheckState.ok = data.status === 'ok' || data.ready === true;
+                backendCheckState.bootId = data.bootId || '';
+                backendCheckState.error = '';
+
+                // 若服务端 bootId 发生变化，说明刚完成升级或重启
+                try {
+                  if (backendCheckState.bootId) {
+                    var prevBootId = localStorage.getItem('SAVIOR_LAST_SERVER_BOOT_ID');
+                    if (prevBootId && prevBootId !== backendCheckState.bootId) {
+                      isUpgradeDetected = true;
+                    }
+                    localStorage.setItem('SAVIOR_LAST_SERVER_BOOT_ID', backendCheckState.bootId);
+                  }
+                } catch(e) {}
+
+                if (callback) callback(backendCheckState.ok);
+              }).catch(function(err) {
+                if (timer) clearTimeout(timer);
+                backendCheckState.checked = true;
+                backendCheckState.ok = false;
+                backendCheckState.error = (err && err.message) ? err.message : '连接超时';
+                if (callback) callback(false);
+              });
+            } catch(e) {
+              backendCheckState.checked = true;
+              backendCheckState.ok = false;
+              backendCheckState.error = '探测异常';
+              if (callback) callback(false);
+            }
+          }
+
+          // 🛡️ [1. 异步非阻塞版本迁移与安全缓存整理]
           setTimeout(function() {
             try {
+              var currentSig = computeBuildSignature();
               var lastBuildSig = localStorage.getItem("SAVIOR_INSTALLED_BUILD_SIG");
-              var isNewVersion = lastBuildSig !== CURRENT_BUILD_SIG;
-              
+              if (lastBuildSig && lastBuildSig !== currentSig) {
+                isUpgradeDetected = true;
+              }
               var totalStorageChars = 0;
               for (var i = 0; i < localStorage.length; i++) {
                 var k = localStorage.key(i);
                 totalStorageChars += (localStorage.getItem(k) || '').length;
               }
-              var isStorageBloated = totalStorageChars > 2.5 * 1024 * 1024;
+              isStorageBloated = totalStorageChars > 2.5 * 1024 * 1024;
 
-              if (isNewVersion || isStorageBloated) {
-                console.log("[Boot Shield] 🚀 检测到版本更新或缓存空间，正在后台异步对齐...");
-                var keysToPurge = [];
-                for (var j = 0; j < localStorage.length; j++) {
-                  var keyName = localStorage.key(j);
-                  if (!keyName) continue;
-                  if (
-                    keyName.indexOf('SAVIOR_SETTINGS') !== -1 ||
-                    keyName.indexOf('SAVIOR_POSITIONS') !== -1 ||
-                    keyName.indexOf('SAVIOR_TRADELOGS') !== -1 ||
-                    keyName.indexOf('SAVIOR_ACCOUNT') !== -1 ||
-                    keyName.indexOf('SCANNER_CONFIG') !== -1 ||
-                    keyName.indexOf('SCANNER_ACTION_CONFIG') !== -1 ||
-                    keyName.indexOf('BINANCE_API') !== -1
-                  ) {
-                    continue;
-                  }
-                  if (
-                    keyName.indexOf('CACHE_MAP') !== -1 ||
-                    keyName.indexOf('SCANNER_CACHE') !== -1 ||
-                    keyName.indexOf('EXPIRED') !== -1 ||
-                    keyName.indexOf('SAVIOR_LOGS') !== -1 ||
-                    keyName.indexOf('SAVIOR_SYSTEM_MONITOR_LOGS') !== -1 ||
-                    keyName.indexOf('SAVIOR_CRASH_BLACKBOX') !== -1 ||
-                    keyName.indexOf('DOM_TRACKER') !== -1
-                  ) {
-                    keysToPurge.push(keyName);
-                  }
+              if (!lastBuildSig || isUpgradeDetected || isStorageBloated) {
+                var cleaned = purgeTransientCachesSafely();
+                localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", currentSig);
+                if (isUpgradeDetected) {
+                  recordBootDiagnostic('UPGRADE_CACHE_CONFLICT', '版本升级自动平滑迁移', '检测到新版构建签名，已自动清理 ' + cleaned.length + ' 项过期临时缓存并严格保留持仓/账号/侦察兵与设置。', 'INFO');
                 }
-                keysToPurge.forEach(function(k) {
-                  try { localStorage.removeItem(k); } catch(e){}
-                });
-                localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", CURRENT_BUILD_SIG);
-                console.log("[Boot Shield] ✅ 静默对齐与整理完成");
               }
-            } catch(migErr) {
-              console.warn("[Boot Shield] 迁移非致命提示:", migErr);
-            }
+            } catch(migErr) {}
           }, 0);
 
-          // 🛡️ [2. 极速平跳与秒级解锁遮罩 (Instant Sub-second Dismissal)]
-          var dismissed = false;
+          // 🛡️ [2. 极速平跳与秒级解锁遮罩]
           function dismissShield() {
             if (dismissed) return;
             dismissed = true;
+            resetLoopGuard();
             if (bar) bar.style.width = '100%';
             if (text) text.innerText = '系统就绪';
             if (shield) {
-              shield.style.transition = 'opacity 0.1s ease, transform 0.1s ease';
+              shield.style.transition = 'opacity 0.12s ease, transform 0.12s ease';
               shield.style.opacity = '0';
               shield.style.transform = 'scale(1.005)';
               shield.style.pointerEvents = 'none';
@@ -172,11 +435,12 @@
                 try {
                   if (shield && shield.parentNode) shield.parentNode.removeChild(shield);
                 } catch(e){}
-              }, 110);
+              }, 130);
             }
           }
+          window.__SAVIOR_DISMISS_SHIELD__ = dismissShield;
 
-          // 暴露一键自愈与强制重载函数，打破无限死循环
+          // 手动重载：重置防死循环计数器后干净重载
           window.__SAVIOR_FORCE_RELOAD__ = function() {
             var rootEl = document.getElementById('root');
             var isReactRendered = rootEl && (
@@ -189,43 +453,38 @@
               return;
             }
             window.__BOOT_FATAL_ERROR__ = null;
-            try {
-              localStorage.removeItem('SAVIOR_LOGS');
-              localStorage.removeItem('SAVIOR_SYSTEM_MONITOR_LOGS');
-            } catch(e){}
-            window.location.href = window.location.pathname + '?force_boot=' + Date.now();
+            resetLoopGuard();
+            purgeTransientCachesSafely();
+            window.location.replace(window.location.pathname + '?force_boot=' + Date.now());
           };
 
+          // 一键修复缓存（无 alert 弹窗，绝对保留持仓、账号、侦察兵与全部策略设置）
           window.__SAVIOR_REPAIR_CACHE__ = function() {
-            try {
-              var keysToKeep = ['SAVIOR_SETTINGS', 'SAVIOR_POSITIONS', 'SAVIOR_ACCOUNT', 'SAVIOR_TRADELOGS'];
-              var keysToPurge = [];
-              for (var i = 0; i < localStorage.length; i++) {
-                var k = localStorage.key(i);
-                if (k && !keysToKeep.some(function(keep) { return k.indexOf(keep) !== -1; })) {
-                  if (k.indexOf('CACHE') !== -1 || k.indexOf('LOG') !== -1 || k.indexOf('SCANNER') !== -1) {
-                    keysToPurge.push(k);
-                  }
-                }
-              }
-              keysToPurge.forEach(function(k) { try { localStorage.removeItem(k); } catch(e){} });
-            } catch(e){}
-            alert('已成功清理缓存并重置状态，保留持仓与设置，正在为您重启系统...');
-            window.location.href = window.location.pathname + '?cache_repaired=' + Date.now();
+            var removed = purgeTransientCachesSafely();
+            resetLoopGuard();
+            recordBootDiagnostic('UPGRADE_CACHE_CONFLICT', '手动一键清理临时缓存', '已清理 ' + removed.length + ' 项临时缓存，持仓/账号/侦察兵配置与系统设置完整保留。', 'INFO');
+            if (actionHint) {
+              actionHint.style.display = 'block';
+              actionHint.innerText = '✅ 已安全清理 ' + removed.length + ' 项过期缓存（持仓、账号与策略设置完整保留），正在平滑重启...';
+            }
+            setTimeout(function() {
+              window.location.replace(window.location.pathname + '?cache_repaired=' + Date.now());
+            }, 350);
           };
 
-          // 监听 React 挂载就绪广播事件
           window.addEventListener('SAVIOR_APP_READY', dismissShield);
 
-          // 🛡️ [3. 毫秒级极速探针看门狗 (持续巡检，即使超时也不停掉巡检)]
+          // 🛡️ [3. 智能启动探针与自动自愈看门狗]
           var elapsed = 0;
-          var retryCount = 0;
-          var hasAutoHealed = false;
+          var lastHealthProbeAt = -2000;
+          var autoRecoverAttempted = false;
+
+          // 立即探测一次后端健康状态
+          probeBackendHealth();
 
           var watchdog = setInterval(function() {
-            elapsed += 50;
+            elapsed += 100;
 
-            // 只要检测到主程序挂载，毫秒级直接解散遮罩！
             var rootEl = document.getElementById('root');
             var isReactRendered = rootEl && (
               window.__MAIN_APP_MOUNTED__ || 
@@ -239,54 +498,98 @@
               return;
             }
 
-            // 丝滑进度动画推进
-            if (bar && text) {
-              if (elapsed < 300) {
-                bar.style.width = '65%';
-                text.innerText = '正在初始化交易引擎...';
-              } else if (elapsed < 800) {
+            // 每 2 秒轮询一次本地服务端口就绪状态
+            if (elapsed - lastHealthProbeAt >= 2000) {
+              lastHealthProbeAt = elapsed;
+              probeBackendHealth();
+            }
+
+            // 进度条与友好状态反馈
+            if (bar && text && !fallbackShown) {
+              if (elapsed < 600) {
+                bar.style.width = '45%';
+                text.innerText = '正在初始化风控引擎...';
+              } else if (!backendCheckState.ok && elapsed < 15000) {
+                bar.style.width = Math.min(82, 50 + Math.floor(elapsed / 500)) + '%';
+                text.innerText = '正在等待本地交易服务端口 (3000) 就绪...';
+              } else if (elapsed < 4000) {
                 bar.style.width = '85%';
-                text.innerText = '正在预热行情通道...';
-              } else if (elapsed < 2000) {
-                bar.style.width = '95%';
-                text.innerText = '正在进入系统...';
-              } else if (elapsed >= 2000 && elapsed < 10000) {
-                bar.style.width = Math.min(99, 90 + Math.floor((elapsed - 2000) / 1000) * 2) + '%';
-                if (!hasAutoHealed) {
-                  hasAutoHealed = true;
-                  retryCount++;
-                  text.innerText = '系统正在完成自愈并启动 (第 ' + retryCount + '/5 次重试)...';
-                  try {
-                    localStorage.removeItem('SAVIOR_LOGS');
-                  } catch(e){}
-                } else if (elapsed % 1500 === 0 && retryCount < 5) {
-                  retryCount++;
-                  text.innerText = '系统正在完成自愈并启动 (第 ' + retryCount + '/5 次重试)...';
-                }
+                text.innerText = isUpgradeDetected ? '检测到系统升级，正在平滑对齐新版资源...' : '正在预热行情通道与核心界面...';
+              } else {
+                bar.style.width = Math.min(96, 85 + Math.floor((elapsed - 4000) / 1500)) + '%';
+                text.innerText = window.__ENTRY_SCRIPT_EXECUTED__
+                  ? '主程序正在渲染初始化，请稍候...'
+                  : '正在载入前端核心模块，请稍候...';
               }
             }
 
-            // 🛡️ [看门狗兜底保障]: 达到 10 秒超时或捕获到异常时展开一键修复，但保持看门狗继续轮询！
-            if (elapsed >= 10000 || window.__BOOT_FATAL_ERROR__) {
-              if (bar) bar.style.width = '100%';
-              if (text) text.innerText = window.__BOOT_FATAL_ERROR__ 
-                ? '系统检测到启动异常，请使用下方工具一键自愈恢复：' 
-                : '系统重试超时，已为您准备一键自愈修复工具：';
-              if (tools) tools.style.display = 'flex';
+            // 升级后若后端已就绪但检测到旧脚本/模块哈希冲突，自动无感修复重载（最多 2 次防死循环）
+            var errJoined = bootCapturedErrors.join(' | ');
+            var isModuleMismatch = /dynamically imported module|Importing a module script failed|Failed to load module/i.test(errJoined);
+            if (!autoRecoverAttempted && backendCheckState.ok && (isModuleMismatch || (isUpgradeDetected && elapsed >= 6500 && !window.__ENTRY_SCRIPT_EXECUTED__))) {
+              var guard = getLoopGuard();
+              if (guard.count < 2) {
+                autoRecoverAttempted = true;
+                bumpLoopGuard(isModuleMismatch ? 'MODULE_MISMATCH' : 'UPGRADE_STALL');
+                purgeTransientCachesSafely();
+                recordBootDiagnostic('UPGRADE_CACHE_CONFLICT', '升级后自动平滑自愈重试', '检测到新版资源切换延迟，已清理临时缓存并自动执行第 ' + (guard.count + 1) + ' 次平滑重载。', 'INFO');
+                if (text) text.innerText = '检测到版本升级，正在自动对齐新版资源并进入系统...';
+                setTimeout(function() {
+                  window.location.replace(window.location.pathname + '?auto_upgrade_heal=' + Date.now());
+                }, 250);
+                return;
+              }
             }
-          }, 50);
 
-          // 宽泛拦截前端启动异常 (包含打包后的 bundle 脚本抛错与未捕获异常)
-          window.addEventListener('error', function(e) {
-            try {
-              var errMsg = e.message || (e.error && e.error.message) || '未捕获的启动脚本异常';
-              // 忽略非致命网络图片加载失败
-              if (e.target && (e.target.tagName === 'IMG' || e.target.tagName === 'LINK')) return;
-              window.__BOOT_FATAL_ERROR__ = errMsg;
+            // 动态超时阈值：后端未就绪或开发编译期给足 22 秒；后端已就绪且脚本未执行或抛出真实错误时 14 秒 / 立即展开
+            var timeoutLimit = backendCheckState.ok ? 15000 : 22000;
+            if (!fallbackShown && (elapsed >= timeoutLimit || window.__BOOT_FATAL_ERROR__)) {
+              fallbackShown = true;
+              var stallCause = classifyBootStall();
+              recordBootDiagnostic(stallCause.code, stallCause.label, stallCause.detail, window.__BOOT_FATAL_ERROR__ ? 'ERROR' : 'WARN');
+
+              if (bar) bar.style.width = '100%';
+              if (text) {
+                text.innerText = window.__BOOT_FATAL_ERROR__
+                  ? '系统检测到启动异常，已为您定位根因并准备好一键自愈工具：'
+                  : '启动等待超时，已为您定位本次卡住原因并提供自愈工具：';
+              }
               if (diag) {
                 diag.style.display = 'block';
-                diag.innerText = '启动自愈提示: ' + errMsg;
+                diag.innerText = '本次卡住的具体原因：【' + stallCause.label + '】' + stallCause.detail;
               }
+              if (tools) tools.style.display = 'flex';
+            }
+          }, 100);
+
+          // 精准捕获前端致命启动异常（严格过滤非致命外部资源/HMR/ResizeObserver噪音）
+          window.addEventListener('error', function(e) {
+            try {
+              if (window.__MAIN_APP_MOUNTED__) return;
+              var target = e && e.target;
+              if (target && target !== window) {
+                var tag = target.tagName;
+                if (tag === 'IMG' || tag === 'LINK' || tag === 'AUDIO') return;
+                if (tag === 'SCRIPT' && target.id === 'tailwind-cdn-script') {
+                  window.__TAILWIND_CDN_STATE__ = 'error';
+                  bootCapturedErrors.push('Tailwind CDN 外部样式脚本加载受阻');
+                  return;
+                }
+              }
+              var errMsg = (e && (e.message || (e.error && e.error.message))) || '';
+              if (!errMsg) return;
+              if (/ResizeObserver loop|@vite\/client|isAnyFuseEnabled/i.test(errMsg)) return;
+              bootCapturedErrors.push(errMsg);
+              window.__BOOT_FATAL_ERROR__ = errMsg;
+            } catch(_) {}
+          }, true);
+
+          window.addEventListener('unhandledrejection', function(e) {
+            try {
+              if (window.__MAIN_APP_MOUNTED__) return;
+              var reasonMsg = (e && e.reason && (e.reason.message || String(e.reason))) || '';
+              if (!reasonMsg || /@vite\/client|WebSocket closed without opened|Failed to fetch/i.test(reasonMsg)) return;
+              bootCapturedErrors.push(reasonMsg);
             } catch(_) {}
           });
         })();

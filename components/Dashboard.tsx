@@ -86,6 +86,7 @@ const Dashboard: React.FC<Props> = ({
                 isOnline={isOnline}
                 settings={settings}
                 onOpenScanner={onOpenScanner}
+                onUpdateSettings={onUpdateSettings}
             />
 
             {/* MODULE B: POSITIONS LIST (Active Trades) */}

@@ -370,11 +370,10 @@ export function analyzeList2Crossing(
                             }
                         }
 
-                        // 必须全部完成对 EMA20/30/40 的方向性穿越，且必须严格按顺序：先20，再30，最后40
-                        if (cross20IdxL !== null && cross30IdxL !== null && cross40IdxL !== null &&
-                            cross20IdxL <= cross30IdxL && cross30IdxL <= cross40IdxL) {
-                            // 第一根被穿越的EMA均线（即发生最早的那根K线，此处即为 cross20IdxL）
-                            const firstCrossIdxL = cross20IdxL;
+                        // 必须全部完成对 EMA20/30/40 的方向性穿越（不苛求缠绕期 20/30/40 的先后穿越顺序，只要三线在回溯窗口内全部完成同向金叉且当前已形成顺序发散排列即可）
+                        if (cross20IdxL !== null && cross30IdxL !== null && cross40IdxL !== null) {
+                            // 第一根被穿越的EMA均线（取三次金叉中发生最早的那根K线）
+                            const firstCrossIdxL = Math.min(cross20IdxL, cross30IdxL, cross40IdxL);
                             const distFromCurrentL = idx - firstCrossIdxL;
 
                             // 🔒 铁律门禁：当前K线距离第一根穿越均线不得大于 divergenceLookbackBars 根K线
@@ -384,7 +383,7 @@ export function analyzeList2Crossing(
                                 crossedAllL = false; // 距离大于设定值，直接过滤掉，不进列表2！
                             }
                         } else {
-                            // 规定搜索窗口内未找到完整按顺序金叉穿越，直接淘汰！
+                            // 规定搜索窗口内未找到对三条均线的完整金叉穿越，直接淘汰！
                             crossedAllL = false;
                         }
                     }
@@ -544,11 +543,10 @@ export function analyzeList2Crossing(
                             }
                         }
 
-                        // 必须全部完成对 EMA20/30/40 的方向性穿越，且必须严格按顺序：先20，再30，最后40
-                        if (cross20IdxS !== null && cross30IdxS !== null && cross40IdxS !== null &&
-                            cross20IdxS <= cross30IdxS && cross30IdxS <= cross40IdxS) {
-                            // 第一根被穿越的EMA均线（即发生最早的那根K线，此处即为 cross20IdxS）
-                            const firstCrossIdxS = cross20IdxS;
+                        // 必须全部完成对 EMA20/30/40 的方向性穿越（不苛求缠绕期 20/30/40 的先后穿越顺序，只要三线在回溯窗口内全部完成同向死叉且当前已形成顺序发散排列即可）
+                        if (cross20IdxS !== null && cross30IdxS !== null && cross40IdxS !== null) {
+                            // 第一根被穿越的EMA均线（取三次死叉中发生最早的那根K线）
+                            const firstCrossIdxS = Math.min(cross20IdxS, cross30IdxS, cross40IdxS);
                             const distFromCurrentS = idx - firstCrossIdxS;
 
                             // 🔒 铁律门禁：当前K线距离第一根穿越均线不得大于 divergenceLookbackBars 根K线
@@ -558,7 +556,7 @@ export function analyzeList2Crossing(
                                 crossedAllS = false; // 距离大于设定值，直接过滤掉，不进列表2！
                             }
                         } else {
-                            // 规定搜索窗口内未找到完整按顺序死叉穿越，直接淘汰！
+                            // 规定搜索窗口内未找到对三条均线的完整死叉穿越，直接淘汰！
                             crossedAllS = false;
                         }
                     }
@@ -1175,26 +1173,32 @@ export function analyzeList2Crossing(
             }
 
             const needStrictAlignL = reqAlign ? (logicMode !== 'OR' || !(reqMa && maCrossValidL)) : (!reqCandle && !reqMa);
+            // 判定是否为纯“K线穿越”命中（未要求均线穿越/发散，或在 OR 模式下由 K 线穿越独立触发且当前尚未满足均线穿越/发散）
+            const isPureCandleCrossL = reqCandle && crossingValidL && (
+                (!reqMa && !reqAlign) ||
+                (logicMode === 'OR' && !(reqMa && maCrossValidL) && !(reqAlign && divergenceStrictValidL))
+            );
             if (isValidL) {
                 if (!isWaitPendingL) {
                     // 🔒 [USER MANDATORY RULE - 均线穿越与发散解耦防线]：
-                    // 1. 所有正式确认信号必须满足 EMA10 严格立于 EMA20/30/40 三线之上且为已收盘阳线；
+                    // 1. 仅对“均线穿越 / 均线发散”要求确认K线的 EMA10 严格立于 EMA20/30/40 三线最外侧；纯“K线穿越”不强制要求当根K线 EMA10 已经跃居最外侧；
                     // 2. 仅当要求【均线发散】时，额外强制 EMA20 > EMA30 > EMA40 顺序发散；
-                    // 3. 从信号K线之后到当前最新K线 (targetIdxL + 1 .. idx)，EMA10 绝不可跌回 EMA20/30/40 任一根之下！
+                    // 3. 存续期防破位仅校验已收盘K线 (targetIdxL + 1 .. idx - 1)，避免当前未收盘K线 (idx) 盘中瞬时插针误杀已确立信号！
                     const targetE10L = getEmaVal(ema10, targetIdxL, 10);
                     const targetE20L = getEmaVal(ema20, targetIdxL, 20);
                     const targetE30L = getEmaVal(ema30, targetIdxL, 30);
                     const targetE40L = getEmaVal(ema40, targetIdxL, 40);
                     const isOutermostL =
-                        targetE10L !== null && targetE20L !== null && targetE30L !== null && targetE40L !== null &&
-                        targetE10L > targetE20L && targetE10L > targetE30L && targetE10L > targetE40L;
-                    const isSeqAlignL = !needStrictAlignL || (targetE20L !== null && targetE30L !== null && targetE40L !== null && targetE20L > targetE30L && targetE30L > targetE40L);
+                        isPureCandleCrossL ||
+                        (targetE10L !== null && targetE20L !== null && targetE30L !== null && targetE40L !== null &&
+                        targetE10L > targetE20L && targetE10L > targetE30L && targetE10L > targetE40L);
+                    const isSeqAlignL = isPureCandleCrossL || !needStrictAlignL || (targetE20L !== null && targetE30L !== null && targetE40L !== null && targetE20L > targetE30L && targetE30L > targetE40L);
                     if (!isOutermostL || !isSeqAlignL || !(closes[targetIdxL] > opens[targetIdxL])) {
                         isValidL = false;
                     }
                 }
-                if (isValidL) {
-                    for (let f = targetIdxL + 1; f <= idx; f++) {
+                if (isValidL && !isPureCandleCrossL) {
+                    for (let f = targetIdxL + 1; f <= idx - 1; f++) {
                         const fE10 = getEmaVal(ema10, f, 10);
                         const fE20 = getEmaVal(ema20, f, 20);
                         const fE30 = getEmaVal(ema30, f, 30);
@@ -1211,26 +1215,31 @@ export function analyzeList2Crossing(
             }
 
             const needStrictAlignS = reqAlign ? (logicMode !== 'OR' || !(reqMa && maCrossValidS)) : (!reqCandle && !reqMa);
+            const isPureCandleCrossS = reqCandle && crossingValidS && (
+                (!reqMa && !reqAlign) ||
+                (logicMode === 'OR' && !(reqMa && maCrossValidS) && !(reqAlign && divergenceStrictValidS))
+            );
             if (isValidS) {
                 if (!isWaitPendingS) {
                     // 🔒 [USER MANDATORY RULE - 均线穿越与发散解耦防线]：
-                    // 1. 所有正式确认信号必须满足 EMA10 严格立于 EMA20/30/40 三线之下且为已收盘阴线；
+                    // 1. 仅对“均线穿越 / 均线发散”要求确认K线的 EMA10 严格立于 EMA20/30/40 三线最外侧；纯“K线穿越”不强制要求当根K线 EMA10 已经跃居最外侧；
                     // 2. 仅当要求【均线发散】时，额外强制 EMA20 < EMA30 < EMA40 顺序发散；
-                    // 3. 从信号K线之后到当前最新K线 (targetIdxS + 1 .. idx)，EMA10 绝不可升回 EMA20/30/40 任一根之上！
+                    // 3. 存续期防破位仅校验已收盘K线 (targetIdxS + 1 .. idx - 1)，避免当前未收盘K线 (idx) 盘中瞬时插针误杀已确立信号！
                     const targetE10S = getEmaVal(ema10, targetIdxS, 10);
                     const targetE20S = getEmaVal(ema20, targetIdxS, 20);
                     const targetE30S = getEmaVal(ema30, targetIdxS, 30);
                     const targetE40S = getEmaVal(ema40, targetIdxS, 40);
                     const isOutermostS =
-                        targetE10S !== null && targetE20S !== null && targetE30S !== null && targetE40S !== null &&
-                        targetE10S < targetE20S && targetE10S < targetE30S && targetE10S < targetE40S;
-                    const isSeqAlignS = !needStrictAlignS || (targetE20S !== null && targetE30S !== null && targetE40S !== null && targetE20S < targetE30S && targetE30S < targetE40S);
+                        isPureCandleCrossS ||
+                        (targetE10S !== null && targetE20S !== null && targetE30S !== null && targetE40S !== null &&
+                        targetE10S < targetE20S && targetE10S < targetE30S && targetE10S < targetE40S);
+                    const isSeqAlignS = isPureCandleCrossS || !needStrictAlignS || (targetE20S !== null && targetE30S !== null && targetE40S !== null && targetE20S < targetE30S && targetE30S < targetE40S);
                     if (!isOutermostS || !isSeqAlignS || !(closes[targetIdxS] < opens[targetIdxS])) {
                         isValidS = false;
                     }
                 }
-                if (isValidS) {
-                    for (let f = targetIdxS + 1; f <= idx; f++) {
+                if (isValidS && !isPureCandleCrossS) {
+                    for (let f = targetIdxS + 1; f <= idx - 1; f++) {
                         const fE10 = getEmaVal(ema10, f, 10);
                         const fE20 = getEmaVal(ema20, f, 20);
                         const fE30 = getEmaVal(ema30, f, 30);

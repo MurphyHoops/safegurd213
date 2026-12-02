@@ -13,6 +13,7 @@ export interface WsKlineUpdate {
   close: number;
   volume: number;
   isFinal: boolean;
+  isPartialSecondHalf?: boolean; // 10m 窗口后半段中途启动标记（尚无前半根 5m 快照）
 }
 
 type KlineCallback = (update: WsKlineUpdate) => void;
@@ -26,6 +27,7 @@ interface ShardSocket {
   streams: Set<string>;
   connected: boolean;
   connecting: boolean;          // 握手状态防重复创建锁
+  hasConnectedOnce?: boolean;   // 是否曾成功连通过（用于识别断线重连缺口）
   pingTimer?: any;
   reconnectTimer?: any;
   createdTime: number;
@@ -37,7 +39,9 @@ class WebSocketShardManager {
   private pendingSubscribes: string[] = [];
   private rateLimitTimer: any = null;
   private listeners: Set<KlineCallback> = new Set();
+  private reconnectListeners: Set<(streams: string[]) => void> = new Set();
   private protectedPositionStreams: Set<string> = new Set();
+  private scannerTargetStreams: Set<string> = new Set();
 
   private unsubDebounceTimers: Map<string, any> = new Map();
 
@@ -49,6 +53,18 @@ class WebSocketShardManager {
   private isFlushing: boolean = false;
   private readonly MAX_UPDATES_PER_SLICE = 60;
 
+  // 🔒 [10m 双 5m 精确合成快照池]: key = `${symbol}-${tenMinTime}`，存储当前 10m 窗口前半根 5m (time % 600000 === 0) 的完整 OHLCV 快照
+  private firstHalf5mSnapshots: Map<string, {
+    symbol: string;
+    tenMinTime: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }> = new Map();
+  private lastSnapshotCleanupBucket: number = 0;
+
   constructor() {
     this.startRateLimitDispatcher();
   }
@@ -56,6 +72,11 @@ class WebSocketShardManager {
   public addListener(cb: KlineCallback): () => void {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);
+  }
+
+  public onReconnect(cb: (streams: string[]) => void): () => void {
+    this.reconnectListeners.add(cb);
+    return () => this.reconnectListeners.delete(cb);
   }
 
   public formatStreamName(symbol: string, tf: string): string | null {
@@ -75,24 +96,76 @@ class WebSocketShardManager {
     return `${cleanSym.toLowerCase()}@kline_${tfLower}`;
   }
 
-  public registerProtectedPosition(symbol: string, tf: string = '15m') {
-    const s1 = this.formatStreamName(symbol, tf);
-    const s2 = this.formatStreamName(symbol, '1m');
-    if (s1) {
-      this.protectedPositionStreams.add(s1);
-      this.subscribe([s1]);
+  public isProtectedStream(symbol: string, tf: string): boolean {
+    const stream = this.formatStreamName(symbol, tf);
+    return stream ? this.protectedPositionStreams.has(stream) : false;
+  }
+
+  public registerProtectedPosition(symbol: string, tfOrTfs: string | string[] = '15m') {
+    const tfList = Array.isArray(tfOrTfs) ? tfOrTfs : [tfOrTfs, '1m'];
+    const toSub: string[] = [];
+    for (const tf of tfList) {
+      const s = this.formatStreamName(symbol, tf);
+      if (s && !this.protectedPositionStreams.has(s)) {
+        this.protectedPositionStreams.add(s);
+        toSub.push(s);
+      }
     }
-    if (s2) {
-      this.protectedPositionStreams.add(s2);
-      this.subscribe([s2]);
+    if (toSub.length > 0) {
+      this.subscribe(toSub);
     }
   }
 
-  public unregisterProtectedPosition(symbol: string, tf: string = '15m') {
-    const s1 = this.formatStreamName(symbol, tf);
-    const s2 = this.formatStreamName(symbol, '1m');
-    if (s1) this.protectedPositionStreams.delete(s1);
-    if (s2) this.protectedPositionStreams.delete(s2);
+  public unregisterProtectedPosition(symbol: string, tfOrTfs: string | string[] = '15m') {
+    const tfList = Array.isArray(tfOrTfs) ? tfOrTfs : [tfOrTfs, '1m'];
+    const toUnsub: string[] = [];
+    for (const tf of tfList) {
+      const s = this.formatStreamName(symbol, tf);
+      if (s && this.protectedPositionStreams.has(s)) {
+        this.protectedPositionStreams.delete(s);
+        if (!this.scannerTargetStreams.has(s)) {
+          toUnsub.push(s);
+        }
+      }
+    }
+    if (toUnsub.length > 0) {
+      this.unsubscribe(toUnsub);
+    }
+  }
+
+  /**
+   * 原子全量同步活跃持仓受保护周期流（增补新流，仅退订不再被持仓且不在扫描目标中的旧流）
+   */
+  public syncProtectedPositions(pairs: Array<{ symbol: string; tf: string }>): void {
+    const nextProtected = new Set<string>();
+    for (const p of pairs) {
+      const stream = this.formatStreamName(p.symbol, p.tf);
+      if (stream) nextProtected.add(stream);
+    }
+
+    const toAdd: string[] = [];
+    for (const s of nextProtected) {
+      if (!this.protectedPositionStreams.has(s) || !this.isSubscribed(s)) {
+        toAdd.push(s);
+      }
+    }
+
+    const toRemove: string[] = [];
+    for (const oldStream of this.protectedPositionStreams) {
+      if (!nextProtected.has(oldStream)) {
+        toRemove.push(oldStream);
+      }
+    }
+
+    this.protectedPositionStreams = nextProtected;
+
+    if (toAdd.length > 0) {
+      this.subscribe(toAdd);
+    }
+    const safeToUnsub = toRemove.filter(s => !this.scannerTargetStreams.has(s));
+    if (safeToUnsub.length > 0) {
+      this.unsubscribe(safeToUnsub);
+    }
   }
 
   /**
@@ -199,10 +272,15 @@ class WebSocketShardManager {
    */
   public syncSubscriptions(requiredPairs: { symbol: string; tf: string }[], activePositionPairs?: { symbol: string; tf?: string }[]) {
     const targetStreams = new Set<string>();
+    const scannerOnly = new Set<string>();
     for (const item of requiredPairs) {
       const stream = this.formatStreamName(item.symbol, item.tf);
-      if (stream) targetStreams.add(stream);
+      if (stream) {
+        targetStreams.add(stream);
+        scannerOnly.add(stream);
+      }
     }
+    this.scannerTargetStreams = scannerOnly;
 
     if (activePositionPairs && activePositionPairs.length > 0) {
       this.protectedPositionStreams.clear();
@@ -362,6 +440,8 @@ class WebSocketShardManager {
       ws.onopen = () => {
         shard.connecting = false;
         shard.connected = true;
+        const isReconnect = !!shard.hasConnectedOnce;
+        shard.hasConnectedOnce = true;
 
         if (shard.streams.size > 0) {
           const streamArray = Array.from(shard.streams);
@@ -372,6 +452,11 @@ class WebSocketShardManager {
               params: batch,
               id: Date.now() + i
             }));
+          }
+          if (isReconnect) {
+            this.reconnectListeners.forEach(cb => {
+              try { cb(streamArray); } catch (_) {}
+            });
           }
         }
       };
@@ -494,34 +579,121 @@ class WebSocketShardManager {
       volume: update.volume
     };
 
+    let tenMinSyntheticUpdate: WsKlineUpdate | null = null;
+
+    if (tf === '5m') {
+      const TEN_MIN_MS = 10 * 60 * 1000; // 600,000
+      const tenMinTime = Math.floor(update.time / TEN_MIN_MS) * TEN_MIN_MS;
+      const isFirstHalf = (update.time % TEN_MIN_MS) === 0;
+      const snapKey = `${symbol}-${tenMinTime}`;
+
+      // 跨入新 10m 窗口时清理过期旧键，防止内存泄漏
+      if (tenMinTime > this.lastSnapshotCleanupBucket) {
+        this.lastSnapshotCleanupBucket = tenMinTime;
+        for (const [k, v] of this.firstHalf5mSnapshots.entries()) {
+          if (v.tenMinTime < tenMinTime - TEN_MIN_MS) {
+            this.firstHalf5mSnapshots.delete(k);
+          }
+        }
+      }
+
+      if (isFirstHalf) {
+        // 前半根 5m (00~05分): 实时记录/更新前半根快照，此时 10m 尚未走完后半段，isFinal 恒为 false
+        this.firstHalf5mSnapshots.set(snapKey, {
+          symbol,
+          tenMinTime,
+          open: update.open,
+          high: update.high,
+          low: update.low,
+          close: update.close,
+          volume: update.volume,
+        });
+        tenMinSyntheticUpdate = {
+          symbol,
+          tf: '10m',
+          time: tenMinTime,
+          open: update.open,
+          high: update.high,
+          low: update.low,
+          close: update.close,
+          volume: update.volume,
+          isFinal: false,
+          isPartialSecondHalf: false,
+        };
+      } else {
+        // 后半根 5m (05~10分): 查找同一 10m 窗口的前半根固定快照
+        const firstHalf = this.firstHalf5mSnapshots.get(snapKey);
+        if (firstHalf) {
+          // 严格用「前半根固定快照 + 当前后半根最新值」重新合成，杜绝 volume += 重复累加
+          tenMinSyntheticUpdate = {
+            symbol,
+            tf: '10m',
+            time: tenMinTime,
+            open: firstHalf.open,
+            high: Math.max(firstHalf.high, update.high),
+            low: Math.min(firstHalf.low, update.low),
+            close: update.close,
+            volume: firstHalf.volume + update.volume,
+            isFinal: isClosed,
+            isPartialSecondHalf: false,
+          };
+        } else {
+          // 【中途启动兜底】：软件在 10m 窗口后半段才启动，尚无前半根 5m 快照
+          // 优先读取本地已预热的 10m REST K 线作为基线保留 open/high/low，绝不强行用后半根 open 覆盖
+          const existing10m = klineMultiTfStore.getLatestKline(symbol, '10m');
+          if (existing10m && existing10m.time === tenMinTime) {
+            tenMinSyntheticUpdate = {
+              symbol,
+              tf: '10m',
+              time: tenMinTime,
+              open: existing10m.open,
+              high: Math.max(existing10m.high, update.high),
+              low: Math.min(existing10m.low, update.low),
+              close: update.close,
+              volume: Math.max(existing10m.volume, update.volume),
+              isFinal: isClosed,
+              isPartialSecondHalf: true,
+            };
+          } else {
+            tenMinSyntheticUpdate = {
+              symbol,
+              tf: '10m',
+              time: tenMinTime,
+              open: update.open,
+              high: update.high,
+              low: update.low,
+              close: update.close,
+              volume: update.volume,
+              isFinal: isClosed,
+              isPartialSecondHalf: true,
+            };
+          }
+        }
+      }
+    }
+
     try {
       klineMultiTfStore.updateRealtimeKline(symbol, tf, unifiedKline, isClosed);
       l234DataStore.updateRealtimeKline(update);
 
-      if (tf === '5m') {
-        const tenMinTime = Math.floor(update.time / (10 * 60 * 1000)) * (10 * 60 * 1000);
+      if (tenMinSyntheticUpdate) {
         klineMultiTfStore.updateRealtimeKline(symbol, '10m', {
-          ...unifiedKline,
-          time: tenMinTime
-        }, isClosed);
-        l234DataStore.updateRealtimeKline({
-          ...update,
-          tf: '10m',
-          time: tenMinTime,
-        });
+          time: tenMinSyntheticUpdate.time,
+          open: tenMinSyntheticUpdate.open,
+          high: tenMinSyntheticUpdate.high,
+          low: tenMinSyntheticUpdate.low,
+          close: tenMinSyntheticUpdate.close,
+          volume: tenMinSyntheticUpdate.volume,
+        }, tenMinSyntheticUpdate.isFinal);
+        l234DataStore.updateRealtimeKline(tenMinSyntheticUpdate);
       }
     } catch (_) {}
 
     this.listeners.forEach((cb) => {
       try {
         cb(update);
-        if (tf === '5m') {
-          const tenMinTime = Math.floor(update.time / (10 * 60 * 1000)) * (10 * 60 * 1000);
-          cb({
-            ...update,
-            tf: '10m',
-            time: tenMinTime,
-          });
+        if (tenMinSyntheticUpdate) {
+          cb(tenMinSyntheticUpdate);
         }
       } catch (e) {}
     });

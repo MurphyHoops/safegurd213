@@ -64,10 +64,27 @@ export function checkStrategy4_Amputation(
 
     // ==========================================
     // 🌟 第一执行顺位：回踩开仓价自动补仓
-    // 锁定物理标记：严格基于 isAmputated 与原始建仓价
+    // 锁定物理标记：严格基于 isAmputated、原始建仓价与“一砍一补”硬计数器门禁
     // ==========================================
-    const isMainAmputated = !!mainPosition.isAmputated && (mainPosition.amputatedAmount || 0) > 0;
-    const isHedgeAmputated = !!hedgePosition && !!hedgePosition.isAmputated && (hedgePosition.amputatedAmount || 0) > 0;
+    const totalAmpCount = Math.max(mainPosition.amputationCount || 0, hedgePosition?.amputationCount || 0);
+    const totalRefillCount = Math.max(mainPosition.refillCount || 0, hedgePosition?.refillCount || 0);
+    const isRefillQuotaExhausted = totalAmpCount > 0 && totalRefillCount >= totalAmpCount;
+
+    if (isRefillQuotaExhausted) {
+        if (mainPosition.isAmputated || (mainPosition.amputatedAmount || 0) > 0) {
+            mainPosition.isAmputated = false;
+            mainPosition.amputatedAmount = 0;
+            delete mainPosition.amputationEntryPrice;
+        }
+        if (hedgePosition && (hedgePosition.isAmputated || (hedgePosition.amputatedAmount || 0) > 0)) {
+            hedgePosition.isAmputated = false;
+            hedgePosition.amputatedAmount = 0;
+            delete hedgePosition.amputationEntryPrice;
+        }
+    }
+
+    const isMainAmputated = !isRefillQuotaExhausted && !!mainPosition.isAmputated && (mainPosition.amputatedAmount || 0) > 0;
+    const isHedgeAmputated = !isRefillQuotaExhausted && !!hedgePosition && !!hedgePosition.isAmputated && (hedgePosition.amputatedAmount || 0) > 0;
 
     const refillTarget = slSettings.amputationRefillTarget || 'SELF_OR_OPPOSITE';
 

@@ -17,7 +17,6 @@ app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-gpu-rasterization');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
-app.commandLine.appendSwitch('disable-http-cache');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -584,16 +583,59 @@ function createWindow() {
   });
 
   const targetUrl = process.env.ELECTRON_START_URL || 'http://localhost:3000';
+  const healthUrl = targetUrl.replace(/\/+$/, '') + '/api/health';
   let checkAndLoadTimer = null;
+  let loadFailCount = 0;
+  let healthProbeAttempts = 0;
+
+  const probeLocalServerReady = (cb) => {
+    try {
+      const req = http.get(healthUrl, { timeout: 800 }, (res) => {
+        res.resume();
+        cb(res.statusCode === 200);
+      });
+      req.on('timeout', () => {
+        try { req.destroy(); } catch (_) {}
+        cb(false);
+      });
+      req.on('error', () => cb(false));
+    } catch (_) {
+      cb(false);
+    }
+  };
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // -3 ERR_ABORTED 属于正常跳转中断
+    loadFailCount++;
+    console.warn(`⚠️ [Electron Guard] 主页面加载失败 (${errorCode}: ${errorDescription}) url=${validatedURL}, retry=${loadFailCount}`);
+    if (loadFailCount > 8) {
+      logCrashToFile('ELECTRON_DID_FAIL_LOAD_LIMIT', `主界面加载重试超过上限: ${errorCode} ${errorDescription}`, '', `tr_load_${Date.now().toString(36)}`);
+      return;
+    }
+    if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
+    const delay = Math.min(350 * loadFailCount, 2000);
+    checkAndLoadTimer = setTimeout(checkAndLoad, delay);
+  });
+
   const checkAndLoad = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    try {
-      mainWindow.loadURL(targetUrl).catch(() => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
+    healthProbeAttempts++;
+    probeLocalServerReady((isReady) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (isReady || healthProbeAttempts >= 40) {
+        try {
+          mainWindow.loadURL(targetUrl).catch(() => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
+            checkAndLoadTimer = setTimeout(checkAndLoad, 1000);
+          });
+        } catch (_) {}
+      } else {
+        const delay = Math.min(180 + healthProbeAttempts * 60, 600);
         if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
-        checkAndLoadTimer = setTimeout(checkAndLoad, 1000);
-      });
-    } catch (_) {}
+        checkAndLoadTimer = setTimeout(checkAndLoad, delay);
+      }
+    });
   };
 
   checkAndLoad();

@@ -411,7 +411,13 @@ export const PatternMonitorModal: React.FC<Props> = ({
                                                             if (setChartData) {
                                                                 setChartData({
                                                                     symbol: item.symbol,
-                                                                    tf: item.tf
+                                                                    tf: item.tf,
+                                                                    direction: item.direction,
+                                                                    side: item.direction,
+                                                                    highlightTime: item.timestamp || undefined,
+                                                                    signals: item.timestamp ? [{ time: item.timestamp, type: item.direction }] : [],
+                                                                    currentPrice: item.price > 0 ? item.price : undefined,
+                                                                    source: 'list2'
                                                                 });
                                                             }
                                                             onClose();

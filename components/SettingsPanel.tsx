@@ -38,9 +38,10 @@ interface Props {
     onRestoreSettings: (settings: AppSettings) => void;
     onOpenSaviorLab: (tab: 'DNA' | 'BACKTEST') => void;
     onUpdateBinanceRealBalance?: (balance: number, realPositions?: any[]) => void;
+    onUpdateOkxRealBalance?: (equity: number, available: number, realPositions?: any[]) => void;
 }
 
-const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onFactoryReset, onOpenScanner, onToggleSim, isSimulating, onOpenManual, onRestoreSettings, onOpenSaviorLab, onUpdateBinanceRealBalance }) => {
+const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onFactoryReset, onOpenScanner, onToggleSim, isSimulating, onOpenManual, onRestoreSettings, onOpenSaviorLab, onUpdateBinanceRealBalance, onUpdateOkxRealBalance }) => {
     
     const [expandedModule, setExpandedModule] = useState<number | null>(6); // Default to User Guide
     const [showStrategy43Info, setShowStrategy43Info] = useState(false);
@@ -323,6 +324,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                     onExportSettings={handleExportSettings}
                     onImportSettings={handleFileImport}
                     onUpdateBinanceRealBalance={onUpdateBinanceRealBalance}
+                    onUpdateOkxRealBalance={onUpdateOkxRealBalance}
                 />
             )}
 

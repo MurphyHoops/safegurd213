@@ -1,8 +1,9 @@
 
 import React, { useState, useMemo } from 'react';
 import { ScanConfig } from '../../../components/Scanner/scannerTypes';
-import { Globe, Lock, List, PlusCircle, Target, Trash2, RotateCcw, History, Play, Square, Download, Clock, Loader2, Sparkles, Brain, Zap, Megaphone, Activity, Power } from 'lucide-react';
+import { Globe, Lock, Layers, List, PlusCircle, Target, Trash2, RotateCcw, History, Play, Square, Download, Clock, Loader2, Sparkles, Brain, Zap, Megaphone, Activity, Power } from 'lucide-react';
 import { processMarketData } from '../../../services/rules/list1_market';
+import { useFoldedZones } from '../foldedZones/foldedZoneStore';
 
 interface Props {
     scanConfig: ScanConfig;
@@ -40,6 +41,13 @@ export const WatchlistSection: React.FC<Props> = ({
     scannerMode = 'LIVE', setScannerMode, backtestProps
 }) => {
     const [manualInput, setManualInput] = useState('');
+    const { totalCount: foldedTotalCount } = useFoldedZones();
+    const activeSelectionMode: 'AUTO' | 'FIXED' | 'FOLDED' =
+        scanConfig.selectionMode === 'FOLDED'
+            ? 'FOLDED'
+            : scanConfig.selectionMode === 'FIXED' || scanConfig.useCustomOnly
+                ? 'FIXED'
+                : 'AUTO';
 
     const activeStrategyId = useMemo(() => {
         if (typeof window === 'undefined') return 'strat-1';
@@ -119,67 +127,94 @@ export const WatchlistSection: React.FC<Props> = ({
 
     return (
         <div className="space-y-3">
-            {/* 🔒 选币模式互斥默认主控开关 (Auto vs Fixed Master Switch) */}
+            {/* 🔒 选币模式互斥主控开关 (自动选币 / 固定选币 / 折叠区选币) */}
             <div className="bg-slate-900/90 p-2.5 rounded-lg border border-slate-700/80 shadow-inner space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-bold">
                     <span className="text-slate-200 flex items-center gap-1.5">
-                        <Power size={13} className={scanConfig.useCustomOnly ? "text-cyan-400" : "text-indigo-400"} />
+                        <Power
+                            size={13}
+                            className={
+                                activeSelectionMode === 'FOLDED'
+                                    ? 'text-emerald-400'
+                                    : activeSelectionMode === 'FIXED'
+                                      ? 'text-cyan-400'
+                                      : 'text-indigo-400'
+                            }
+                        />
                         选币模式主控开关
                     </span>
                     <div className="flex items-center gap-1">
-                        <button 
+                        <button
                             type="button"
                             onClick={() => {
                                 setScannerMode?.('LIVE');
-                                setScanConfig(p => ({ ...p, useCustomOnly: !p.useCustomOnly }));
-                                if (!scanConfig.useCustomOnly) {
+                                const nextMode =
+                                    activeSelectionMode === 'AUTO'
+                                        ? 'FIXED'
+                                        : activeSelectionMode === 'FIXED'
+                                          ? 'FOLDED'
+                                          : 'AUTO';
+                                setScanConfig(p => ({
+                                    ...p,
+                                    selectionMode: nextMode,
+                                    useCustomOnly: nextMode === 'FIXED',
+                                }));
+                                if (nextMode === 'FIXED') {
                                     setFixedModeView('MONITOR');
                                 }
                             }}
                             className={`relative inline-flex h-4 w-9 items-center rounded-full transition-colors duration-200 focus:outline-none cursor-pointer ${
-                                scanConfig.useCustomOnly ? 'bg-cyan-600' : 'bg-indigo-600'
+                                activeSelectionMode === 'FOLDED'
+                                    ? 'bg-emerald-600'
+                                    : activeSelectionMode === 'FIXED'
+                                      ? 'bg-cyan-600'
+                                      : 'bg-indigo-600'
                             }`}
-                            title="一键在【自动选币】与【固定选币】之间快速切换"
+                            title="一键在【自动选币】【固定选币】【折叠区选币】之间轮换切换"
                         >
-                            <span 
+                            <span
                                 className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform duration-200 ${
-                                    scanConfig.useCustomOnly ? 'translate-x-[22px]' : 'translate-x-[2px]'
-                                }`} 
+                                    activeSelectionMode === 'AUTO'
+                                        ? 'translate-x-[2px]'
+                                        : activeSelectionMode === 'FIXED'
+                                          ? 'translate-x-[12px]'
+                                          : 'translate-x-[22px]'
+                                }`}
                             />
                         </button>
                     </div>
                 </div>
 
-                {/* 互斥开关双按钮 */}
-                <div className="grid grid-cols-2 gap-2">
-                    {/* 自动选币 (默认) */}
+                {/* 互斥开关三按钮：自动选币 | 固定选币 | 折叠区选币 */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                    {/* 自动选币 */}
                     <button
                         type="button"
                         onClick={() => {
                             setScannerMode?.('LIVE');
-                            setScanConfig(p => ({ ...p, useCustomOnly: false }));
+                            setScanConfig(p => ({ ...p, selectionMode: 'AUTO', useCustomOnly: false }));
                         }}
-                        className={`py-2 px-2.5 rounded-md text-[11px] font-bold transition-all flex flex-col gap-1 border cursor-pointer select-none text-left ${
-                            !scanConfig.useCustomOnly && scannerMode === 'LIVE'
+                        className={`py-2 px-2 rounded-md text-[11px] font-bold transition-all flex flex-col gap-1 border cursor-pointer select-none text-left ${
+                            activeSelectionMode === 'AUTO' && scannerMode === 'LIVE'
                                 ? 'bg-indigo-950/80 border-indigo-500 text-white shadow-[0_0_12px_rgba(99,102,241,0.3)] ring-1 ring-indigo-400/50'
                                 : 'bg-slate-950/40 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700'
                         }`}
                     >
-                        <div className="flex items-center justify-between w-full">
-                            <span className="flex items-center gap-1.5 font-bold">
-                                <Globe size={13} className={!scanConfig.useCustomOnly && scannerMode === 'LIVE' ? 'text-indigo-400' : 'text-slate-600'} />
+                        <div className="flex items-center justify-between w-full gap-1">
+                            <span className="flex items-center gap-1 font-bold whitespace-nowrap">
+                                <Globe size={12} className={activeSelectionMode === 'AUTO' && scannerMode === 'LIVE' ? 'text-indigo-400' : 'text-slate-600'} />
                                 自动选币
                             </span>
-                            <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                                !scanConfig.useCustomOnly && scannerMode === 'LIVE'
+                            <span className={`text-[9px] px-1 py-0.2 rounded font-mono font-bold whitespace-nowrap ${
+                                activeSelectionMode === 'AUTO' && scannerMode === 'LIVE'
                                     ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
                                     : 'bg-slate-800 text-slate-500'
                             }`}>
-                                {!scanConfig.useCustomOnly && scannerMode === 'LIVE' ? '🟢 运行中' : '⚪ 停止运行'}
+                                {activeSelectionMode === 'AUTO' && scannerMode === 'LIVE' ? '运行中' : '停止'}
                             </span>
                         </div>
-                        <div className="text-[8px] text-slate-400 leading-tight">
-                            {!scanConfig.useCustomOnly && scannerMode === 'LIVE' ? '全市场多级漏斗自动过滤' : '固定选币运行，此项已停用'}
+                        <div className="text-[8.5px] text-slate-400 leading-tight">
+                            {activeSelectionMode === 'AUTO' && scannerMode === 'LIVE' ? '全市场多级漏斗自动过滤' : '非当前模式，已停用'}
                         </div>
                     </button>
 
@@ -188,52 +223,91 @@ export const WatchlistSection: React.FC<Props> = ({
                         type="button"
                         onClick={() => {
                             setScannerMode?.('LIVE');
-                            setScanConfig(p => ({ ...p, useCustomOnly: true }));
+                            setScanConfig(p => ({ ...p, selectionMode: 'FIXED', useCustomOnly: true }));
                             setFixedModeView('MONITOR');
                         }}
-                        className={`py-2 px-2.5 rounded-md text-[11px] font-bold transition-all flex flex-col gap-1 border cursor-pointer select-none text-left ${
-                            scanConfig.useCustomOnly && scannerMode === 'LIVE'
+                        className={`py-2 px-2 rounded-md text-[11px] font-bold transition-all flex flex-col gap-1 border cursor-pointer select-none text-left ${
+                            activeSelectionMode === 'FIXED' && scannerMode === 'LIVE'
                                 ? 'bg-cyan-950/80 border-cyan-500 text-white shadow-[0_0_12px_rgba(6,182,212,0.3)] ring-1 ring-cyan-400/50'
                                 : 'bg-slate-950/40 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700'
                         }`}
                     >
-                        <div className="flex items-center justify-between w-full">
-                            <span className="flex items-center gap-1.5 font-bold">
-                                <Lock size={13} className={scanConfig.useCustomOnly && scannerMode === 'LIVE' ? 'text-cyan-400' : 'text-slate-600'} />
+                        <div className="flex items-center justify-between w-full gap-1">
+                            <span className="flex items-center gap-1 font-bold whitespace-nowrap">
+                                <Lock size={12} className={activeSelectionMode === 'FIXED' && scannerMode === 'LIVE' ? 'text-cyan-400' : 'text-slate-600'} />
                                 固定选币
                             </span>
-                            <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono font-bold ${
-                                scanConfig.useCustomOnly && scannerMode === 'LIVE'
+                            <span className={`text-[9px] px-1 py-0.2 rounded font-mono font-bold whitespace-nowrap ${
+                                activeSelectionMode === 'FIXED' && scannerMode === 'LIVE'
                                     ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
                                     : 'bg-slate-800 text-slate-500'
                             }`}>
-                                {scanConfig.useCustomOnly && scannerMode === 'LIVE' ? '🟢 运行中' : '⚪ 停止运行'}
+                                {activeSelectionMode === 'FIXED' && scannerMode === 'LIVE' ? '运行中' : '停止'}
                             </span>
                         </div>
-                        <div className="text-[8px] text-slate-400 leading-tight">
-                            {scanConfig.useCustomOnly && scannerMode === 'LIVE' ? '监控池直通放行扫描' : '自动选币运行，此项已停用'}
+                        <div className="text-[8.5px] text-slate-400 leading-tight">
+                            {activeSelectionMode === 'FIXED' && scannerMode === 'LIVE' ? '监控池直通放行扫描' : '非当前模式，已停用'}
+                        </div>
+                    </button>
+
+                    {/* 折叠区选币 (放在固定选币右侧) */}
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setScannerMode?.('LIVE');
+                            setScanConfig(p => ({ ...p, selectionMode: 'FOLDED', useCustomOnly: false }));
+                        }}
+                        className={`py-2 px-2 rounded-md text-[11px] font-bold transition-all flex flex-col gap-1 border cursor-pointer select-none text-left ${
+                            activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE'
+                                ? 'bg-emerald-950/80 border-emerald-500 text-white shadow-[0_0_12px_rgba(16,185,129,0.3)] ring-1 ring-emerald-400/50'
+                                : 'bg-slate-950/40 border-slate-800 text-slate-500 hover:text-slate-300 hover:border-slate-700'
+                        }`}
+                    >
+                        <div className="flex items-center justify-between w-full gap-1">
+                            <span className="flex items-center gap-1 font-bold whitespace-nowrap">
+                                <Layers size={12} className={activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE' ? 'text-emerald-400' : 'text-slate-600'} />
+                                折叠区选币
+                            </span>
+                            <span className={`text-[9px] px-1 py-0.2 rounded font-mono font-bold tabular-nums whitespace-nowrap ${
+                                activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                    : 'bg-slate-800 text-slate-400'
+                            }`}>
+                                {foldedTotalCount}
+                            </span>
+                        </div>
+                        <div className="text-[8.5px] text-slate-400 leading-tight">
+                            {activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE' ? '个性化筛币 + 三区投喂' : '抄底/抄顶/横盘三区'}
                         </div>
                     </button>
                 </div>
 
                 {/* 状态总览指示条 */}
                 <div className={`p-1.5 rounded text-[9px] flex items-center justify-between border ${
-                    scanConfig.useCustomOnly && scannerMode === 'LIVE'
-                        ? 'bg-cyan-950/30 border-cyan-500/20 text-cyan-300'
-                        : 'bg-indigo-950/30 border-indigo-500/20 text-indigo-300'
+                    activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE'
+                        ? 'bg-emerald-950/30 border-emerald-500/25 text-emerald-300'
+                        : activeSelectionMode === 'FIXED' && scannerMode === 'LIVE'
+                          ? 'bg-cyan-950/30 border-cyan-500/20 text-cyan-300'
+                          : 'bg-indigo-950/30 border-indigo-500/20 text-indigo-300'
                 }`}>
                     <div className="flex items-center gap-1.5">
                         <span className={`w-1.5 h-1.5 rounded-full ${
-                            scanConfig.useCustomOnly ? 'bg-cyan-400' : 'bg-indigo-400'
-                        } animate-pulse`} />
+                            activeSelectionMode === 'FOLDED'
+                                ? 'bg-emerald-400'
+                                : activeSelectionMode === 'FIXED'
+                                  ? 'bg-cyan-400'
+                                  : 'bg-indigo-400'
+                        }`} />
                         <span>
-                            {scanConfig.useCustomOnly && scannerMode === 'LIVE'
-                                ? '【固定选币】运行中 ➔ 【自动选币】已停止运行'
-                                : '【自动选币】运行中 ➔ 【固定选币】已停止运行'}
+                            {activeSelectionMode === 'FOLDED' && scannerMode === 'LIVE'
+                                ? '【折叠区选币】运行中 ➔ 按个性化规则筛币并自动/手动投喂至抄底/抄顶/横盘三区'
+                                : activeSelectionMode === 'FIXED' && scannerMode === 'LIVE'
+                                  ? '【固定选币】运行中 ➔ 【自动选币】已停止运行'
+                                  : '【自动选币】运行中 ➔ 【固定选币】已停止运行'}
                         </span>
                     </div>
                     {/* 若在固定选币模式下，提供快速导入初筛币种下拉 */}
-                    {scannerMode === 'LIVE' && scanConfig.useCustomOnly && autoCandidates.length > 0 && (
+                    {scannerMode === 'LIVE' && activeSelectionMode === 'FIXED' && autoCandidates.length > 0 && (
                         <select 
                             onChange={handleSelectDropdown}
                             defaultValue=""

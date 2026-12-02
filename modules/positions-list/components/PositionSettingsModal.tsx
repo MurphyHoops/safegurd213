@@ -4,6 +4,7 @@ import { Position, ProfitSettings, AppSettings, PositionSide } from '../../../ty
 import { X, Settings, Target, Shield, HelpCircle, Save, RotateCcw, AlertCircle, Sparkles, Brain, Cpu, CheckCircle } from 'lucide-react';
 import { audioService } from '../../../services/audioService';
 import { ConventionalMode } from '../../profit-manager/components/ConventionalMode';
+import { notifyVariableTrailingToggled } from '../../../services/rules/profit/conventional';
 import { AtrTrendMode } from '../../profit-manager/components/AtrTrendMode';
 import { SmartMode } from '../../profit-manager/components/SmartMode';
 import { GlobalMode } from '../../profit-manager/components/GlobalMode';
@@ -397,7 +398,11 @@ export const PositionSettingsModal: React.FC<Props> = ({
                                                                 e.stopPropagation();
                                                                 setLocalSettings(prev => {
                                                                     const oEnabledMap = prev.oEnabledMap ? { ...prev.oEnabledMap } : {};
-                                                                    oEnabledMap[m.id] = !oEnabledMap[m.id];
+                                                                    const nextVal = !oEnabledMap[m.id];
+                                                                    oEnabledMap[m.id] = nextVal;
+                                                                    if (m.id === 'CONVENTIONAL') {
+                                                                        notifyVariableTrailingToggled(nextVal, position.symbol);
+                                                                    }
                                                                     return { ...prev, oEnabledMap };
                                                                 });
                                                             }}
@@ -426,7 +431,7 @@ export const PositionSettingsModal: React.FC<Props> = ({
 
                             <div className="bg-slate-900/40 p-3 rounded border border-slate-700/50">
                                 {/* CONVENTIONAL */}
-                                {(localSettings.profitMode || 'CONVENTIONAL') === 'CONVENTIONAL' && <ConventionalMode settings={localSettings} updateNested={updateNested} />}
+                                {(localSettings.profitMode || 'CONVENTIONAL') === 'CONVENTIONAL' && <ConventionalMode settings={localSettings} updateNested={updateNested} symbol={position.symbol} />}
                                 {/* ATR TREND MODE */}
                                 {localSettings.profitMode === 'ATR' && <AtrTrendMode settings={localSettings} updateNested={updateNested} />}
                                 {/* SMART */}

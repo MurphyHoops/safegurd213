@@ -27,6 +27,26 @@ async function ensurePerpetualUsdtSymbols(): Promise<Set<string> | null> {
     if (isFetchingExchangeInfo) return cachedPerpetualUsdtSet;
     isFetchingExchangeInfo = true;
     try {
+        try {
+            const localRes = await fetch('/api/binance/symbol-filters');
+            if (localRes.ok) {
+                const localData = await localRes.json();
+                if (localData && Array.isArray(localData.perpetualUsdtSymbols) && localData.perpetualUsdtSymbols.length > 50) {
+                    cachedPerpetualUsdtSet = new Set(localData.perpetualUsdtSymbols);
+                    try {
+                        localStorage.setItem('SCANNER_USDT_PERPETUAL_SYMBOLS_V1', JSON.stringify({
+                            timestamp: Date.now(),
+                            symbols: localData.perpetualUsdtSymbols
+                        }));
+                    } catch (_) {}
+                    try {
+                        window.dispatchEvent(new CustomEvent('scanner_8am_cache_updated'));
+                    } catch (_) {}
+                    return cachedPerpetualUsdtSet;
+                }
+            }
+        } catch (_) {}
+
         const targetUrl = 'https://fapi.binance.com/fapi/v1/exchangeInfo';
         let data: any = null;
         try {

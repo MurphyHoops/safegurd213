@@ -1,7 +1,7 @@
 
 // @LOCKED: 市场初筛列表增删对比更新规则已锁定（最后一项过滤规则执行完后比对增删，永不清零），未经用户明确专项指令严禁修改
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Loader2, AlertTriangle, RotateCw, Maximize2, Upload, Download, Plus, Trash2, Edit3, Check, X as XIcon, Zap, ArrowUpDown, Filter, ChevronDown, ChevronRight, Send, Sliders } from 'lucide-react';
+import { Loader2, AlertTriangle, RotateCw, Maximize2, Upload, Download, Plus, Trash2, Edit3, Check, X as XIcon, Zap, ArrowUpDown, Filter, ChevronDown, ChevronRight, Send, Sliders, Layers } from 'lucide-react';
 import { fetchWithFallback } from '../../../services/apiService';
 import { StrategyItem } from '../../../types';
 import { ScanConfig, ScannerItem, COLUMN_WIDTH_CLASS } from '../../../components/Scanner/scannerTypes';
@@ -11,6 +11,10 @@ import { ScannerVisualizerModal } from '../../../components/ScannerVisualizerMod
 import { getVolume8am, fetchVolume8amBatch, checkVolumeRule } from '../../../services/volume8amService';
 import { klineDailyStore } from '../../../services/klineDailyStore';
 import { SymbolFilterDiagnosticBar } from '../../../components/SymbolFilterDiagnosticBar';
+import { FoldedZonePanel } from '../foldedZones/FoldedZonePanel';
+import { useFoldedZones } from '../foldedZones/foldedZoneStore';
+import { FoldedZoneEntry, FoldedZoneType, FOLDED_ZONE_META, List1SelectionMode } from '../foldedZones/foldedZoneTypes';
+import { normalizeFoldedSymbol, stripUsdt } from '../foldedZones/foldedZoneEvaluator';
 
 
 interface Props {
@@ -88,6 +92,7 @@ interface Props {
     list3Results?: ScannerItem[];
     list3Config?: any;
     currentPrices?: Record<string, number>;
+    executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
 }
 
 // 🔒 统一标准化币种代码辅助函数 (去除下划线、斜杠、USDT后缀与方向标识)，实现跨模块、跨底池 100% 绝对一致匹配
@@ -128,11 +133,37 @@ const List1_Selection: React.FC<Props> = ({
     list2Results = [],
     list3Results = [],
     list3Config = null,
-    currentPrices = {}
+    currentPrices = {},
+    executeTradeSafe
 }) => {
     const [showVisualizer, setShowVisualizer] = useState(false);
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editName, setEditName] = useState('');
+    const { state: foldedState, totalCount: foldedTotalCount, symbolZoneMap, store: foldedStore } = useFoldedZones();
+    const [foldedActionFeedback, setFoldedActionFeedback] = useState<string | null>(null);
+    const foldedFeedbackTimerRef = useRef<number | null>(null);
+    const showFoldedFeedback = useCallback((msg: string) => {
+        setFoldedActionFeedback(msg);
+        if (foldedFeedbackTimerRef.current) {
+            window.clearTimeout(foldedFeedbackTimerRef.current);
+        }
+        foldedFeedbackTimerRef.current = window.setTimeout(() => {
+            setFoldedActionFeedback(null);
+            foldedFeedbackTimerRef.current = null;
+        }, 2800);
+    }, []);
+    useEffect(() => {
+        return () => {
+            if (foldedFeedbackTimerRef.current) {
+                window.clearTimeout(foldedFeedbackTimerRef.current);
+            }
+        };
+    }, []);
+    const selectionMode: List1SelectionMode = useMemo(() => {
+        if (scanConfig.selectionMode === 'FOLDED') return 'FOLDED';
+        if (scanConfig.selectionMode === 'FIXED' || scanConfig.useCustomOnly) return 'FIXED';
+        return 'AUTO';
+    }, [scanConfig.selectionMode, scanConfig.useCustomOnly]);
 
     const handleSaveRename = (id: string) => {
         if (editName.trim()) {
@@ -1067,7 +1098,64 @@ const List1_Selection: React.FC<Props> = ({
         }
     }, [sortedSymbolsKey, scanConfig.enableVol8am, scanConfig.timeBasis, scanConfig.list2PushConfig?.topNSortKey, scanConfig.list2PushConfig?.enableTopN, scanConfig.list2PushConfig?.enableChg8am, scanConfig.list2PushConfig?.enableBounce8am]);
 
-    const filteredList = useMemo(() => {
+    const buildFoldedScannerItem = useCallback((entry: FoldedZoneEntry): ScannerItem => {
+        const norm = stripUsdt(entry.symbol);
+        const existing = list1.find(item => normalizeSym(item.symbol) === norm);
+        let rawVolM = 0;
+        let rawPrice = 0;
+        let rawChange = 0;
+        let rawLow = 0;
+        let rawHigh = 0;
+        try {
+            const rawArr =
+                typeof window !== 'undefined' && Array.isArray((window as any).__SCANNER_RAW_DATA_MEM__)
+                    ? (window as any).__SCANNER_RAW_DATA_MEM__
+                    : null;
+            if (Array.isArray(rawArr)) {
+                const matched = rawArr.find((d: any) => d && (d.symbol === `${norm}USDT` || normalizeSym(d.symbol) === norm));
+                if (matched) {
+                    rawVolM = +(parseFloat(matched.quoteVolume || '0') / 1_000_000).toFixed(2);
+                    rawPrice = parseFloat(matched.lastPrice || '0') || 0;
+                    rawChange = parseFloat(matched.priceChangePercent || '0') || 0;
+                    rawLow = parseFloat(matched.lowPrice || '0') || 0;
+                    rawHigh = parseFloat(matched.highPrice || '0') || 0;
+                }
+            }
+        } catch {}
+        const cached8am = getVolume8am(entry.symbol) || getVolume8am(`${norm}USDT`);
+        const livePrice =
+            currentPrices?.[entry.symbol] ||
+            currentPrices?.[`${norm}USDT`] ||
+            currentPrices?.[norm] ||
+            existing?.price ||
+            rawPrice ||
+            entry.lastPrice ||
+            entry.enteredPrice ||
+            0;
+        const chg24 = existing?.change ?? (rawPrice > 0 ? rawChange : undefined) ?? entry.change24h ?? 0;
+        const vol24 = existing?.volume24h ?? (rawVolM > 0 ? rawVolM : undefined) ?? entry.volume24hM ?? 0;
+        const dir: 'LONG' | 'SHORT' =
+            entry.signalDirection ||
+            (entry.zone === 'BOTTOM' ? 'LONG' : entry.zone === 'TOP' ? 'SHORT' : chg24 >= 0 ? 'LONG' : 'SHORT');
+
+        return {
+            ...existing,
+            symbol: `${norm}/USDT`,
+            price: Number(livePrice) || 0,
+            change: Number(chg24) || 0,
+            volume24h: Number(vol24) || 0,
+            volume: existing?.volume,
+            volume8am: cached8am?.volume8am ?? existing?.volume8am,
+            change8am: cached8am?.change8am ?? existing?.change8am,
+            lowPrice: existing?.lowPrice || (rawLow > 0 ? rawLow : undefined),
+            highPrice: existing?.highPrice || (rawHigh > 0 ? rawHigh : undefined),
+            direction: dir,
+            isNew: Boolean(entry.signalReady),
+        };
+    }, [list1, currentPrices]);
+
+    // 个性化规则筛币主池（AUTO / FOLDED 共用同一套个性化筛选流水线，FIXED 走固定监控直通）
+    const screenerMatchedList = useMemo(() => {
         // 🔒 [固定选币直通放行核心规则 (用户明确授权修改)]:
         // 在固定选币时 (useCustomOnly === true)：
         // 1. 若当前监控列表未输入任何币 (customSymbols 为空)，市场初筛默认为 0，清空状态；
@@ -1353,6 +1441,59 @@ const List1_Selection: React.FC<Props> = ({
         return finalResult;
     }, [sortedList1, scanConfig.enableVol24h, scanConfig.minVolume, scanConfig.maxVolume, scanConfig.enableVol8am, scanConfig.minVolume8am, scanConfig.maxVolume8am, scanConfig.enableChangeFilter, scanConfig.enableGainers, scanConfig.enableLosers, scanConfig.minChange, scanConfig.minGainChange, scanConfig.minLossChange, scanConfig.timeBasis, scanConfig.limit, scanConfig.majorTrend, scanConfig.breakoutFilter, scanConfig.antiChaseFilter, isLong, metricsCache, majorTrendCandidates, localMajorTrendCandidates, effectiveMajorCandidates, hasRunMajorTrend, startTrendPool, sidewaysPool, lookbackPool, antiChasePool, breakoutPool, isMajorScanning, _8amUpdateTick, scanConfig.useCustomOnly, scanConfig.customSymbols, fixedModeView, baseList]);
 
+    // 折叠区选币模式下：保留全部个性化命中结果用于展示与自动投喂；开启「隐藏已投喂」时仅在下方初筛列表中隐藏已入任意区的币
+    const filteredList = useMemo(() => {
+        if (selectionMode === 'FOLDED' && foldedState.hideFedInScreener) {
+            return screenerMatchedList.filter((item) => !symbolZoneMap.has(normalizeFoldedSymbol(item.symbol)));
+        }
+        return screenerMatchedList;
+    }, [selectionMode, foldedState.hideFedInScreener, screenerMatchedList, symbolZoneMap]);
+
+    const screenerFeedCandidates = useMemo(
+        () =>
+            screenerMatchedList.map((item) => ({
+                symbol: item.symbol,
+                price: item.price,
+                change24h: item.change,
+                volume24hM: item.volume24h,
+            })),
+        [screenerMatchedList]
+    );
+    const screenerFeedCandidatesRef = useRef(screenerFeedCandidates);
+    screenerFeedCandidatesRef.current = screenerFeedCandidates;
+
+    const handleRunFoldedPatrolAndFeed = useCallback(async () => {
+        await foldedStore.runPoolLifecyclePatrolNow(true);
+        const res = await foldedStore.feedFromCustomScreenerCandidates(screenerFeedCandidatesRef.current, {
+            forceRun: true,
+        });
+        if (res.ran) {
+            showFoldedFeedback(
+                `筛选喂区完成：新喂 +${res.added}${res.migrated > 0 ? `，迁区 ${res.migrated}` : ''}${res.skippedCooldown > 0 ? `，冷却跳过 ${res.skippedCooldown}` : ''}`
+            );
+        }
+    }, [foldedStore, showFoldedFeedback]);
+
+    // 折叠区自动筛选喂区驱动器（低频节流 + 45 秒周期自动将上方个性化初筛结果投喂至目标子区）
+    useEffect(() => {
+        if (selectionMode !== 'FOLDED' || !foldedState.autoFeedFromCustomFilter) return;
+        if (screenerFeedCandidatesRef.current.length > 0) {
+            foldedStore.feedFromCustomScreenerCandidates(screenerFeedCandidatesRef.current);
+        }
+        const timer = window.setInterval(() => {
+            if (screenerFeedCandidatesRef.current.length > 0) {
+                foldedStore.feedFromCustomScreenerCandidates(screenerFeedCandidatesRef.current);
+            }
+        }, 45_000);
+        return () => window.clearInterval(timer);
+    }, [
+        selectionMode,
+        foldedState.autoFeedFromCustomFilter,
+        foldedState.autoFeedTargetZone,
+        screenerFeedCandidates.length > 0,
+        foldedStore,
+    ]);
+
     const lastDispatchedChangePoolRef = useRef<string>('');
     useEffect(() => {
         try {
@@ -1408,23 +1549,35 @@ const List1_Selection: React.FC<Props> = ({
         } catch (_) {}
     }, [sortedSymbolsKey, scanConfig.enableChangeFilter, scanConfig.enableGainers, scanConfig.enableLosers, scanConfig.minChange, scanConfig.minGainChange, scanConfig.minLossChange, selectedStrategyId]);
 
-    const filteredListSymbolsKey = useMemo(() => (filteredList || []).map(item => item?.symbol).filter(Boolean).sort().join(','), [filteredList]);
+    const klineKeepSymbols = useMemo(() => {
+        const set = new Set<string>();
+        (filteredList || []).forEach((item) => {
+            if (item?.symbol) set.add(item.symbol);
+        });
+        if (selectionMode === 'FOLDED') {
+            (['BOTTOM', 'TOP', 'SIDEWAYS'] as FoldedZoneType[]).forEach((z) => {
+                (foldedState.pools[z] || []).forEach((e) => {
+                    if (e?.symbol) set.add(`${stripUsdt(e.symbol)}/USDT`);
+                });
+            });
+        }
+        return Array.from(set);
+    }, [filteredList, selectionMode, foldedState.pools]);
 
-    // 🏛️ [中央行情数据总线]: 只要列表1 (市场初筛列表) 发生变动，自动同步预热入选币种在列表2所选周期 (300 根) 基线 K 线，并执行退池即焚
+    const klineKeepSymbolsKey = useMemo(() => [...klineKeepSymbols].sort().join(','), [klineKeepSymbols]);
+
+    // 🏛️ [中央行情数据总线]: 只要列表1 (市场初筛列表) 或折叠三区池发生变动，自动同步预热入选币种在列表2所选周期 (300 根) 基线 K 线，并执行退池即焚
     useEffect(() => {
-        if (filteredList && filteredList.length > 0) {
-            const symbols = filteredList.map(item => item.symbol).filter(Boolean);
-            if (symbols.length > 0) {
-                const timer = setTimeout(() => {
-                    klineDailyStore.syncShortlistMultiTfKlines(symbols);
-                    klineDailyStore.evictStaleCandidates(symbols);
-                }, 150);
-                return () => clearTimeout(timer);
-            }
+        if (klineKeepSymbols.length > 0) {
+            const timer = setTimeout(() => {
+                klineDailyStore.syncShortlistMultiTfKlines(klineKeepSymbols);
+                klineDailyStore.evictStaleCandidates(klineKeepSymbols);
+            }, 150);
+            return () => clearTimeout(timer);
         } else {
             klineDailyStore.evictStaleCandidates([]);
         }
-    }, [filteredListSymbolsKey]);
+    }, [klineKeepSymbolsKey]);
 
     // 🚀 [核心引擎: 定向推送至列表2智能漏斗与选币过滤]
     const pushConfig = scanConfig.list2PushConfig;
@@ -1441,6 +1594,28 @@ const List1_Selection: React.FC<Props> = ({
     );
 
     const { list2PushCandidates, list2InstantPoolCandidates } = useMemo(() => {
+        // 🔒 [折叠区选币联动推送至列表2]：已手动推入列表2，或已勾选「推列表2」的子区中出现有效拐点(signalReady)且满足最低流动性底线(minPushLiquidityM)的币种
+        if (selectionMode === 'FOLDED') {
+            const minLiqM = Math.max(0, Number(foldedState.zoneRulesConfig.minPushLiquidityM) || 0);
+            const seen = new Set<string>();
+            const pushed: ScannerItem[] = [];
+            (['BOTTOM', 'TOP', 'SIDEWAYS'] as FoldedZoneType[]).forEach((z) => {
+                (foldedState.pools[z] || []).forEach((entry) => {
+                    const isManualPush = Boolean(entry.manualPushedToList2);
+                    const isAutoPush = Boolean(foldedState.pushToList2Zones[z] && entry.signalReady);
+                    if (!isManualPush && !isAutoPush) return;
+                    const norm = stripUsdt(entry.symbol);
+                    if (!norm || seen.has(norm)) return;
+                    const item = buildFoldedScannerItem(entry);
+                    const volM = Number(item.volume24h) || 0;
+                    if (!isManualPush && minLiqM > 0 && volM < minLiqM) return;
+                    seen.add(norm);
+                    pushed.push(item);
+                });
+            });
+            return { list2PushCandidates: pushed, list2InstantPoolCandidates: pushed };
+        }
+
         // 🔒 [固定选币直通放行]: 固定选币模式下（且未开启立即开精筛时），市场初筛中的币种直接进入列表2进行扫描
         if (scanConfig.useCustomOnly && fixedModeView === 'MONITOR' && !scanConfig.instantOpenEnabled && !scanConfig.instantReopenEnabled && !scanConfig.instantOpenUsePushFilter) {
             return { list2PushCandidates: filteredList, list2InstantPoolCandidates: filteredList };
@@ -1755,7 +1930,12 @@ const List1_Selection: React.FC<Props> = ({
         }
 
         return { list2PushCandidates: candidates, list2InstantPoolCandidates: preTopNCandidates };
-    }, [filteredList, pushConfig, isPushEffectivelyEnabled, requireTrendThreshold, _8amUpdateTick, scanConfig.useCustomOnly, scanConfig.instantOpenDirection, fixedModeView, currentPrices]);
+    }, [selectionMode, foldedState, buildFoldedScannerItem, filteredList, pushConfig, isPushEffectivelyEnabled, requireTrendThreshold, _8amUpdateTick, scanConfig.useCustomOnly, scanConfig.instantOpenDirection, fixedModeView, currentPrices]);
+
+    const foldedPushedSymbolSet = useMemo(() => {
+        if (selectionMode !== 'FOLDED') return undefined;
+        return new Set(list2PushCandidates.map(item => `${normalizeSym(item.symbol)}USDT`));
+    }, [selectionMode, list2PushCandidates]);
 
     // 映射 Top N 排名 (用于在初筛卡片上醒目标注 #1, #2, ...)
     const pushRankMap = useMemo(() => {
@@ -1777,6 +1957,21 @@ const List1_Selection: React.FC<Props> = ({
             if (str !== lastFilteredStrRef.current) {
                 lastFilteredStrRef.current = str;
                 onFilteredUpdate(list2PushCandidates);
+                if (typeof window !== 'undefined') {
+                    const stratKey = activeStrategyId || selectedStrategyId || 'default';
+                    if (!(window as any).__SAVIOR_LIST1_SNAPSHOTS__) {
+                        (window as any).__SAVIOR_LIST1_SNAPSHOTS__ = {};
+                    }
+                    (window as any).__SAVIOR_LIST1_SNAPSHOTS__[stratKey] = {
+                        rawList1: list1 || [],
+                        filteredList: filteredList || [],
+                        preTopNCandidates: list2InstantPoolCandidates || [],
+                        pushedCandidates: list2PushCandidates || [],
+                        pushConfig: pushConfig || {},
+                        isPushEffectivelyEnabled: !!isPushEffectivelyEnabled,
+                        updatedAt: Date.now()
+                    };
+                }
             }
         }
         if (onInstantCandidatesUpdate) {
@@ -1786,7 +1981,7 @@ const List1_Selection: React.FC<Props> = ({
                 onInstantCandidatesUpdate(list2InstantPoolCandidates);
             }
         }
-    }, [list2PushCandidates, list2InstantPoolCandidates, onFilteredUpdate, onInstantCandidatesUpdate]);
+    }, [list2PushCandidates, list2InstantPoolCandidates, onFilteredUpdate, onInstantCandidatesUpdate, list1, filteredList, pushConfig, isPushEffectivelyEnabled, activeStrategyId, selectedStrategyId]);
 
     return (
         <div className={`flex flex-col h-full bg-slate-900 border-r border-slate-800 flex-1 min-w-[380px] overflow-y-auto custom-scrollbar`}>
@@ -2009,49 +2204,70 @@ const List1_Selection: React.FC<Props> = ({
                         <Maximize2 size={12} />
                     </button>
 
-                    {/* 选币模式默认主控开关 */}
+                    {/* 选币模式默认主控开关：自动选币 | 固定选币 | 折叠区选币 */}
                     <div className="flex bg-slate-900 p-0.5 rounded border border-slate-800 items-center">
                         <button
                             type="button"
-                            onClick={() => setScanConfig(p => ({ ...p, useCustomOnly: false }))}
-                            className={`px-1.5 py-0.5 rounded text-[8px] font-bold transition-all flex items-center gap-1 ${
-                                !scanConfig.useCustomOnly 
-                                    ? 'bg-indigo-600 text-white shadow' 
+                            onClick={() => setScanConfig(p => ({ ...p, selectionMode: 'AUTO', useCustomOnly: false }))}
+                            className={`px-1.5 py-0.5 rounded text-[8px] font-bold transition-all flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                                selectionMode === 'AUTO'
+                                    ? 'bg-indigo-600 text-white shadow'
                                     : 'text-slate-500 hover:text-slate-300'
                             }`}
-                            title="自动选币：运行中 | 固定选币：停止运行"
+                            title="自动选币：全市场多级漏斗自动筛选"
                         >
                             <span>自动选币</span>
-                            <span className={`text-[7px] px-0.5 rounded ${!scanConfig.useCustomOnly ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
-                                {!scanConfig.useCustomOnly ? '运行中' : '停止'}
+                            <span className={`text-[7px] px-0.5 rounded ${selectionMode === 'AUTO' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
+                                {selectionMode === 'AUTO' ? '运行中' : '停止'}
                             </span>
                         </button>
                         <button
                             type="button"
                             onClick={() => {
-                                setScanConfig(p => ({ ...p, useCustomOnly: true }));
+                                setScanConfig(p => ({ ...p, selectionMode: 'FIXED', useCustomOnly: true }));
                                 setFixedModeView('MONITOR');
                             }}
-                            className={`px-1.5 py-0.5 rounded text-[8px] font-bold transition-all flex items-center gap-1 ${
-                                scanConfig.useCustomOnly 
-                                    ? 'bg-cyan-600 text-white shadow' 
+                            className={`px-1.5 py-0.5 rounded text-[8px] font-bold transition-all flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                                selectionMode === 'FIXED'
+                                    ? 'bg-cyan-600 text-white shadow'
                                     : 'text-slate-500 hover:text-slate-300'
                             }`}
-                            title="固定选币：运行中 | 自动选币：停止状态 (绝对禁止其它任何地方开仓)"
+                            title="固定选币：监控池直通放行 (禁止其它非监控币开仓)"
                         >
                             <span>固定选币</span>
-                            <span className={`text-[7px] px-0.5 rounded ${scanConfig.useCustomOnly ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
-                                {scanConfig.useCustomOnly ? '运行中' : '停止'}
+                            <span className={`text-[7px] px-0.5 rounded ${selectionMode === 'FIXED' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
+                                {selectionMode === 'FIXED' ? '运行中' : '停止'}
+                            </span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setScanConfig(p => ({ ...p, selectionMode: 'FOLDED', useCustomOnly: false }))}
+                            className={`px-1.5 py-0.5 rounded text-[8px] font-bold transition-all flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                                selectionMode === 'FOLDED'
+                                    ? 'bg-emerald-600 text-white shadow'
+                                    : 'text-slate-500 hover:text-slate-300'
+                            }`}
+                            title="折叠区选币：按个性化规则筛币，自动/手动投喂至抄底/抄顶/横盘三区"
+                        >
+                            <Layers size={8.5} />
+                            <span>折叠区选币</span>
+                            <span className={`text-[7px] px-0.5 rounded font-mono tabular-nums ${selectionMode === 'FOLDED' ? 'bg-emerald-950/60 text-emerald-200' : 'bg-slate-800 text-slate-400'}`}>
+                                {foldedTotalCount}
                             </span>
                         </button>
                     </div>
 
-                    {scanConfig.useCustomOnly && (
+                    {selectionMode === 'FIXED' && (
                         <span className="hidden md:inline-flex items-center gap-1 text-[8px] bg-cyan-950/60 border border-cyan-500/40 text-cyan-300 px-1.5 py-0.5 rounded font-mono">
                             🛡️ 独占开仓保护已生效 (禁止非监控币开仓)
                         </span>
                     )}
-                    {scanConfig.useCustomOnly && fixedModeView === 'SEARCH' && (
+                    {selectionMode === 'FOLDED' && (
+                        <span className="hidden md:inline-flex items-center gap-1 text-[8px] bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 px-1.5 py-0.5 rounded font-mono">
+                            按个性化规则筛币 → 自动/手动投喂三区
+                        </span>
+                    )}
+                    {selectionMode === 'FIXED' && fixedModeView === 'SEARCH' && (
                         <div className="flex gap-1 animate-in fade-in">
                             <button onClick={onSelectAll} className="text-[9px] bg-slate-800 border border-slate-700 px-1.5 py-0.5 rounded text-cyan-400 hover:bg-slate-700 transition-colors">全选</button>
                             <button onClick={onDeselectAll} className="text-[9px] bg-slate-800 border border-slate-700 px-1.5 py-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-700 transition-colors">取消</button>
@@ -2192,10 +2408,30 @@ const List1_Selection: React.FC<Props> = ({
                             onToggleSymbol(symbol);
                         }
                     }}
+                    executeTradeSafe={executeTradeSafe}
                     onClose={() => setShowVisualizer(false)}
                 />
             )}
 
+            {selectionMode === 'FOLDED' ? (
+                <FoldedZonePanel
+                    currentPrices={currentPrices}
+                    pushedSymbolSet={foldedPushedSymbolSet}
+                    onRunPatrolAndFeed={handleRunFoldedPatrolAndFeed}
+                    screenerMatchCount={screenerMatchedList.length}
+                    actionFeedback={foldedActionFeedback}
+                    onOpenChart={(sym, tf) =>
+                        setChartData({
+                            symbol: sym,
+                            tf: tf || scanConfig.list1DefaultTf || '1d',
+                            timeframe: tf || scanConfig.list1DefaultTf || '1d',
+                            lookbackDays,
+                            source: 'list1',
+                        })
+                    }
+                />
+            ) : (
+            <>
             {/* 🚀 定向推送至列表2 (扫描漏斗总控面板) */}
             <div className="px-3 py-2 bg-slate-950/80 border-b border-indigo-900/40 text-[10px] space-y-2">
                 <div className="flex items-center justify-between">
@@ -2798,6 +3034,8 @@ const List1_Selection: React.FC<Props> = ({
                     </div>
                 )}
             </div>
+            </>
+            )}
 
             {/* 📊 智能多重排序控制面板 */}
             {list1.length > 0 && (
@@ -2879,7 +3117,7 @@ const List1_Selection: React.FC<Props> = ({
             )}
 
             {/* 定向推送与趋势门槛生效提示条 */}
-            {(pushConfig?.enableTopN || isPushEffectivelyEnabled) && (
+            {selectionMode !== 'FOLDED' && (pushConfig?.enableTopN || isPushEffectivelyEnabled) && (
                 <div className="flex items-center justify-between px-3 py-1 bg-indigo-950/40 border-b border-indigo-500/30 text-[9px] gap-2">
                     <div className="flex items-center gap-1 text-slate-300 font-mono flex-wrap">
                         <span className="text-amber-300 font-bold">
@@ -2992,7 +3230,20 @@ const List1_Selection: React.FC<Props> = ({
             <div className="p-1.5 space-y-1 bg-slate-950/20">
                 {filteredList.length === 0 ? (
                     <div className="flex flex-col items-center justify-center h-full min-h-[200px] text-slate-500 gap-3 animate-in fade-in">
-                        {isScanning ? (
+                        {selectionMode === 'FOLDED' ? (
+                            <div className="text-center p-4 space-y-1.5">
+                                <span className="text-xs font-bold block text-emerald-300">
+                                    {screenerMatchedList.length > 0 && foldedState.hideFedInScreener
+                                        ? '当前规则命中的币种均已投喂入区（已被「隐藏已投喂」过滤）'
+                                        : '当前暂无符合上方个性化规则的初筛币种'}
+                                </span>
+                                <span className="text-[10.5px] text-slate-400 block max-w-xs mx-auto leading-relaxed">
+                                    {screenerMatchedList.length > 0 && foldedState.hideFedInScreener
+                                        ? '可取消勾选上方「隐藏已投喂」查看全部命中币种，或调整区间/特征阈值继续发现新币。'
+                                        : '请调整上方交易额、涨跌幅或大行情规则条件，满足条件的币种将在此展示，并可自动或手动指定喂入抄底/抄顶/横盘三区。'}
+                                </span>
+                            </div>
+                        ) : isScanning ? (
                             <>
                                 <Loader2 size={32} className="animate-spin text-indigo-500 opacity-80" />
                                 <span className="text-xs font-bold animate-pulse">正在获取数据...</span>
@@ -3026,7 +3277,7 @@ const List1_Selection: React.FC<Props> = ({
                     </div>
                 ) : (
                     (() => {
-                        const currentItems = viewOnlyPushed ? list2PushCandidates : filteredList;
+                        const currentItems = (selectionMode !== 'FOLDED' && viewOnlyPushed) ? list2PushCandidates : filteredList;
                         const currentSymbols = currentItems.map(x => x.symbol);
                         const displayedItems = currentItems.slice(0, visibleCardLimit);
                         return (
@@ -3035,6 +3286,9 @@ const List1_Selection: React.FC<Props> = ({
                                     {displayedItems.map((item, idx) => {
                                         const norm = normalizeSym(item.symbol);
                                         const livePrice = currentPrices?.[item.symbol] || currentPrices?.[`${norm}USDT`] || currentPrices?.[norm] || item.price;
+                                        const foldedNorm = normalizeFoldedSymbol(item.symbol);
+                                        const currentFoldedZone =
+                                            selectionMode === 'FOLDED' ? symbolZoneMap.get(foldedNorm) ?? null : null;
                                         return (
                                             <List1Item 
                                                 key={`${item.symbol || 'item'}-${idx}`}
@@ -3045,13 +3299,42 @@ const List1_Selection: React.FC<Props> = ({
                                                 fixedModeView={fixedModeView}
                                                 customSymbolSet={customSymbolSet}
                                                 onToggleSymbol={onToggleSymbol}
-                                                onDeleteSymbol={onDeleteSymbol}
+                                                onDeleteSymbol={
+                                                    selectionMode === 'FOLDED'
+                                                        ? (sym) => {
+                                                              const prevZone = foldedStore.getSymbolZone(sym);
+                                                              if (prevZone) {
+                                                                  foldedStore.removeSymbolFromAllZones(sym);
+                                                                  showFoldedFeedback(
+                                                                      `${stripUsdt(sym)} 已移出${FOLDED_ZONE_META[prevZone].label}（进入防刷冷却）`
+                                                                  );
+                                                              } else {
+                                                                  onDeleteSymbol(sym);
+                                                              }
+                                                          }
+                                                        : onDeleteSymbol
+                                                }
                                                 setChartData={setChartData}
                                                 mode={scannerMode || mode}
                                                 extremeMetrics={metricsCache[item.symbol]}
                                                 downloadProgress={downloadProgressMap[item.symbol]}
                                                 onDownload={onDownload}
                                                 pushRank={pushRankMap.get(item.symbol)}
+                                                isFoldedMode={selectionMode === 'FOLDED'}
+                                                currentFoldedZone={currentFoldedZone}
+                                                onFeedToZone={(sym, zone, marketInfo) => {
+                                                    const prevZone = foldedStore.getSymbolZone(sym);
+                                                    foldedStore.addManualSymbol(sym, zone, marketInfo);
+                                                    const coin = stripUsdt(sym);
+                                                    const targetLabel = FOLDED_ZONE_META[zone].label;
+                                                    if (prevZone && prevZone !== zone) {
+                                                        showFoldedFeedback(
+                                                            `${coin} 已从${FOLDED_ZONE_META[prevZone].label}迁移至${targetLabel}`
+                                                        );
+                                                    } else {
+                                                        showFoldedFeedback(`${coin} 已手动喂入${targetLabel}`);
+                                                    }
+                                                }}
                                             />
                                         );
                                     })}

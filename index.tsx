@@ -1,3 +1,6 @@
+if (typeof window !== 'undefined') {
+    (window as any).__ENTRY_SCRIPT_EXECUTED__ = true;
+}
 // --- 0. DEBUG PERFORMANCE.MEASURE ---
 if (typeof window !== 'undefined' && window.performance && typeof window.performance.measure === 'function') {
     const originalMeasure = window.performance.measure;
@@ -79,7 +82,7 @@ window.addEventListener('error', (event) => {
     try {
         const errorEvent = event as any;
         const msg = errorEvent?.message || errorEvent?.error?.message || 'Global Window Error';
-        if (String(msg).includes('isAnyFuseEnabled')) return;
+        if (String(msg).includes('isAnyFuseEnabled') || String(msg).includes('ResizeObserver loop')) return;
         const stack = errorEvent?.error?.stack;
         console.warn('🛡️ [System Shield] Isolated window error (non-fatal):', msg);
         persistRawSystemLog('ERROR', 'SHIELD', `【全局错误拦截】${msg}`, { stack, filename: errorEvent?.filename, lineno: errorEvent?.lineno });
@@ -184,15 +187,19 @@ if (!rootElement) {
     // 清理启动遮罩并向看门狗广播应用就绪
     try {
         window.dispatchEvent(new Event('SAVIOR_APP_READY'));
-        const shield = document.getElementById('boot-shield');
-        if (shield) {
-            shield.style.transition = 'opacity 0.2s ease';
-            shield.style.opacity = '0';
-            setTimeout(() => {
-                try {
-                    if (shield && shield.parentNode) shield.parentNode.removeChild(shield);
-                } catch (e) {}
-            }, 200);
+        if (typeof (window as any).__SAVIOR_DISMISS_SHIELD__ === 'function') {
+            (window as any).__SAVIOR_DISMISS_SHIELD__();
+        } else {
+            const shield = document.getElementById('boot-shield');
+            if (shield) {
+                shield.style.transition = 'opacity 0.2s ease';
+                shield.style.opacity = '0';
+                setTimeout(() => {
+                    try {
+                        if (shield && shield.parentNode) shield.parentNode.removeChild(shield);
+                    } catch (e) {}
+                }, 200);
+            }
         }
     } catch (e) {}
 

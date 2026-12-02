@@ -3,7 +3,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { List2Config, ScannerItem, ScanConfig, COLUMN_WIDTH_CLASS } from '../../../components/Scanner/scannerTypes';
 import { List2Control } from './Control';
 import { List2Item } from './Item';
-import { Shield, Loader2, Layers, TrendingUp, TrendingDown, Maximize2, Trash2, AlertCircle, History, ArrowUpDown, Lock, Tv, Clock, Zap, X } from 'lucide-react';
+import { Shield, Loader2, Layers, TrendingUp, TrendingDown, Maximize2, Trash2, AlertCircle, History, ArrowUpDown, Lock, Tv, Clock, Zap, X, Search, Copy, Check } from 'lucide-react';
 import { ScannerVisualizerModal } from '../../../components/ScannerVisualizerModal';
 import { ScannerHistoryModal, useAutoHistoryLogger } from '../../momentum-audit/components/ScannerHistoryModal';
 import { TimeframeDiagnosticRecord } from '../types';
@@ -33,6 +33,8 @@ interface Props {
     onRemoveItem: (symbol: string) => void;
     onClearItems: () => void;
     activePositions?: any[];
+    onDiagnoseSingleSymbol?: (symbol: string, tf: string) => Promise<{ reportText: string; summaryPass: boolean }>;
+    executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
 }
 
 const TF_ORDER = ['1m', '3m', '5m', '10m', '15m', '30m', '1h', '2h', '4h', '8h', '1d', '3d'];
@@ -41,7 +43,7 @@ const getTfWeight = (tf: string) => {
     return idx !== -1 ? idx : 99;
 };
 
-const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, onRemoveItem, onClearItems, activePositions }) => {
+const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, onRemoveItem, onClearItems, activePositions, onDiagnoseSingleSymbol, executeTradeSafe }) => {
     
     // Auto History Logger for List 2 (Grand Crossing) - track all active signals across all timeframes
     useAutoHistoryLogger('LIST2', allList2 || filteredList2 || []);
@@ -55,6 +57,40 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
     const [showHistory, setShowHistory] = useState(false);
     const [isHoldingStandbyExpanded, setIsHoldingStandbyExpanded] = useState(true);
     const [isPreWaitExpanded, setIsPreWaitExpanded] = useState(true);
+
+    // 🔍 单币漏扫按需精准诊断轻量状态
+    const [showDiagModal, setShowDiagModal] = useState(false);
+    const [diagInputSymbol, setDiagInputSymbol] = useState('');
+    const [diagSelectedTf, setDiagSelectedTf] = useState<string>('15m');
+    const [isDiagnosing, setIsDiagnosing] = useState(false);
+    const [diagReportText, setDiagReportText] = useState<string>('');
+    const [diagPassed, setDiagPassed] = useState<boolean | null>(null);
+    const [diagCopied, setDiagCopied] = useState(false);
+
+    const handleRunSingleDiagnosis = async () => {
+        if (!onDiagnoseSingleSymbol) return;
+        const clean = diagInputSymbol.trim().toUpperCase();
+        if (!clean) return;
+        setIsDiagnosing(true);
+        setDiagCopied(false);
+        try {
+            const res = await onDiagnoseSingleSymbol(clean, diagSelectedTf);
+            setDiagReportText(res.reportText);
+            setDiagPassed(res.summaryPass);
+        } catch (err: any) {
+            setDiagReportText(`诊断执行异常: ${err?.message || '未知错误'}`);
+            setDiagPassed(false);
+        } finally {
+            setIsDiagnosing(false);
+        }
+    };
+
+    const handleCopyDiagReport = () => {
+        if (!diagReportText) return;
+        navigator.clipboard?.writeText(diagReportText);
+        setDiagCopied(true);
+        setTimeout(() => setDiagCopied(false), 2000);
+    };
 
     // --- 🖥️ LIST 2 AUTO K-LINE POPUP STATE & TIMER (5-Minute Inactivity Countdown) ---
     const [enableAutoPopup, setEnableAutoPopup] = useState<boolean>(() => {
@@ -380,6 +416,20 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                             <span>清空</span>
                         </button>
                         <button 
+                            onClick={() => {
+                                if (activeFilterTf) setDiagSelectedTf(activeFilterTf);
+                                else if (config?.timeframes?.length > 0 && !config.timeframes.includes(diagSelectedTf)) {
+                                    setDiagSelectedTf(config.timeframes[0]);
+                                }
+                                setShowDiagModal(true);
+                            }}
+                            className="flex items-center gap-1 px-2 py-1 bg-amber-900/20 hover:bg-amber-900/40 rounded border border-amber-500/40 text-amber-300 transition-all text-[10px] font-bold mr-1 cursor-pointer"
+                            title="按需对单个币种执行列表1→列表2全链路5层漏扫精准诊断"
+                        >
+                            <Search size={11} />
+                            <span>漏扫诊断</span>
+                        </button>
+                        <button 
                             onClick={() => setShowHistory(true)}
                             className="flex items-center gap-1.5 px-2 py-1 bg-slate-800 hover:bg-emerald-900/50 rounded border border-emerald-500/30 text-emerald-500 transition-all text-[10px] font-bold mr-1"
                             title="查看历史记录"
@@ -401,19 +451,35 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                     <ScannerVisualizerModal 
                         title="2. 绝对防御"
                         items={displayList.map(i => {
-                            const tf = i.tf || activeFilterTf || '15m';
+                            const tf = activeFilterTf || i.groupedResults?.[0]?.tf || i.tf || '15m';
+                            const matchedRes = i.groupedResults?.find(r => r.tf === tf && (!i.direction || r.direction === i.direction))
+                                || i.groupedResults?.find(r => r.tf === tf)
+                                || i.groupedResults?.[0];
+                            const targetDir: 'LONG' | 'SHORT' = (matchedRes?.direction || i.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
                             const signals: { time: number, type: 'LONG' | 'SHORT', isPreWait?: boolean }[] = [];
                             i.groupedResults?.forEach(res => {
-                                if (res.tf === tf && res.crossingTimes) {
-                                    res.crossingTimes.forEach(t => {
-                                        signals.push({ 
-                                            time: t, 
-                                            type: res.direction || 'LONG',
+                                const resDir: 'LONG' | 'SHORT' = (res.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
+                                if (res.tf === tf && resDir === targetDir) {
+                                    if (res.crossingTimes && res.crossingTimes.length > 0) {
+                                        res.crossingTimes.forEach(t => {
+                                            signals.push({ 
+                                                time: t, 
+                                                type: resDir,
+                                                isPreWait: !!res.isPreWaitEma30
+                                            });
+                                        });
+                                    } else if (res.signalTime && res.signalTime > 0) {
+                                        signals.push({
+                                            time: res.signalTime,
+                                            type: resDir,
                                             isPreWait: !!res.isPreWaitEma30
                                         });
-                                    });
+                                    }
                                 }
                             });
+                            const latestSigTime = signals.length > 0
+                                ? Math.max(...signals.map(s => s.time))
+                                : (matchedRes?.signalTime || undefined);
                             // 精准识别币种是否属于“蓄势折叠区 (预警待命)”
                             const isPreWaitItem = Boolean(
                                 i.isPreWaitEma30 ||
@@ -425,6 +491,9 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                 symbol: i.symbol,
                                 timeframe: tf,
                                 signals: signals,
+                                direction: targetDir,
+                                side: targetDir,
+                                highlightTime: latestSigTime,
                                 currentPrice: i.price,
                                 showAuditLines: false,
                                 entryPrice: i.price, // Same as currentPrice as list2 entry representation
@@ -434,6 +503,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         })}
                         defaultTf={activeFilterTf || '15m'}
                         list2Config={config}
+                        executeTradeSafe={executeTradeSafe}
                         onClose={() => setShowVisualizer(false)}
                     />
                 )}
@@ -761,22 +831,35 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
 
                     {(() => {
                         const isPreWait = Boolean(autoPopupItem.isPreWaitEma30 || (autoPopupItem.groupedResults && autoPopupItem.groupedResults.length > 0 && autoPopupItem.groupedResults.every(r => !!r.isPreWaitEma30)));
+                        const defaultTf = autoPopupItem.groupedResults?.[0]?.tf || activeFilterTf || '15m';
+                        const matchedRes = autoPopupItem.groupedResults?.find(r => r.tf === defaultTf && (!autoPopupItem.direction || r.direction === autoPopupItem.direction))
+                            || autoPopupItem.groupedResults?.find(r => r.tf === defaultTf)
+                            || autoPopupItem.groupedResults?.[0];
+                        const targetDir: 'LONG' | 'SHORT' = (matchedRes?.direction || autoPopupItem.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
+                        const sigs: { time: number, type: 'LONG' | 'SHORT' }[] = [];
+                        autoPopupItem.groupedResults?.forEach(res => {
+                            const resDir: 'LONG' | 'SHORT' = (res.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
+                            if (res.tf === defaultTf && resDir === targetDir) {
+                                if (res.crossingTimes && res.crossingTimes.length > 0) {
+                                    res.crossingTimes.forEach(t => {
+                                        sigs.push({ time: t, type: resDir });
+                                    });
+                                } else if (res.signalTime && res.signalTime > 0) {
+                                    sigs.push({ time: res.signalTime, type: resDir });
+                                }
+                            }
+                        });
+                        const latestSigTime = sigs.length > 0
+                            ? Math.max(...sigs.map(s => s.time))
+                            : (matchedRes?.signalTime || undefined);
                         return (
                             <KlineChartModal
                                 symbol={autoPopupItem.symbol}
-                                initialTimeframe={autoPopupItem.groupedResults?.[0]?.tf || activeFilterTf || '15m'}
-                                signals={(() => {
-                                    const defaultTf = autoPopupItem.groupedResults?.[0]?.tf || activeFilterTf || '15m';
-                                    const sigs: { time: number, type: 'LONG' | 'SHORT' }[] = [];
-                                    autoPopupItem.groupedResults?.forEach(res => {
-                                        if (res.tf === defaultTf && res.crossingTimes) {
-                                            res.crossingTimes.forEach(t => {
-                                                sigs.push({ time: t, type: res.direction || 'LONG' });
-                                            });
-                                        }
-                                    });
-                                    return sigs;
-                                })()}
+                                initialTimeframe={defaultTf}
+                                signals={sigs}
+                                direction={targetDir}
+                                side={targetDir}
+                                highlightTime={latestSigTime}
                                 currentPrice={autoPopupItem.price}
                                 list2Config={config}
                                 showAuditLines={false}
@@ -786,6 +869,100 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                             />
                         );
                     })()}
+                </div>
+            )}
+
+            {/* 🔍 列表2 单币漏扫按需精准诊断弹窗 */}
+            {showDiagModal && (
+                <div
+                    className="fixed inset-0 z-[100001] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+                    onClick={() => setShowDiagModal(false)}
+                >
+                    <div
+                        className="bg-slate-900 border border-amber-500/40 rounded-lg shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="px-4 py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                            <div className="flex items-center gap-2">
+                                <Search size={14} className="text-amber-400" />
+                                <span className="text-xs font-bold text-amber-300">
+                                    列表1 → 列表2 单币漏扫全链路精准诊断 (按需零开销)
+                                </span>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowDiagModal(false)}
+                                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                            >
+                                <X size={14} />
+                            </button>
+                        </div>
+
+                        <div className="p-3 bg-slate-950/60 border-b border-slate-800 flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] text-slate-400 font-bold">币种:</span>
+                                <input
+                                    type="text"
+                                    value={diagInputSymbol}
+                                    onChange={(e) => setDiagInputSymbol(e.target.value.toUpperCase())}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleRunSingleDiagnosis();
+                                    }}
+                                    placeholder="如 SOL 或 SOLUSDT"
+                                    className="bg-slate-900 border border-slate-700 focus:border-amber-500 rounded px-2.5 py-1 text-xs font-mono text-white w-36 outline-none"
+                                />
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] text-slate-400 font-bold">K线周期:</span>
+                                <select
+                                    value={diagSelectedTf}
+                                    onChange={(e) => setDiagSelectedTf(e.target.value)}
+                                    className="bg-slate-900 border border-slate-700 focus:border-amber-500 rounded px-2 py-1 text-xs font-mono text-white outline-none cursor-pointer"
+                                >
+                                    {TF_ORDER.map((tf) => (
+                                        <option key={tf} value={tf}>
+                                            {tf} {config?.timeframes?.includes(tf) ? '✓' : '(未勾选)'}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <button
+                                type="button"
+                                onClick={handleRunSingleDiagnosis}
+                                disabled={isDiagnosing || !diagInputSymbol.trim()}
+                                className="flex items-center gap-1.5 px-3 py-1 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-slate-950 font-bold text-xs rounded transition-all cursor-pointer"
+                            >
+                                {isDiagnosing ? <Loader2 size={12} className="animate-spin" /> : <Search size={12} />}
+                                <span>{isDiagnosing ? '正在穿透诊断...' : '立即诊断'}</span>
+                            </button>
+
+                            {diagReportText && (
+                                <button
+                                    type="button"
+                                    onClick={handleCopyDiagReport}
+                                    className="ml-auto flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold rounded transition-all cursor-pointer"
+                                >
+                                    {diagCopied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                    <span>{diagCopied ? '已复制文本' : '一键复制报告'}</span>
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="p-3 overflow-y-auto flex-1 bg-slate-950/90 font-mono text-[11px] leading-relaxed text-slate-200 whitespace-pre-wrap select-text">
+                            {diagReportText ? (
+                                diagReportText
+                            ) : (
+                                <div className="text-slate-500 py-10 text-center font-sans text-xs">
+                                    输入币种名称（如 <span className="text-amber-400 font-mono">SOL</span>，自动补全 <span className="text-amber-400 font-mono">SOLUSDT</span>）并选择 K 线周期后点击「立即诊断」。
+                                    <div className="mt-1.5 text-[11px] text-slate-600">
+                                        将逐层透视：①列表1交接层 → ②K线新鲜度层 → ③均线快照层 → ④形态判定与严苛过滤层 → ⑤后置锁定层
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
                 </div>
             )}
         </div>

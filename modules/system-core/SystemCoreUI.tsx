@@ -6,7 +6,7 @@ import { ApiConfigPanel } from './components/ApiConfigPanel';
 import { SymbolBlacklistPanel } from './components/SymbolBlacklistPanel';
 import { VoiceBroadcastPanel } from './components/VoiceBroadcastPanel';
 
-export const SystemCoreModule: React.FC<SystemCoreProps> = ({ settings, onChange, onFactoryReset, onExportSettings, onImportSettings, onUpdateBinanceRealBalance }) => {
+export const SystemCoreModule: React.FC<SystemCoreProps> = ({ settings, onChange, onFactoryReset, onExportSettings, onImportSettings, onUpdateBinanceRealBalance, onUpdateOkxRealBalance }) => {
     const [backupName, setBackupName] = React.useState('');
     const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -14,7 +14,12 @@ export const SystemCoreModule: React.FC<SystemCoreProps> = ({ settings, onChange
         <div className="p-4 bg-slate-800/30 space-y-5 border-b border-slate-800">
              <NetworkSettingsPanel settings={settings} onChange={onChange} />
              <VoiceBroadcastPanel settings={settings} onChange={onChange} />
-             <ApiConfigPanel settings={settings} onChange={onChange} onUpdateBinanceRealBalance={onUpdateBinanceRealBalance} />
+             <ApiConfigPanel
+                settings={settings}
+                onChange={onChange}
+                onUpdateBinanceRealBalance={onUpdateBinanceRealBalance}
+                onUpdateOkxRealBalance={onUpdateOkxRealBalance}
+             />
              <SymbolBlacklistPanel settings={settings} onChange={onChange} />
 
              {/* Hidden File Input for Restore */}

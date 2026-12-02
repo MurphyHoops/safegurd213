@@ -40,16 +40,40 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
     }, [item.symbol]);
 
     const handleItemClick = () => {
+        const matchedRes = item.groupedResults?.find(r => r.tf === defaultTf && (!item.direction || r.direction === item.direction))
+            || item.groupedResults?.find(r => r.tf === defaultTf)
+            || primarySignal;
+        const targetDir: 'LONG' | 'SHORT' = (matchedRes?.direction || item.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
         const signals: { time: number, type: 'LONG' | 'SHORT' }[] = [];
         item.groupedResults?.forEach(res => {
-            if (res.tf === defaultTf && res.crossingTimes) {
-                res.crossingTimes.forEach(t => {
-                    signals.push({ time: t, type: res.direction || 'LONG' });
-                });
+            const resDir: 'LONG' | 'SHORT' = (res.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
+            if (res.tf === defaultTf && resDir === targetDir) {
+                if (res.crossingTimes && res.crossingTimes.length > 0) {
+                    res.crossingTimes.forEach(t => {
+                        signals.push({ time: t, type: resDir });
+                    });
+                } else if (res.signalTime && res.signalTime > 0) {
+                    signals.push({ time: res.signalTime, type: resDir });
+                }
             }
         });
+        const latestSigTime = signals.length > 0
+            ? Math.max(...signals.map(s => s.time))
+            : (matchedRes?.signalTime || undefined);
         const isPreWait = Boolean(item.isPreWaitEma30 || (item.groupedResults && item.groupedResults.length > 0 && item.groupedResults.every(r => !!r.isPreWaitEma30)));
-        setChartData({ symbol: item.symbol, tf: defaultTf, signals, currentPrice: item.price, list2Config: config, showAuditLines: false, source: isPreWait ? 'list2_prewait' : 'list2', isPreWait });
+        setChartData({
+            symbol: item.symbol,
+            tf: defaultTf,
+            signals,
+            direction: targetDir,
+            side: targetDir,
+            highlightTime: latestSigTime,
+            currentPrice: item.price,
+            list2Config: config,
+            showAuditLines: false,
+            source: isPreWait ? 'list2_prewait' : 'list2',
+            isPreWait
+        });
     };
 
     return (
@@ -174,14 +198,35 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                     return (
                         <div key={`${res.tf}-${res.direction}-${rIdx}`} onClick={(e) => { 
                             e.stopPropagation(); 
+                            const targetDir: 'LONG' | 'SHORT' = (res.direction || item.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
                             const signals: { time: number, type: 'LONG' | 'SHORT' }[] = [];
                             item.groupedResults?.forEach(r => {
-                                if (r.tf === res.tf && r.crossingTimes) {
-                                    r.crossingTimes.forEach(t => signals.push({ time: t, type: r.direction || 'LONG' }));
+                                const rDir: 'LONG' | 'SHORT' = (r.direction || 'LONG') === 'SHORT' ? 'SHORT' : 'LONG';
+                                if (r.tf === res.tf && rDir === targetDir) {
+                                    if (r.crossingTimes && r.crossingTimes.length > 0) {
+                                        r.crossingTimes.forEach(t => signals.push({ time: t, type: rDir }));
+                                    } else if (r.signalTime && r.signalTime > 0) {
+                                        signals.push({ time: r.signalTime, type: rDir });
+                                    }
                                 }
                             });
-                            const isPreWait = Boolean(item.isPreWaitEma30 || (item.groupedResults && item.groupedResults.length > 0 && item.groupedResults.every(r => !!r.isPreWaitEma30)));
-                            setChartData({ symbol: item.symbol, tf: res.tf, signals, currentPrice: item.price, list2Config: config, showAuditLines: false, source: isPreWait ? 'list2_prewait' : 'list2', isPreWait }); 
+                            const latestSigTime = signals.length > 0
+                                ? Math.max(...signals.map(s => s.time))
+                                : (res.signalTime || undefined);
+                            const isPreWait = Boolean(item.isPreWaitEma30 || res.isPreWaitEma30 || (item.groupedResults && item.groupedResults.length > 0 && item.groupedResults.every(r => !!r.isPreWaitEma30)));
+                            setChartData({
+                                symbol: item.symbol,
+                                tf: res.tf,
+                                signals,
+                                direction: targetDir,
+                                side: targetDir,
+                                highlightTime: latestSigTime,
+                                currentPrice: item.price,
+                                list2Config: config,
+                                showAuditLines: false,
+                                source: isPreWait ? 'list2_prewait' : 'list2',
+                                isPreWait
+                            }); 
                         }} className={`relative overflow-hidden flex flex-col border rounded cursor-pointer transition-all min-w-[50px] ${containerClass} hover:border-indigo-400`}>
                             
                             {/* Top Label Row */}

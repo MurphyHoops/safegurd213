@@ -10,7 +10,16 @@ export default defineConfig(({ mode }) => {
         host: '0.0.0.0',
         hmr: false,
       },
-      plugins: [react()],
+      plugins: [
+        react(),
+        {
+          name: 'savior-build-sig-inject',
+          transformIndexHtml(html: string) {
+            const sig = `savior_${mode}_${Date.now()}`;
+            return html.replace('__VITE_BUILD_SIG__', sig);
+          }
+        }
+      ],
       define: {
         'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
         'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)

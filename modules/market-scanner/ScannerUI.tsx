@@ -42,6 +42,7 @@ interface Props {
     list3Results?: ScannerItem[];
     list3Config?: any;
     currentPrices?: Record<string, number>;
+    executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
 }
 
 export const MarketScannerModule: React.FC<Props> = (props) => {
@@ -96,7 +97,8 @@ const LiveMarketScannerModule: React.FC<Props> = ({
     list2Results = [],
     list3Results = [],
     list3Config = null,
-    currentPrices = {}
+    currentPrices = {},
+    executeTradeSafe
 }) => {
     // --- LOCAL UI STATE ---
     const [fixedModeView, setFixedModeView] = usePersistedState<'MONITOR' | 'SEARCH'>('SCANNER_FIXED_MODE_VIEW', 'MONITOR');
@@ -242,11 +244,7 @@ const LiveMarketScannerModule: React.FC<Props> = ({
         }
     };
 
-    if (isBackground) {
-        return null;
-    }
-
-    return (
+    const selectionElement = (
         <List1_Selection 
             scanConfig={scanConfig} setScanConfig={setScanConfig} 
             isScanning={isScanning} scanStatusText={isPaused ? "已暂停 (点击恢复)" : scanStatusText} 
@@ -292,6 +290,13 @@ const LiveMarketScannerModule: React.FC<Props> = ({
             list3Results={list3Results}
             list3Config={list3Config}
             currentPrices={currentPrices}
+            executeTradeSafe={executeTradeSafe}
         />
     );
+
+    if (isBackground) {
+        return <div className="hidden" aria-hidden="true">{selectionElement}</div>;
+    }
+
+    return selectionElement;
 };

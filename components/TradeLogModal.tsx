@@ -16,6 +16,76 @@ interface Props {
 }
 
 type FilterType = 'ALL' | 'OPEN' | 'WIN' | 'LOSS' | 'RECOVERY' | 'HEDGE' | 'DEBT' | 'NORMAL_WIN' | 'NORMAL_LOSS' | 'UNHEDGED_WIN' | 'UNHEDGED_LOSS' | 'LONG' | 'SHORT' | 'NEW_OPEN' | 'AI_WIN';
+type ViewMode = 'LIFECYCLE' | 'RAW' | 'GROUPED';
+
+interface LifecycleEntry {
+    id: string;
+    symbol: string;
+    direction: PositionSide;
+    timeframe?: string;
+    entryTimestamp: number;
+    exitTimestamp?: number;
+    isActiveCycle: boolean;
+    hasHedgeInCycle: boolean;
+    isAiClose: boolean;
+    entryPrice: number;
+    exitPrice: number;
+    costUsdt: number;
+    grossProfit: number;
+    totalLoss: number;
+    netProfit: number;
+    unrealizedPnL: number;
+    roePercent: number;
+    cutCount: number;
+    refillCount: number;
+    hedgeCount: number;
+    collapsedPhantomCount: number;
+    actionLabel: string;
+    actionBadgeClass: string;
+    reasonSummary: string;
+    representativeLog: TradeLog;
+    cycleLogs: TradeLog[];
+}
+
+const isRefillLogEntry = (l: TradeLog) =>
+    Boolean(l.entry_id?.includes('_refill_') || l.entry_id?.includes('_dca_') || l.exit_reason?.includes('补仓') || l.exit_reason?.includes('加仓'));
+
+const isCutLogEntry = (l: TradeLog) =>
+    !isRefillLogEntry(l) && Boolean(l.entry_id?.includes('_cut_') || l.exit_reason?.includes('砍仓') || l.exit_reason?.includes('减仓'));
+
+const isHedgeLogEntry = (l: TradeLog) =>
+    Boolean(
+        (
+            l.is_hedge === true ||
+            !!l.main_entry_id ||
+            l.entry_id?.startsWith('HEDGE_') ||
+            l.events?.some(e => e.action?.includes('防爆对冲') && !e.action?.includes('原仓位')) ||
+            (l.exit_reason?.startsWith('防爆对冲') && !l.exit_reason?.includes('原仓位'))
+        ) &&
+        !(l.exit_reason?.includes('原仓位') || l.events?.some(e => e.action?.includes('原仓位') || e.action?.includes('实盘开仓') || e.action?.includes('主仓开仓')))
+    );
+
+const getAccurateLogPnL = (log: TradeLog): number => {
+    const rawRealizedPnL = log.profit_usdt || 0;
+    const realizedPnLPct = log.profit_percent || 0;
+    const cost = log.cost_usdt || 0;
+    if (cost > 0 && realizedPnLPct !== undefined && isFinite(realizedPnLPct) && Math.abs(realizedPnLPct) > 0) {
+        const expectedPnl = cost * (realizedPnLPct / 100);
+        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
+            return expectedPnl;
+        }
+    } else if (cost > 0 && log.entry_price && log.exit_price && log.entry_price > 0) {
+        const isLongSide = log.direction === PositionSide.LONG || String(log.direction) === 'LONG';
+        const pricePct = isLongSide
+            ? ((log.exit_price - log.entry_price) / log.entry_price) * 100
+            : ((log.entry_price - log.exit_price) / log.entry_price) * 100;
+        const expectedPnl = cost * (pricePct / 100);
+        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
+            return expectedPnl;
+        }
+    }
+    return rawRealizedPnL;
+};
 
 // Extracted FilterChip to prevent re-creation on every render
 const FilterChip = ({ type, label, icon: Icon, colorClass, activeFilter, handleFilterChange }: any) => (
@@ -34,17 +104,21 @@ const FilterChip = ({ type, label, icon: Icon, colorClass, activeFilter, handleF
 
 const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: rawPositions, systemEvents, onClose, initialSearch = '', onClearHistory, onRefresh, onOpenChart }) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const tradeLogs = useMemo(() => {
-      if (!Array.isArray(rawTradeLogs)) return [];
+
+  // 第一步：标准去重 + 安全的历史重复幽灵平仓清洗（只过滤同仓位/同开仓周期重复且无独立订单号的同步重复全平记录，绝不误删任何合法单条平仓）
+  const { tradeLogs, collapsedPhantomTotal, collapsedCountByLogId } = useMemo(() => {
+      if (!Array.isArray(rawTradeLogs)) {
+          return { tradeLogs: [] as TradeLog[], collapsedPhantomTotal: 0, collapsedCountByLogId: new Map<string, number>() };
+      }
       const mapped = rawTradeLogs.map((l, index) => ({
           ...l,
           status: l.status === ('CLOSED_OPEN' as any) ? 'OPEN' : l.status,
           entry_id: l.entry_id ? String(l.entry_id) : `manual_fallback_${l.symbol || 'coin'}_${index}_${l.exit_timestamp || l.entry_timestamp || Date.now()}`
       }));
 
-      // 🔒【交易流水全局唯一性呈现】按 binance_order_id 或 entry_id 严格幂等去重，彻底消除双通道并发产生的重复展示
+      // 1A. 按 binance_order_id 或 entry_id 严格幂等去重
       const seenKeys = new Set<string>();
-      return mapped.filter(l => {
+      const idDeduped = mapped.filter(l => {
           const normSym = normalizeSymbol(l.symbol);
           if (l.binance_order_id && l.binance_order_id.trim() !== '') {
               const orderKey = `${l.status}_${l.binance_order_id}_${normSym}_${l.direction}`;
@@ -60,6 +134,69 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
           }
           return true;
       });
+
+      // 1B. 历史重复幽灵同步平仓清洗：仅针对【同一仓位/同开仓周期】存在 >=2 条全平 CLOSED 记录时折叠多余无单号重复记录
+      const fullCloseGroups = new Map<string, TradeLog[]>();
+      idDeduped.forEach(l => {
+          if (l.status !== 'CLOSED' || isCutLogEntry(l) || isRefillLogEntry(l)) return;
+          const baseCycleId = l.parent_entry_id || ((l.entry_timestamp || 0) > 0 ? `${normalizeSymbol(l.symbol)}_${l.direction}_${l.entry_timestamp}` : '');
+          if (!baseCycleId) return;
+          const group = fullCloseGroups.get(baseCycleId) || [];
+          group.push(l);
+          fullCloseGroups.set(baseCycleId, group);
+      });
+
+      const dropEntryIds = new Set<string>();
+      const collapsedMap = new Map<string, number>();
+      let totalCollapsed = 0;
+
+      fullCloseGroups.forEach(group => {
+          if (group.length <= 1) return; // 合法单条平仓（哪怕没有 binance_order_id）100% 保留！
+          const withOrderId = group.filter(g => Boolean(g.binance_order_id && g.binance_order_id.trim() !== ''));
+          if (withOrderId.length > 0) {
+              // 同周期已有带真实交易所订单号的完结平仓记录，剔除多余无订单号、同成本/同同步原因的重复同步记录
+              const anchor = withOrderId[0];
+              let dropped = 0;
+              group.forEach(g => {
+                  const hasOrder = Boolean(g.binance_order_id && g.binance_order_id.trim() !== '');
+                  if (hasOrder) return;
+                  const samePriceOrCost = Math.abs((g.entry_price || 0) - (anchor.entry_price || 0)) < 1e-6 || Math.abs((g.cost_usdt || 0) - (anchor.cost_usdt || 0)) <= 0.05;
+                  const isSyncReason = !g.exit_reason || g.exit_reason.includes('实盘防爆对冲仓位平仓') || g.exit_reason.includes('实盘平仓');
+                  if (samePriceOrCost && isSyncReason) {
+                      dropEntryIds.add(g.entry_id);
+                      dropped++;
+                      totalCollapsed++;
+                  }
+              });
+              if (dropped > 0) collapsedMap.set(anchor.entry_id, dropped);
+          } else {
+              // 同周期均无 binance_order_id（例如 EVAAUSDT 同步死循环产生的 18 条伪平仓），按时间升序保留第 1 条代表记录，折叠后续同源重复记录
+              const sortedAsc = [...group].sort((a, b) => (a.exit_timestamp || a.entry_timestamp || 0) - (b.exit_timestamp || b.entry_timestamp || 0));
+              const keeper = sortedAsc[0];
+              let dropped = 0;
+              for (let i = 1; i < sortedAsc.length; i++) {
+                  const cand = sortedAsc[i];
+                  const sameReason = (cand.exit_reason || '') === (keeper.exit_reason || '');
+                  const sameEntryAndCost = Math.abs((cand.entry_price || 0) - (keeper.entry_price || 0)) < 1e-6 && Math.abs((cand.cost_usdt || 0) - (keeper.cost_usdt || 0)) <= 0.05;
+                  if (sameReason || sameEntryAndCost) {
+                      dropEntryIds.add(cand.entry_id);
+                      dropped++;
+                      totalCollapsed++;
+                  }
+              }
+              if (dropped > 0) collapsedMap.set(keeper.entry_id, dropped);
+          }
+      });
+
+      const cleaned = dropEntryIds.size > 0
+          ? idDeduped.filter(l => !dropEntryIds.has(l.entry_id))
+          : idDeduped;
+
+      return {
+          tradeLogs: cleaned,
+          collapsedPhantomTotal: totalCollapsed,
+          collapsedCountByLogId: collapsedMap
+      };
   }, [rawTradeLogs]);
 
   const positions = useMemo(() => {
@@ -73,11 +210,13 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
   }, [rawPositions]);
 
   const [selectedLog, setSelectedLog] = useState<TradeLog | null>(null); 
+  const [selectedLifecycle, setSelectedLifecycle] = useState<LifecycleEntry | null>(null);
   const [selectedRecoveryId, setSelectedRecoveryId] = useState<string | null>(null);
   const [selectedDebtId, setSelectedDebtId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState(initialSearch || '');
   const [activeFilter, setActiveFilter] = useState<FilterType>('ALL');
-  const [isGroupedView, setIsGroupedView] = useState(false); // Default to List View
+  const [viewMode, setViewMode] = useState<ViewMode>('LIFECYCLE'); // 默认使用【周期合并视图】，支持一键切换【原始逐笔】与【币种分组】
+  const isGroupedView = viewMode === 'GROUPED';
   const [groupSortConfig, setGroupSortConfig] = useState<{ key: 'TIME' | 'AMOUNT', direction: 'DESC' | 'ASC' }>({ key: 'TIME', direction: 'DESC' });
   const [listSortConfig, setListSortConfig] = useState<{ key: 'TIME' | 'AMOUNT', direction: 'DESC' | 'ASC' }>({ key: 'TIME', direction: 'DESC' });
   
@@ -85,11 +224,12 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
   const [startTime, setStartTime] = useState<string>('');
   const [endTime, setEndTime] = useState<string>('');
 
-  // Removed auto-switch to Grouped View to restore individual log display as requested
   const handleFilterChange = (newFilter: FilterType) => {
       setActiveFilter(newFilter);
       setSelectedRecoveryId(null);
       setSelectedDebtId(null);
+      setSelectedLifecycle(null);
+      setSelectedLog(null);
   };
 
   const handleSearchChange = (val: string) => {
@@ -102,9 +242,6 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
   useEffect(() => {
       if (initialSearch !== undefined) {
           setSearchTerm(initialSearch || '');
-          if (initialSearch) {
-              setIsGroupedView(false);
-          }
       }
   }, [initialSearch]);
 
@@ -756,9 +893,9 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
       });
   }, [filteredLogs, isGroupedView, activeFilter, groupSortConfig]);
 
-  // Sorted List Data
+  // Sorted List Data (RAW 原始逐笔视图)
   const sortedFilteredLogs = useMemo(() => {
-      if (isGroupedView) return filteredLogs;
+      if (viewMode !== 'RAW') return filteredLogs;
       let sorted = [...filteredLogs];
       sorted.sort((a, b) => {
           if (activeFilter === 'DEBT' && selectedDebtId) { 
@@ -772,12 +909,12 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
               const timeB = b.exit_timestamp || b.entry_timestamp;
               return listSortConfig.direction === 'DESC' ? timeB - timeA : timeA - timeB;
           } else {
-              let pnlA = a.profit_usdt || 0;
+              let pnlA = getAccurateLogPnL(a);
               if (a.status === 'OPEN') {
                   const posA = positions.find(p => p.entryId === a.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(a.symbol) && p.side === a.direction));
                   if (posA) pnlA = posA.unrealizedPnL;
               }
-              let pnlB = b.profit_usdt || 0;
+              let pnlB = getAccurateLogPnL(b);
               if (b.status === 'OPEN') {
                   const posB = positions.find(p => p.entryId === b.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(b.symbol) && p.side === b.direction));
                   if (posB) pnlB = posB.unrealizedPnL;
@@ -789,18 +926,325 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
           }
       });
       return sorted;
-  }, [filteredLogs, isGroupedView, activeFilter, listSortConfig, positions, selectedDebtId]);
+  }, [filteredLogs, viewMode, activeFilter, listSortConfig, positions, selectedDebtId]);
+
+  // 第二步：按仓位生命周期聚合折叠（将同一生命周期内的 开仓 + 防爆对冲 + 砍仓 + 补仓 + 平仓 聚合为 1 条主行，底层原始流水原样保留供详情展开）
+  const lifecycleEntries = useMemo<LifecycleEntry[]>(() => {
+      if (tradeLogs.length === 0) return [];
+
+      const byEntryId = new Map<string, TradeLog>();
+      tradeLogs.forEach(l => byEntryId.set(l.entry_id, l));
+
+      const adj = new Map<string, Set<string>>();
+      const addEdge = (a?: string, b?: string) => {
+          if (!a || !b || a === b) return;
+          if (!byEntryId.has(a) || !byEntryId.has(b)) return;
+          if (!adj.has(a)) adj.set(a, new Set());
+          if (!adj.has(b)) adj.set(b, new Set());
+          adj.get(a)!.add(b);
+          adj.get(b)!.add(a);
+      };
+
+      // 关联相同开仓时间戳/correlationId 的同币同向记录
+      const openTimeAnchor = new Map<string, string>();
+      const corrAnchor = new Map<string, string>();
+
+      tradeLogs.forEach(l => {
+          if (l.parent_entry_id) addEdge(l.entry_id, l.parent_entry_id);
+          if (l.main_entry_id) addEdge(l.entry_id, l.main_entry_id);
+
+          const normSym = normalizeSymbol(l.symbol);
+          if (typeof l.correlationId === 'number' && l.correlationId > 0) {
+              const cKey = `${normSym}_${l.correlationId}`;
+              const existing = corrAnchor.get(cKey);
+              if (existing) addEdge(l.entry_id, existing);
+              else corrAnchor.set(cKey, l.entry_id);
+          }
+
+          if ((l.entry_timestamp || 0) > 0) {
+              const tKey = `${normSym}_${l.direction}_${l.entry_timestamp}`;
+              const existing = openTimeAnchor.get(tKey);
+              if (existing) addEdge(l.entry_id, existing);
+              else openTimeAnchor.set(tKey, l.entry_id);
+          }
+      });
+
+      // 通过活跃持仓补全主-对冲双向关联
+      positions.forEach(pos => {
+          if (!pos.mainPositionId) return;
+          const hedgeLog = tradeLogs.find(l => l.entry_id === pos.entryId || (normalizeSymbol(l.symbol) === normalizeSymbol(pos.symbol) && l.direction === pos.side && l.status === 'OPEN'));
+          const mainLog = tradeLogs.find(l => l.entry_id === pos.mainPositionId || (normalizeSymbol(l.symbol) === normalizeSymbol(pos.symbol) && l.direction !== pos.side && l.status === 'OPEN'));
+          if (hedgeLog && mainLog) addEdge(hedgeLog.entry_id, mainLog.entry_id);
+      });
+
+      const visited = new Set<string>();
+      const components: TradeLog[][] = [];
+
+      tradeLogs.forEach(startLog => {
+          if (visited.has(startLog.entry_id)) return;
+          const queue = [startLog.entry_id];
+          visited.add(startLog.entry_id);
+          const comp: TradeLog[] = [];
+          while (queue.length > 0) {
+              const curId = queue.shift()!;
+              const curLog = byEntryId.get(curId);
+              if (curLog) comp.push(curLog);
+              const neighbors = adj.get(curId);
+              if (neighbors) {
+                  neighbors.forEach(nId => {
+                      if (!visited.has(nId)) {
+                          visited.add(nId);
+                          queue.push(nId);
+                      }
+                  });
+              }
+          }
+          if (comp.length > 0) components.push(comp);
+      });
+
+      return components.map(comp => {
+          const sortedLogs = [...comp].sort((a, b) => (a.entry_timestamp || a.exit_timestamp || 0) - (b.entry_timestamp || b.exit_timestamp || 0));
+          const mainOpenLog =
+              sortedLogs.find(l => l.status === 'OPEN' && !isHedgeLogEntry(l) && !isCutLogEntry(l) && !isRefillLogEntry(l)) ||
+              sortedLogs.find(l => !isHedgeLogEntry(l) && !isCutLogEntry(l) && !isRefillLogEntry(l)) ||
+              sortedLogs[0];
+
+          const normSym = normalizeSymbol(mainOpenLog.symbol);
+          const cycleEntryIds = new Set(sortedLogs.map(l => l.entry_id));
+
+          // 匹配当前仍存活的实盘/模拟持仓
+          const activeLivePositions: Position[] = [];
+          const seenPosIds = new Set<string>();
+          sortedLogs.forEach(l => {
+              if (l.status !== 'OPEN') return;
+              const match = positions.find(p =>
+                  p.entryId === l.entry_id ||
+                  (normalizeSymbol(p.symbol) === normSym && p.side === l.direction && Math.abs((p.entryTime || 0) - (l.entry_timestamp || 0)) < 300000)
+              );
+              if (match && !seenPosIds.has(match.entryId)) {
+                  seenPosIds.add(match.entryId);
+                  activeLivePositions.push(match);
+              }
+          });
+          // 也检查通过 mainPositionId 挂在该周期下的活跃对冲仓位
+          positions.forEach(p => {
+              if (p.mainPositionId && cycleEntryIds.has(p.mainPositionId) && !seenPosIds.has(p.entryId)) {
+                  seenPosIds.add(p.entryId);
+                  activeLivePositions.push(p);
+              }
+          });
+
+          const isActiveCycle = activeLivePositions.length > 0;
+          const hedgeLogs = sortedLogs.filter(isHedgeLogEntry);
+          const cutLogs = sortedLogs.filter(isCutLogEntry);
+          const refillLogs = sortedLogs.filter(isRefillLogEntry);
+          const closedLogs = sortedLogs.filter(l => l.status === 'CLOSED');
+          const hasHedgeInCycle =
+              hedgeLogs.length > 0 ||
+              cutLogs.length > 0 ||
+              activeLivePositions.some(p => p.isHedged || !!p.mainPositionId) ||
+              sortedLogs.some(l => everHedgedIds.has(l.entry_id) || l.exit_reason?.includes('对冲') || l.exit_reason?.includes('解套') || l.exit_reason?.includes('断臂'));
+
+          let grossProfit = 0;
+          let totalLoss = 0;
+          closedLogs.forEach(l => {
+              const p = getAccurateLogPnL(l);
+              if (p > 0) grossProfit += p;
+              else if (p < 0) totalLoss += Math.abs(p);
+          });
+          const realizedNet = grossProfit - totalLoss;
+          const unrealizedPnL = activeLivePositions.reduce((sum, p) => sum + (p.unrealizedPnL || 0), 0);
+          const netProfit = realizedNet + unrealizedPnL;
+
+          const mainSideClosedLogs = closedLogs.filter(l => !isHedgeLogEntry(l) && l.direction === mainOpenLog.direction);
+          const mainClosedCost = mainSideClosedLogs.reduce((sum, l) => sum + (l.cost_usdt || 0), 0);
+          const activeMainPos = activeLivePositions.find(p => p.side === mainOpenLog.direction && !p.mainPositionId) || activeLivePositions[0];
+          const activeMainCost = activeMainPos ? (activeMainPos.amount || 0) * (activeMainPos.entryPrice || 0) : 0;
+          const costUsdt = Math.max(mainOpenLog.cost_usdt || 0, mainClosedCost, activeMainCost);
+
+          const entryPrice = mainOpenLog.entry_price || 0;
+          const fullMainCloses = mainSideClosedLogs.filter(l => !isCutLogEntry(l) && !isRefillLogEntry(l));
+          const latestClosedLog = fullMainCloses[fullMainCloses.length - 1] || mainSideClosedLogs[mainSideClosedLogs.length - 1] || closedLogs[closedLogs.length - 1];
+          const exitPrice = isActiveCycle
+              ? (activeMainPos?.markPrice || activeMainPos?.entryPrice || entryPrice)
+              : (latestClosedLog?.exit_price || latestClosedLog?.entry_price || entryPrice);
+
+          const entryTimestamp = Math.min(...sortedLogs.map(l => l.entry_timestamp || l.exit_timestamp || Date.now()).filter(t => t > 0));
+          const exitTimestamp = !isActiveCycle
+              ? Math.max(...sortedLogs.map(l => l.exit_timestamp || l.entry_timestamp || 0))
+              : undefined;
+
+          const roePercent = costUsdt > 0 ? (netProfit / costUsdt) * 100 : 0;
+          const isAiClose = closedLogs.some(l => l.exit_reason?.includes('AI 智能') || l.exit_reason?.includes('AI智能') || l.exit_reason?.includes('AI逃顶') || l.exit_reason?.toUpperCase().includes('AI'));
+          const collapsedPhantomCount = sortedLogs.reduce((acc, l) => acc + (collapsedCountByLogId.get(l.entry_id) || 0), 0);
+
+          let actionLabel = '单仓位运行中';
+          let actionBadgeClass = 'bg-cyan-900/40 text-cyan-400 border-cyan-500/20';
+          if (isActiveCycle) {
+              if (hasHedgeInCycle) {
+                  actionLabel = '对冲运行中';
+                  actionBadgeClass = 'bg-indigo-900/40 text-indigo-300 border-indigo-500/20';
+              }
+          } else if (hasHedgeInCycle) {
+              if (netProfit >= 0) {
+                  actionLabel = '已解套盈利清仓';
+                  actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
+              } else {
+                  actionLabel = '对冲后亏损清仓';
+                  actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
+              }
+          } else {
+              if (netProfit >= 0) {
+                  actionLabel = '盈利平仓';
+                  actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
+              } else {
+                  actionLabel = '止损平仓';
+                  actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
+              }
+          }
+
+          // 合并事件时间轴去重按时间升序排列，便于详情抽屉一并审计
+          const mergedEventsMap = new Map<string, any>();
+          sortedLogs.forEach(l => {
+              (l.events || []).forEach(ev => {
+                  const k = `${ev.timestamp}_${ev.action}_${ev.price}_${ev.amount}`;
+                  if (!mergedEventsMap.has(k)) mergedEventsMap.set(k, ev);
+              });
+          });
+          const mergedEvents = Array.from(mergedEventsMap.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+          const reasonSummary = !isActiveCycle
+              ? (latestClosedLog?.exit_reason || mainOpenLog.exit_reason || (netProfit >= 0 ? '止盈平仓' : '止损平仓'))
+              : (mainOpenLog.exit_reason || mainOpenLog.events?.[0]?.reason || (hasHedgeInCycle ? '防爆对冲保护中' : '策略持仓运行中'));
+
+          const representativeLog: TradeLog = {
+              ...mainOpenLog,
+              status: isActiveCycle ? 'OPEN' : 'CLOSED',
+              entry_timestamp: entryTimestamp,
+              exit_timestamp: exitTimestamp,
+              entry_price: entryPrice,
+              exit_price: exitPrice,
+              cost_usdt: costUsdt,
+              profit_usdt: netProfit,
+              profit_percent: roePercent,
+              exit_reason: reasonSummary,
+              events: mergedEvents.length > 0 ? mergedEvents : mainOpenLog.events
+          };
+
+          return {
+              id: mainOpenLog.entry_id,
+              symbol: mainOpenLog.symbol,
+              direction: mainOpenLog.direction,
+              timeframe: mainOpenLog.timeframe || sortedLogs.find(l => l.timeframe)?.timeframe,
+              entryTimestamp,
+              exitTimestamp,
+              isActiveCycle,
+              hasHedgeInCycle,
+              isAiClose,
+              entryPrice,
+              exitPrice,
+              costUsdt,
+              grossProfit,
+              totalLoss,
+              netProfit,
+              unrealizedPnL,
+              roePercent,
+              cutCount: cutLogs.length,
+              refillCount: refillLogs.length,
+              hedgeCount: hedgeLogs.filter(l => l.status === 'OPEN' || !l.parent_entry_id).length,
+              collapsedPhantomCount,
+              actionLabel,
+              actionBadgeClass,
+              reasonSummary,
+              representativeLog,
+              cycleLogs: sortedLogs
+          };
+      });
+  }, [tradeLogs, positions, everHedgedIds, collapsedCountByLogId]);
+
+  const filteredLifecycleEntries = useMemo(() => {
+      const trimmedTerm = searchTerm.trim();
+      const term = trimmedTerm.toLowerCase();
+      const resolved = resolveSymbolFromInput(trimmedTerm);
+      const normSearch = normalizeSymbol(resolved.symbol || trimmedTerm);
+      const startMs = startTime ? new Date(startTime).getTime() : 0;
+      const endMs = endTime ? new Date(endTime).getTime() : Infinity;
+
+      const filtered = lifecycleEntries.filter(entry => {
+          if (trimmedTerm) {
+              const logNorm = normalizeSymbol(entry.symbol || '');
+              const zhName = getCoinChineseName(entry.symbol || '');
+              const matchesId = entry.cycleLogs.some(l => String(l.entry_id || '').toLowerCase().includes(term) || String(l.binance_order_id || '').toLowerCase().includes(term));
+              if (normSearch && logNorm === normSearch) {
+                  // exact symbol match
+              } else if (zhName && zhName.toLowerCase().includes(term)) {
+                  // chinese name match
+              } else if (matchesId) {
+                  // entry id or order id match
+              } else if (normSearch) {
+                  return false;
+              } else if (!(entry.symbol || '').toLowerCase().includes(term)) {
+                  return false;
+              }
+          }
+
+          const refTime = !entry.isActiveCycle ? (entry.exitTimestamp || entry.entryTimestamp) : entry.entryTimestamp;
+          if (refTime < startMs || refTime > endMs) return false;
+
+          if (activeFilter === 'ALL') return true;
+          if (activeFilter === 'OPEN') return entry.isActiveCycle;
+          if (activeFilter === 'WIN') return !entry.isActiveCycle && entry.netProfit > 0;
+          if (activeFilter === 'LOSS') return !entry.isActiveCycle && entry.netProfit < 0;
+          if (activeFilter === 'HEDGE') return entry.isActiveCycle && entry.hasHedgeInCycle;
+          if (activeFilter === 'DEBT' && selectedDebtId) {
+              const summary = activeHedgeStats.summaries.find(s => s.mainLog?.entry_id === selectedDebtId);
+              return summary ? entry.cycleLogs.some(l => summary.relatedIds.has(l.entry_id)) : false;
+          }
+          if (activeFilter === 'RECOVERY' && selectedRecoveryId) {
+              const mainLog = tradeLogs.find(l => l.entry_id === selectedRecoveryId);
+              if (!mainLog) return false;
+              const relatedIds = recoveryStats.relatedIdsMap.get(normalizeSymbol(mainLog.symbol)) || recoveryStats.relatedIdsMap.get(mainLog.symbol);
+              return relatedIds ? entry.cycleLogs.some(l => relatedIds.has(l.entry_id)) : false;
+          }
+          if (activeFilter === 'NORMAL_WIN') return !entry.isActiveCycle && !entry.hasHedgeInCycle && entry.netProfit > 0 && !entry.isAiClose;
+          if (activeFilter === 'AI_WIN') return !entry.isActiveCycle && !entry.hasHedgeInCycle && entry.netProfit > 0 && entry.isAiClose;
+          if (activeFilter === 'NORMAL_LOSS') return !entry.isActiveCycle && !entry.hasHedgeInCycle && entry.netProfit < 0;
+          if (activeFilter === 'UNHEDGED_WIN') return entry.isActiveCycle && !entry.hasHedgeInCycle && entry.netProfit > 0;
+          if (activeFilter === 'UNHEDGED_LOSS') return entry.isActiveCycle && !entry.hasHedgeInCycle && entry.netProfit < 0;
+          if (activeFilter === 'NEW_OPEN') return entry.isActiveCycle && !entry.hasHedgeInCycle;
+          if (activeFilter === 'LONG') return entry.direction === PositionSide.LONG;
+          if (activeFilter === 'SHORT') return entry.direction === PositionSide.SHORT;
+          return true;
+      });
+
+      filtered.sort((a, b) => {
+          if (listSortConfig.key === 'TIME') {
+              const tA = a.exitTimestamp || a.entryTimestamp;
+              const tB = b.exitTimestamp || b.entryTimestamp;
+              return listSortConfig.direction === 'DESC' ? tB - tA : tA - tB;
+          }
+          const valA = (activeFilter === 'DEBT' || activeFilter === 'UNHEDGED_LOSS') ? Math.abs(a.netProfit) : a.netProfit;
+          const valB = (activeFilter === 'DEBT' || activeFilter === 'UNHEDGED_LOSS') ? Math.abs(b.netProfit) : b.netProfit;
+          return listSortConfig.direction === 'DESC' ? valB - valA : valA - valB;
+      });
+
+      return filtered;
+  }, [lifecycleEntries, searchTerm, startTime, endTime, activeFilter, listSortConfig, selectedDebtId, selectedRecoveryId, activeHedgeStats, recoveryStats, tradeLogs]);
 
   // 🛡️ [DOM 节点防爆与分页截流]: 默认初始渲染前 60 条记录，向下滚动或点击按钮加载更多，杜绝海量 DOM 节点压垮浏览器
   const [displayLimit, setDisplayLimit] = useState(60);
 
   useEffect(() => {
       setDisplayLimit(60);
-  }, [activeFilter, searchTerm, startTime, endTime, isGroupedView, selectedDebtId, selectedRecoveryId]);
+  }, [activeFilter, searchTerm, startTime, endTime, viewMode, selectedDebtId, selectedRecoveryId]);
 
   const visibleSortedLogs = useMemo(() => {
       return sortedFilteredLogs.slice(0, displayLimit);
   }, [sortedFilteredLogs, displayLimit]);
+
+  const visibleLifecycleEntries = useMemo(() => {
+      return filteredLifecycleEntries.slice(0, displayLimit);
+  }, [filteredLifecycleEntries, displayLimit]);
 
   const renderJson = (data: any) => {
       return (
@@ -864,10 +1308,15 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                     </div>
                     <div>
                         <h2 className="text-lg font-bold text-white">交易日志</h2>
-                        <div className="flex items-center gap-2 text-xs text-slate-500">
-                            <span>共 {tradeLogs.length} 条记录</span>
+                        <div className="flex items-center gap-2 text-xs text-slate-500 flex-wrap">
+                            <span>{viewMode === 'LIFECYCLE' ? `共 ${lifecycleEntries.length} 轮周期 (${tradeLogs.length} 条流水)` : `共 ${tradeLogs.length} 条记录`}</span>
                             <span className="text-slate-700">|</span>
-                            <span>{activeFilter === 'DEBT' ? '只显示负债来源' : activeFilter === 'RECOVERY' ? '只显示回血来源' : '综合流水'}</span>
+                            <span>{activeFilter === 'DEBT' ? '只显示负债来源' : activeFilter === 'RECOVERY' ? '只显示回血来源' : (viewMode === 'LIFECYCLE' ? '生命周期合并视图' : viewMode === 'RAW' ? '原始逐笔流水视图' : '币种分组汇总')}</span>
+                            {collapsedPhantomTotal > 0 && (
+                                <span className="text-[10px] bg-amber-950/50 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                                    已折叠 {collapsedPhantomTotal} 条无单号重复同步记录
+                                </span>
+                            )}
                         </div>
                     </div>
                 </div>
@@ -882,21 +1331,30 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                         />
                         <Search size={12} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
                     </div>
-                    {/* View Toggle */}
-                    <div className="flex bg-slate-800 rounded-full p-0.5 border border-slate-700">
+                    {/* View Toggle: 周期合并 (默认) | 原始逐笔流水 | 币种分组 */}
+                    <div className="flex bg-slate-800 rounded-full p-0.5 border border-slate-700 text-[11px] font-bold">
                         <button 
-                            onClick={() => setIsGroupedView(false)}
-                            className={`p-1.5 rounded-full transition-all ${!isGroupedView ? 'bg-slate-600 text-white' : 'text-slate-400 hover:text-white'}`}
-                            title="列表视图"
+                            onClick={() => { setViewMode('LIFECYCLE'); setSelectedLog(null); setSelectedLifecycle(null); }}
+                            className={`px-2.5 py-1 rounded-full transition-all flex items-center gap-1 ${viewMode === 'LIFECYCLE' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                            title="按仓位生命周期折叠合并开仓/对冲/砍补/平仓"
                         >
-                            <List size={14} />
+                            <Layers size={12} />
+                            <span>周期合并</span>
                         </button>
                         <button 
-                            onClick={() => setIsGroupedView(true)}
-                            className={`p-1.5 rounded-full transition-all ${isGroupedView ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                            onClick={() => { setViewMode('RAW'); setSelectedLifecycle(null); setSelectedLog(null); }}
+                            className={`px-2.5 py-1 rounded-full transition-all flex items-center gap-1 ${viewMode === 'RAW' ? 'bg-slate-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                            title="查看独立落库的原始逐笔开平仓/砍补明细"
+                        >
+                            <List size={12} />
+                            <span>原始逐笔</span>
+                        </button>
+                        <button 
+                            onClick={() => { setViewMode('GROUPED'); setSelectedLifecycle(null); setSelectedLog(null); }}
+                            className={`p-1.5 rounded-full transition-all ${viewMode === 'GROUPED' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
                             title="币种分组视图"
                         >
-                            <LayoutGrid size={14} />
+                            <LayoutGrid size={13} />
                         </button>
                     </div>
                     <div className="flex items-center gap-2">
@@ -976,6 +1434,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                     <button 
                         onClick={() => {
                             setSelectedLog(null);
+                            setSelectedLifecycle(null);
                             handleFilterChange('ALL');
                         }}
                         className="flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold transition-all border border-slate-500/50 bg-slate-800 text-slate-100 hover:bg-slate-700 active:scale-95 shadow-lg"
@@ -993,11 +1452,12 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                 </div>
                 
                 {/* Manual Return Button next to filters for sub-views */}
-                {(activeFilter !== 'ALL' || selectedRecoveryId || selectedDebtId || selectedLog) && (
+                {(activeFilter !== 'ALL' || selectedRecoveryId || selectedDebtId || selectedLog || selectedLifecycle) && (
                     <button 
                         onClick={() => {
-                            if (selectedLog) {
+                            if (selectedLog || selectedLifecycle) {
                                 setSelectedLog(null);
+                                setSelectedLifecycle(null);
                             } else if (selectedRecoveryId) {
                                 setSelectedRecoveryId(null);
                                 handleSearchChange('');
@@ -1185,7 +1645,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                             onClick={() => {
                                                 handleSearchChange(group.symbol);
                                                 handleFilterChange('ALL');
-                                                setIsGroupedView(false);
+                                                setViewMode('LIFECYCLE');
                                             }}
                                             className="p-1.5 bg-slate-800 hover:bg-indigo-600 text-slate-400 hover:text-white rounded transition-colors inline-flex items-center gap-1"
                                             title="查看流水"
@@ -1203,8 +1663,11 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                 <div 
                     onScroll={(e) => {
                         const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
-                        if (scrollHeight - scrollTop - clientHeight < 150 && displayLimit < sortedFilteredLogs.length) {
-                            setDisplayLimit(prev => Math.min(prev + 60, sortedFilteredLogs.length));
+                        const activeTotalLen = (viewMode === 'LIFECYCLE' && !((activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)))
+                            ? filteredLifecycleEntries.length
+                            : sortedFilteredLogs.length;
+                        if (scrollHeight - scrollTop - clientHeight < 150 && displayLimit < activeTotalLen) {
+                            setDisplayLimit(prev => Math.min(prev + 60, activeTotalLen));
                         }
                     }}
                     className={`flex-1 overflow-y-auto ${selectedLog ? 'w-2/3 border-r border-slate-800 hidden md:block' : 'w-full'}`}
@@ -1270,7 +1733,136 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                         </tr>
                                     </thead>
                         <tbody className="divide-y divide-slate-800">
-                            {visibleSortedLogs.map((log, idx) => {
+                            {viewMode === 'LIFECYCLE' && !((activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)) && (
+                                <>
+                                    {visibleLifecycleEntries.map((entry, idx) => {
+                                        const isSelected = selectedLifecycle?.id === entry.id;
+                                        return (
+                                            <tr key={`lc-${entry.id}-${idx}`} className={`transition-colors ${isSelected ? 'bg-indigo-900/30' : 'hover:bg-slate-800/30'} ${entry.hasHedgeInCycle ? 'bg-indigo-900/10' : ''}`}>
+                                                <td className="px-4 py-3 text-xs whitespace-nowrap text-slate-300 relative">
+                                                    {entry.hasHedgeInCycle && <div className="absolute left-0 top-0 bottom-0 w-1 bg-indigo-500/60"></div>}
+                                                    <div className="flex flex-col gap-1">
+                                                        {entry.isActiveCycle ? (
+                                                            <span className="font-bold text-emerald-300">{new Date(entry.entryTimestamp).toLocaleString()}</span>
+                                                        ) : (
+                                                            <>
+                                                                <span className="font-bold text-red-300">{new Date(entry.exitTimestamp || entry.entryTimestamp).toLocaleString()}</span>
+                                                                <span className="text-[10px] text-slate-500 font-mono">开: {new Date(entry.entryTimestamp).toLocaleString()}</span>
+                                                            </>
+                                                        )}
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold ${entry.actionBadgeClass}`}>{entry.actionLabel}</span>
+                                                            <span className="text-[9px] text-slate-500">持仓: {getDuration(entry.entryTimestamp, entry.isActiveCycle ? undefined : entry.exitTimestamp)}</span>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3 font-bold text-slate-200">
+                                                    <div className="flex items-center gap-2">
+                                                        <span
+                                                            className="cursor-pointer hover:text-indigo-400 transition-colors"
+                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                        >
+                                                            <span>{entry.symbol}</span>
+                                                            {getCoinChineseName(entry.symbol) && (
+                                                                <span className="text-[11px] text-amber-300/80 font-normal ml-1">({getCoinChineseName(entry.symbol)})</span>
+                                                            )}
+                                                        </span>
+                                                        <button
+                                                            onClick={(e) => { e.stopPropagation(); handleSearchChange(entry.symbol); handleFilterChange('ALL'); setViewMode('RAW'); }}
+                                                            className="p-1 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all"
+                                                            title="切换原始逐笔流水"
+                                                        >
+                                                            <Clock size={12} />
+                                                        </button>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                                                        <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded border border-slate-700 font-normal">
+                                                            已合并 {entry.cycleLogs.length} 笔明细
+                                                        </span>
+                                                        {entry.hedgeCount > 0 && <span className="text-[9px] bg-purple-900/40 text-purple-300 px-1 py-0.5 rounded border border-purple-500/30 font-normal">对冲×{entry.hedgeCount}</span>}
+                                                        {entry.cutCount > 0 && <span className="text-[9px] bg-orange-900/40 text-orange-300 px-1 py-0.5 rounded border border-orange-500/30 font-normal">砍仓×{entry.cutCount}</span>}
+                                                        {entry.refillCount > 0 && <span className="text-[9px] bg-blue-900/40 text-blue-300 px-1 py-0.5 rounded border border-blue-500/30 font-normal">补仓×{entry.refillCount}</span>}
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3">
+                                                    {entry.timeframe ? (
+                                                        <button
+                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                            className="px-2 py-1 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-xs font-bold hover:bg-indigo-600 hover:text-white transition-all flex items-center gap-1"
+                                                        >
+                                                            <BarChart2 size={12} />
+                                                            {formatTimeframe(entry.timeframe)}
+                                                        </button>
+                                                    ) : (
+                                                        <span className="text-slate-600">-</span>
+                                                    )}
+                                                </td>
+                                                <td className={`px-4 py-3 text-xs ${entry.direction === PositionSide.LONG ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                    <div className="font-bold">{entry.direction}</div>
+                                                    {entry.hasHedgeInCycle && (
+                                                        <span className="inline-flex items-center gap-0.5 mt-1 px-1.5 py-0.5 rounded bg-indigo-900/30 text-indigo-300 border border-indigo-500/30 text-[9px] font-bold">
+                                                            <Shield size={8} /> 对冲周期
+                                                        </span>
+                                                    )}
+                                                </td>
+                                                <td className="px-4 py-3 text-xs font-mono">
+                                                    <div className="font-bold text-slate-200">{entry.costUsdt.toFixed(2)} U</div>
+                                                    {entry.collapsedPhantomCount > 0 && (
+                                                        <div className="text-[9px] text-amber-400/80 mt-0.5 font-sans">已过滤{entry.collapsedPhantomCount}条重复同步</div>
+                                                    )}
+                                                </td>
+                                                <td className="px-4 py-3 font-mono text-xs">{entry.entryPrice > 0 ? entry.entryPrice.toFixed(8) : '-'}</td>
+                                                <td className="px-4 py-3 font-mono text-xs text-slate-300">{entry.exitPrice > 0 ? entry.exitPrice.toFixed(8) : '-'}</td>
+                                                <td className={`px-4 py-3 font-mono font-bold ${entry.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                    <div className="flex flex-col items-start gap-0.5">
+                                                        <div className="text-xs whitespace-nowrap">
+                                                            {entry.isActiveCycle ? '周期净值: ' : (entry.netProfit >= 0 ? '净盈利: ' : '净亏损: ')}
+                                                            {entry.netProfit > 0 ? '+' : ''}{entry.netProfit.toFixed(2)} U
+                                                        </div>
+                                                        {entry.hasHedgeInCycle && (entry.grossProfit > 0 || entry.totalLoss > 0) && (
+                                                            <div className="text-[10px] font-normal text-slate-400 whitespace-nowrap">
+                                                                <span className="text-emerald-500">+{entry.grossProfit.toFixed(2)}</span>
+                                                                <span className="mx-1">/</span>
+                                                                <span className="text-red-400">-{entry.totalLoss.toFixed(2)}</span>
+                                                            </div>
+                                                        )}
+                                                        <div className={`text-[10px] font-normal ${entry.roePercent >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
+                                                            ROE: {entry.roePercent > 0 ? '+' : ''}{entry.roePercent.toFixed(2)}%
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3 text-xs">
+                                                    <div className="flex flex-col gap-1">
+                                                        <span className="text-slate-300 bg-slate-800/60 px-1.5 py-0.5 rounded border border-slate-700/60 font-medium max-w-[240px] truncate" title={entry.reasonSummary}>
+                                                            {entry.reasonSummary || '-'}
+                                                        </span>
+                                                        {entry.isActiveCycle ? (
+                                                            <span className="text-[9px] text-indigo-300 font-medium">【进行中周期】</span>
+                                                        ) : (
+                                                            <span className="text-[9px] text-emerald-400 font-medium">【已完结周期】</span>
+                                                        )}
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3 text-right">
+                                                    <button
+                                                        onClick={() => {
+                                                            setSelectedLifecycle(entry);
+                                                            setSelectedLog(entry.representativeLog);
+                                                        }}
+                                                        className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1 ml-auto"
+                                                    >
+                                                        详情 <ArrowRight size={12} />
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                    {filteredLifecycleEntries.length === 0 && (
+                                        <tr><td colSpan={10} className="text-center py-10 text-slate-600">没有符合筛选条件的周期记录</td></tr>
+                                    )}
+                                </>
+                            )}
+                            {(viewMode === 'RAW' || (activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)) && visibleSortedLogs.map((log, idx) => {
                                 const isSafeClear = log.exit_reason?.includes('防爆安全') || log.exit_reason?.includes('解套');
                                 const prevLog = visibleSortedLogs[idx - 1];
                                 const nextLog = visibleSortedLogs[idx + 1];
@@ -1512,7 +2104,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                     let hasCountedCurrentLoss = false;
 
                                     cycleLogs.forEach(l => {
-                                        const p = l.profit_usdt || 0;
+                                        const p = getAccurateLogPnL(l);
                                         if (p > 0) {
                                             grossProfit += p;
                                         } else if (p < 0) {
@@ -1524,7 +2116,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                     });
 
                                     // 4. 确保在计算总亏损时加上当次亏损（若当前日志本身是亏损且未被累计，或当前持仓产生当次浮亏）
-                                    const currentRealized = Number(log.profit_usdt || 0);
+                                    const currentRealized = realizedPnL;
                                     if (currentRealized < 0 && !hasCountedCurrentLoss) {
                                         totalLoss += Math.abs(currentRealized);
                                     } else if (!isClosed && activePos && (activePos.unrealizedPnL || 0) < 0) {
@@ -1563,13 +2155,17 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                             actionLabel = '原仓位补仓';
                                             actionBadgeClass = 'bg-blue-900/40 text-blue-400 border-blue-500/20';
                                         } else if (hasEverTriggeredHedge) {
-                                            actionLabel = '已解套盈利清仓';
-                                            actionBadgeClass = (log.profit_usdt !== undefined && log.profit_usdt >= 0)
-                                                ? 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20'
-                                                : 'bg-red-900/40 text-red-400 border-red-500/20';
+                                            const cycleIsNetLoss = (realizedPnL < 0) || (hedgeCycleStats ? hedgeCycleStats.netProfit < 0 : false);
+                                            if (!cycleIsNetLoss) {
+                                                actionLabel = '已解套盈利清仓';
+                                                actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
+                                            } else {
+                                                actionLabel = '对冲后亏损清仓';
+                                                actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
+                                            }
                                         } else {
-                                            actionLabel = (log.profit_usdt !== undefined && log.profit_usdt >= 0) ? '盈利平仓' : '止损平仓';
-                                            actionBadgeClass = (log.profit_usdt !== undefined && log.profit_usdt >= 0) 
+                                            actionLabel = (realizedPnL >= 0) ? '盈利平仓' : '止损平仓';
+                                            actionBadgeClass = (realizedPnL >= 0) 
                                                 ? 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20' 
                                                 : 'bg-red-900/40 text-red-400 border-red-500/20';
                                         }
@@ -1655,7 +2251,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         ({isRefill ? (log.entry_id?.includes('_dca_') || log.exit_reason?.includes('智能补仓') ? '智能补仓' : (isHedgeSide ? '防爆对冲补仓' : '原仓位补仓')) : (isCut ? (isHedgeSide ? '防爆对冲砍仓' : '原仓位砍仓') : (isHedgeSide ? '防爆对冲仓位' : (hasEverTriggeredHedge ? '原仓位' : '新开仓位')))})
                                                     </span>
                                                 </span>
-                                                <button onClick={(e) => { e.stopPropagation(); handleSearchChange(log.symbol); handleFilterChange('ALL'); setIsGroupedView(false); }} className="p-1 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all" title="查看流水"><Clock size={12} /></button>
+                                                <button onClick={(e) => { e.stopPropagation(); handleSearchChange(log.symbol); handleFilterChange('ALL'); setViewMode('RAW'); }} className="p-1 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all" title="查看流水"><Clock size={12} /></button>
                                             </div>
                                             <div className="text-[10px] text-slate-500 font-mono font-normal">{String(log.entry_id || '').slice(-6)}</div>
                                         </td>
@@ -2035,36 +2631,42 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         <Clock size={12} /> 流水
                                                     </button>
                                                 )}
-                                                <button onClick={() => setSelectedLog(log)} className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1">详情 <ArrowRight size={12}/></button>
+                                                <button onClick={() => { setSelectedLifecycle(null); setSelectedLog(log); }} className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1">详情 <ArrowRight size={12}/></button>
                                             </div>
                                         </td>
                                     </tr>
                                 );
                             })}
-                            {filteredLogs.length === 0 && <tr><td colSpan={10} className="text-center py-10 text-slate-600">没有符合筛选条件的记录</td></tr>}
+                            {viewMode === 'RAW' && filteredLogs.length === 0 && <tr><td colSpan={10} className="text-center py-10 text-slate-600">没有符合筛选条件的记录</td></tr>}
                         </tbody>
                     </table>
-                    {sortedFilteredLogs.length > displayLimit && (
-                        <div className="py-3 px-4 text-center bg-slate-900/90 border-t border-slate-800 flex items-center justify-center gap-3 shrink-0">
-                            <span className="text-xs text-slate-400">
-                                已显示前 <span className="text-indigo-400 font-bold">{displayLimit}</span> 条 (共 <span className="text-slate-200 font-bold">{sortedFilteredLogs.length}</span> 条)
-                            </span>
-                            <button
-                                type="button"
-                                onClick={() => setDisplayLimit(prev => Math.min(prev + 60, sortedFilteredLogs.length))}
-                                className="px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-bold transition-all shadow-sm cursor-pointer"
-                            >
-                                加载更多 (+60)
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setDisplayLimit(sortedFilteredLogs.length)}
-                                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs font-normal transition-all border border-slate-700 cursor-pointer"
-                            >
-                                显示全部
-                            </button>
-                        </div>
-                    )}
+                    {(() => {
+                        const activeTotalCount = (viewMode === 'LIFECYCLE' && !((activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)))
+                            ? filteredLifecycleEntries.length
+                            : sortedFilteredLogs.length;
+                        if (activeTotalCount <= displayLimit) return null;
+                        return (
+                            <div className="py-3 px-4 text-center bg-slate-900/90 border-t border-slate-800 flex items-center justify-center gap-3 shrink-0">
+                                <span className="text-xs text-slate-400">
+                                    已显示前 <span className="text-indigo-400 font-bold">{displayLimit}</span> 条 (共 <span className="text-slate-200 font-bold">{activeTotalCount}</span> 条)
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => setDisplayLimit(prev => Math.min(prev + 60, activeTotalCount))}
+                                    className="px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-bold transition-all shadow-sm cursor-pointer"
+                                >
+                                    加载更多 (+60)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setDisplayLimit(activeTotalCount)}
+                                    className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs font-normal transition-all border border-slate-700 cursor-pointer"
+                                >
+                                    显示全部
+                                </button>
+                            </div>
+                        );
+                    })()}
                 </div>
             )}
             
@@ -2074,18 +2676,86 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                     <div className="flex items-center justify-between mb-4 border-b border-slate-800 pb-3 flex-shrink-0">
                         <div className="flex items-center gap-3">
                             <button 
-                                onClick={() => setSelectedLog(null)} 
+                                onClick={() => { setSelectedLog(null); setSelectedLifecycle(null); }} 
                                 className="p-1.5 hover:bg-slate-800 rounded bg-slate-800 border border-slate-700 text-slate-400 hover:text-white transition-colors flex items-center gap-1"
                             >
                                 <ArrowLeft size={16}/>
                                 <span className="text-xs font-bold">返回列表</span>
                             </button>
-                            <h3 className="font-bold text-white flex items-center gap-2"><Activity size={16} className="text-indigo-400"/>交易全过程审计</h3>
+                            <h3 className="font-bold text-white flex items-center gap-2">
+                                <Activity size={16} className="text-indigo-400"/>
+                                {selectedLifecycle ? `周期全过程审计 (${selectedLifecycle.cycleLogs.length} 笔明细)` : '交易全过程审计'}
+                            </h3>
                         </div>
-                        <button onClick={() => setSelectedLog(null)} className="p-1.5 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors"><X size={16}/></button>
+                        <button onClick={() => { setSelectedLog(null); setSelectedLifecycle(null); }} className="p-1.5 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors"><X size={16}/></button>
                     </div>
                     
                     <div className="space-y-4 text-sm flex-1 overflow-y-auto pr-1 custom-scrollbar">
+                        {/* 周期合并详情：展示独立落库的各阶段子流水明细 */}
+                        {selectedLifecycle && (
+                            <div className="bg-slate-950/70 rounded-xl border border-indigo-500/40 p-3 space-y-2.5">
+                                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                                    <span className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
+                                        <Layers size={13} /> 周期阶段明细（原始独立落库记录）
+                                    </span>
+                                    <span className={`text-[11px] font-mono font-bold ${selectedLifecycle.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                        周期净盈亏: {selectedLifecycle.netProfit > 0 ? '+' : ''}{selectedLifecycle.netProfit.toFixed(2)} U
+                                    </span>
+                                </div>
+                                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
+                                    {selectedLifecycle.cycleLogs.map((subLog, sIdx) => {
+                                        const subCut = isCutLogEntry(subLog);
+                                        const subRefill = isRefillLogEntry(subLog);
+                                        const subHedge = isHedgeLogEntry(subLog);
+                                        const subPnl = subLog.status === 'CLOSED' ? getAccurateLogPnL(subLog) : null;
+                                        const stepTag = subLog.status === 'OPEN'
+                                            ? (subRefill ? '补仓开仓' : subHedge ? '防爆对冲开仓' : '主仓开仓')
+                                            : (subCut ? '断臂/减仓' : subRefill ? '补仓记录' : subHedge ? '防爆对冲平仓' : '平仓结算');
+                                        return (
+                                            <div key={`${subLog.entry_id}-${sIdx}`} className="bg-slate-900/90 border border-slate-800 rounded-lg p-2 text-[11px] space-y-1">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                        <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${
+                                                            subCut ? 'bg-orange-950/60 text-orange-300 border-orange-500/30'
+                                                            : subRefill ? 'bg-blue-950/60 text-blue-300 border-blue-500/30'
+                                                            : subHedge ? 'bg-purple-950/60 text-purple-300 border-purple-500/30'
+                                                            : subLog.status === 'OPEN' ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/30'
+                                                            : 'bg-slate-800 text-slate-200 border-slate-600'
+                                                        }`}>
+                                                            {stepTag}
+                                                        </span>
+                                                        <span className={`font-bold ${subLog.direction === PositionSide.LONG ? 'text-emerald-400' : 'text-red-400'}`}>{subLog.direction}</span>
+                                                        <span className="text-slate-400 font-mono">
+                                                            {new Date(subLog.status === 'CLOSED' ? (subLog.exit_timestamp || subLog.entry_timestamp) : subLog.entry_timestamp).toLocaleString()}
+                                                        </span>
+                                                    </div>
+                                                    {subPnl !== null ? (
+                                                        <span className={`font-mono font-bold ${subPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                            {subPnl > 0 ? '+' : ''}{subPnl.toFixed(2)} U
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-[10px] text-cyan-400">OPEN</span>
+                                                    )}
+                                                </div>
+                                                <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono flex-wrap gap-2">
+                                                    <span>
+                                                        价值 {(subLog.cost_usdt || 0).toFixed(2)} U | {subLog.status === 'CLOSED' ? `均价 ${(subLog.entry_price || 0).toFixed(6)} → ${(subLog.exit_price || 0).toFixed(6)}` : `开仓价 ${(subLog.entry_price || 0).toFixed(6)}`}
+                                                    </span>
+                                                    <span className="text-slate-500">
+                                                        {subLog.binance_order_id ? `订单号: ${subLog.binance_order_id}` : `ID: ${String(subLog.entry_id).slice(-8)}`}
+                                                    </span>
+                                                </div>
+                                                {subLog.exit_reason && (
+                                                    <div className="text-[10px] text-slate-400 truncate" title={subLog.exit_reason}>
+                                                        依据: {subLog.exit_reason}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
                         {/* 0. 补仓专项详细审计面板 (针对补仓记录条目) */}
                         {(() => {
                             const isRefillLog = selectedLog?.entry_id?.includes('_refill_') || selectedLog?.entry_id?.includes('_dca_') || selectedLog?.exit_reason?.includes('补仓') || selectedLog?.exit_reason?.includes('加仓');
@@ -2487,7 +3157,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                 <p className="text-sm text-slate-300">{selectedLog.exit_reason || '手动平仓'}</p>
                             </div>
                         )}
-                        <div><span className="text-xs text-slate-500 uppercase block mb-1">原始数据</span>{renderJson(selectedLog)}</div>
+                        <div><span className="text-xs text-slate-500 uppercase block mb-1">原始数据</span>{renderJson(selectedLifecycle ? { lifecycleSummary: selectedLifecycle.representativeLog, cycleLogs: selectedLifecycle.cycleLogs } : selectedLog)}</div>
                     </div>
                 </div>
             )}

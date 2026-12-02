@@ -2,7 +2,7 @@
 // @LOCKED: 严格原子化锁定。未经用户明确下达的专属书面指令，严禁擅自触碰、修改、重构或变动任何算法与流转逻辑。
 
 import { Position, AppSettings, PositionSide } from '../../types';
-import { checkConventionalProfit } from './profit/conventional';
+import { checkConventionalProfit, resetVariableTrailingState } from './profit/conventional';
 import { checkSmartProfit } from './profit/smart';
 import { checkAtrProfit } from './profit/atr';
 import { checkAiProfit, getAiActivationThreshold } from './profit/ai';
@@ -62,6 +62,25 @@ export function checkIndividualPositionRules(
           }
         : settings.profit;
 
+    // 🔒 实时同步“阶梯式变量托底平仓”真实有效开关状态：
+    // 只要全局止盈总开关、单币托管开关、常规止盈开关 (CONVENTIONAL) 或变量托底子开关 (trailingEnabled) 中任意一项处于关闭 (OFF) 状态，
+    // 立即清空并重置该持仓的变量托底历史峰值与激活标记，严禁在关闭期间保留任何历史状态
+    const isGlobalProfitEnabled = settings.profit?.enabled !== false;
+    const isProfitEnabled = profitSettings?.enabled !== false;
+    const oEnabledMap = profitSettings?.oEnabledMap || {};
+    const conventionalCfg = profitSettings?.conventional || settings.profit?.conventional;
+    const isConventionalActive = !!oEnabledMap['CONVENTIONAL'];
+    const isVariableTrailingEffective = Boolean(
+        isGlobalProfitEnabled &&
+        isProfitEnabled &&
+        isConventionalActive &&
+        conventionalCfg &&
+        (conventionalCfg.trailingEnabled === true || String(conventionalCfg.trailingEnabled) === 'true')
+    );
+    if (!isVariableTrailingEffective) {
+        resetVariableTrailingState(position);
+    }
+
     const pnlPercent = position.unrealizedPnLPercentage || 0; // 例如 5.5 表示 5.5%
     const positionValue = (position.amount || 0) * (position.entryPrice || 0);
     
@@ -86,17 +105,10 @@ export function checkIndividualPositionRules(
     }
 
     // 如果全局止盈平仓主目录已显式关闭，或单币止盈托管显式未开启，则跳过
-    const isGlobalProfitEnabled = settings.profit?.enabled !== false;
-    const isProfitEnabled = profitSettings?.enabled !== false;
     if (!isGlobalProfitEnabled || !isProfitEnabled) return false;
 
     // --- 核心优化：确保“常规、趋势、智能、AI”完全并联运行，只要处于开启状态，达到任意一个条件立即平仓 ---
-    const oEnabledMap = profitSettings.oEnabledMap || {};
-
     // 1. 常规止盈检测 (必须且仅当【常规】标题旁边的总开关开启时运行)
-    const conventionalCfg = profitSettings.conventional || settings.profit.conventional;
-    const isConventionalActive = !!oEnabledMap['CONVENTIONAL'];
-
     if (isConventionalActive && conventionalCfg) {
         if (checkConventionalProfit(position, conventionalCfg, closePosition)) return true;
     }

@@ -4,6 +4,7 @@ import { ProfitManagerProps } from './types';
 import { useProfitManager } from './useProfitManager';
 import { TrendingUp, TrendingDown, Anchor, Globe, Zap, Cpu, Database, Play, History } from 'lucide-react';
 import { ConventionalMode } from './components/ConventionalMode';
+import { notifyVariableTrailingToggled } from '../../services/rules/profit/conventional';
 import { AtrTrendMode } from './components/AtrTrendMode';
 import { SmartMode } from './components/SmartMode';
 import { GlobalMode } from './components/GlobalMode';
@@ -23,7 +24,7 @@ export const ProfitManagerModule: React.FC<ProfitManagerProps> = (props) => {
                         <TrendingUp size={14} className="text-emerald-400"/>
                         <span className="text-xs font-bold text-emerald-400">盈利平仓主目录</span>
                     </div>
-                    <div onClick={() => onChange('enabled', !settings.enabled)} className={`w-8 h-4 rounded-full p-0.5 transition-colors cursor-pointer ${settings.enabled ? 'bg-emerald-600' : 'bg-slate-700'}`}>
+                    <div onClick={() => { const nextVal = !settings.enabled; notifyVariableTrailingToggled(nextVal); onChange('enabled', nextVal); }} className={`w-8 h-4 rounded-full p-0.5 transition-colors cursor-pointer ${settings.enabled ? 'bg-emerald-600' : 'bg-slate-700'}`}>
                         <div className={`w-3 h-3 bg-white rounded-full shadow transition-transform ${settings.enabled ? 'translate-x-4' : 'translate-x-0'}`}/>
                     </div>
                 </div>
@@ -45,7 +46,13 @@ export const ProfitManagerModule: React.FC<ProfitManagerProps> = (props) => {
                                             {labels[mode]}
                                         </button>
                                         <button
-                                            onClick={(e) => { e.stopPropagation(); toggleOForMode(mode); }}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                if (mode === 'CONVENTIONAL') {
+                                                    notifyVariableTrailingToggled(!isOEnabled);
+                                                }
+                                                toggleOForMode(mode);
+                                            }}
                                             className={`w-8 h-full flex items-center justify-center border-l transition-colors hover:bg-slate-800/50 ${
                                                 isActive ? 'border-emerald-500/20' : 'border-slate-700'
                                             }`}

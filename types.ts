@@ -21,6 +21,8 @@ export interface AccountData {
     maintenanceMargin: number;
     marginRatio: number;
     binanceRealBalance?: number;
+    okxRealBalance?: number;
+    okxAvailableBalance?: number;
     unrealizedPnL?: number;
 }
 
@@ -44,6 +46,12 @@ export interface Position {
     maxPnLPercentAfterAmputationTrigger?: number;
     lastLoggedPeakPercent?: number;
     maxPnLPercent?: number;
+    variableTrailingWasEnabled?: boolean;
+    variableTrailingActivated?: boolean;
+    variableTrailingMaxPnl?: number;
+    variableTrailingEnabledAt?: number;
+    variableTrailingActivatedAt?: number;
+    variableTrailingEntryPrice?: number;
     isHedged?: boolean;
     isHedge?: boolean;
     lastHedgeClosedAt?: number;
@@ -121,6 +129,7 @@ export interface Position {
     dcaExtremeTime?: number; // ⏰ 智能补仓极值价格发生的时间戳 (精确到毫秒)
     lastDcaExtremePrice?: number; // 🔒 上次补仓生效时的历史极点 (用于二次/多次补仓核验 D < B 突破规则)
     dcaRecords?: DcaRecord[]; // 📜 智能补仓历史记录与信号详情
+    exchange?: 'BINANCE' | 'OKX'; // 🌐 持仓所属目标交易所（用于多交易所路由防爆仓）
 }
 
 export interface DcaRecord {
@@ -470,6 +479,11 @@ export interface SystemSettings {
     autoSyncIntervalMinutes?: number;
     syncHistoryLookbackHours?: number;
     defaultLeverage?: number;
+    activeExchange?: 'BINANCE' | 'OKX';
+    okxApiKey?: string;
+    okxApiSecret?: string;
+    okxPassphrase?: string;
+    okxSimulated?: boolean;
 }
 
 export interface ScannerSettings {

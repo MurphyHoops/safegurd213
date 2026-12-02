@@ -135,7 +135,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
         breakevenTakeProfitPercent: 0.5,
         dynamicHedgeShiftEnabled: true
     },
-    system: { binanceApiKey: '', binanceApiSecret: '', directMode: true, realTrading: false, symbolBlacklist: ['XMR', 'LIT'], voiceBroadcast: true, enableAutoTransfer: false, autoTransferThreshold: 1000, autoTransferAmount: 200, autoSyncEnabled: true, autoSyncIntervalMinutes: 60, syncHistoryLookbackHours: 1 },
+    system: { binanceApiKey: '', binanceApiSecret: '', directMode: true, realTrading: false, symbolBlacklist: ['XMR', 'LIT'], voiceBroadcast: true, enableAutoTransfer: false, autoTransferThreshold: 1000, autoTransferAmount: 200, autoSyncEnabled: true, autoSyncIntervalMinutes: 60, syncHistoryLookbackHours: 1, activeExchange: 'BINANCE', okxApiKey: '', okxApiSecret: '', okxPassphrase: '', okxSimulated: false },
     scanner: {
         minVolume: 1, 
         maxVolume: 0,

@@ -10,7 +10,9 @@ import { formatPrice, normalizeSymbol, formatToBinanceSymbol } from '../services
 import { KLineSynthesizer } from '../services/klineSynthesizer';
 import { binanceKlineWs, WsKlineUpdate } from '../services/binanceKlineWs';
 import { klineDailyStore } from '../services/klineDailyStore';
-import { klineMultiTfStore } from '../services/klineMultiTfStore';
+import { klineMultiTfStore, timeframeToMs } from '../services/klineMultiTfStore';
+import { positionKlineStore } from '../services/positionKlineStore';
+import { priceRegistry } from '../services/priceRegistry';
 import { BinanceTradingViewChart } from './BinanceTradingViewChart';
 import { LightweightKlineChart } from './LightweightKlineChart';
 
@@ -87,6 +89,7 @@ interface Props {
   symbolIndex?: number;
   onSymbolChange?: (symbol: string, tf?: string) => void;
   executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
+  onEmaSnapshot?: (snapshot: { symbol: string; timeframe: string; ema10: number | null; ema20: number | null; ema30: number | null; ema40: number | null; close: number; time: number } | null) => void;
 }
 
 interface KlineData {
@@ -435,7 +438,8 @@ const KlineChartModal: React.FC<Props> = ({
   currentIndexLabel, 
   onPrev, 
   onNext,
-  executeTradeSafe
+  executeTradeSafe,
+  onEmaSnapshot
 }) => {
   const backtest = useOptionalBacktest();
   const [isQuickOpening, setIsQuickOpening] = useState(false);
@@ -1432,6 +1436,9 @@ const KlineChartModal: React.FC<Props> = ({
       const volumes = fullData.map(k => k.volume);
       const timestamps = fullData.map(k => k.time);
 
+      const maxScanLag = (source === 'list2' || source === 'list2_prewait')
+          ? Math.max(list2Config.lookbackBars ?? 5, list2Config.newModeRetention ?? 9)
+          : (list2Config.lookbackBars ?? 5);
       const results = analyzeList2Crossing(
           symbol, 
           timeframe, 
@@ -1442,7 +1449,7 @@ const KlineChartModal: React.FC<Props> = ({
           volumes, 
           timestamps, 
           list2Config,
-          list2Config.lookbackBars ?? 5
+          maxScanLag
       );
       
       const allSignals: Signal[] = [];
@@ -1536,25 +1543,28 @@ const KlineChartModal: React.FC<Props> = ({
                       const chartReqCandle = list2Config?.requireCandleCross !== undefined ? list2Config.requireCandleCross : (list2Config?.requireCrossing ?? true);
                       const chartLogic = list2Config?.crossingDivergenceLogic || 'AND';
                       const chartNeedStrictAlign = chartReqAlign ? (chartLogic !== 'OR' || !chartReqMa) : (!chartReqCandle && !chartReqMa);
+                      const isPureCandleCrossChart = chartReqCandle && !chartReqMa && !chartReqAlign;
 
-                      // 🔒 铁律门禁：信号K线必须满足 EMA10 立于 EMA20/30/40 三线最外侧；仅当要求均线发散时额外校验 20>30>40 / 20<30<40
+                      // 🔒 铁律门禁：仅当要求均线穿越或均线发散时，校验信号K线 EMA10 立于 EMA20/30/40 三线最外侧；纯K线穿越不强制要求当根EMA10已处于最外侧
                       if (sType === 'LONG') {
-                          if (!(val10 > val20 && val10 > val30 && val10 > val40)) return;
+                          if (!isPureCandleCrossChart && !(val10 > val20 && val10 > val30 && val10 > val40)) return;
                           if (chartNeedStrictAlign && !(val20 > val30 && val30 > val40)) return;
                       } else {
-                          if (!(val10 < val20 && val10 < val30 && val10 < val40)) return;
+                          if (!isPureCandleCrossChart && !(val10 < val20 && val10 < val30 && val10 < val40)) return;
                           if (chartNeedStrictAlign && !(val20 < val30 && val30 < val40)) return;
                       }
-                      for (let f = sIdx + 1; f < fullData.length; f++) {
-                          const f10 = e10Arr[f - 9];
-                          const f20 = e20Arr[f - 19];
-                          const f30 = e30Arr[f - 29];
-                          const f40 = e40Arr[f - 39];
-                          if (sType === 'LONG' && f10 !== undefined && ((f20 !== undefined && f10 <= f20) || (f30 !== undefined && f10 <= f30) || (f40 !== undefined && f10 <= f40))) {
-                              return;
-                          }
-                          if (sType === 'SHORT' && f10 !== undefined && ((f20 !== undefined && f10 >= f20) || (f30 !== undefined && f10 >= f30) || (f40 !== undefined && f10 >= f40))) {
-                              return;
+                      if (!isPureCandleCrossChart) {
+                          for (let f = sIdx + 1; f <= fullData.length - 2; f++) {
+                              const f10 = e10Arr[f - 9];
+                              const f20 = e20Arr[f - 19];
+                              const f30 = e30Arr[f - 29];
+                              const f40 = e40Arr[f - 39];
+                              if (sType === 'LONG' && f10 !== undefined && ((f20 !== undefined && f10 <= f20) || (f30 !== undefined && f10 <= f30) || (f40 !== undefined && f10 <= f40))) {
+                                  return;
+                              }
+                              if (sType === 'SHORT' && f10 !== undefined && ((f20 !== undefined && f10 >= f20) || (f30 !== undefined && f10 >= f30) || (f40 !== undefined && f10 >= f40))) {
+                                  return;
+                              }
                           }
                       }
                   } else if (sIdx >= 30) {
@@ -1652,11 +1662,13 @@ const KlineChartModal: React.FC<Props> = ({
         const cleanSym = formatToBinanceSymbol(cleanRawSym) || (cleanRawSym.endsWith('USDT') ? cleanRawSym : `${cleanRawSym}USDT`);
         const safeSymbol = cleanSym.trim();
 
-        // 🚀 0ms 瞬间秒开直调本地缓存通道 (Zero-Latency In-Memory Fast-Path)
-        let cachedLocalKlines: any[] | null = klineMultiTfStore.getKlinesSync(safeSymbol, timeframe, 20) ||
+        // 🚀 0ms 瞬间秒开直调本地缓存通道 (优先直读持仓独立 300 根 K 线库 -> 多周期内存 -> 日K/初筛库)
+        let cachedLocalKlines: any[] | null = positionKlineStore.getKlinesSync(safeSymbol, timeframe, 20) ||
+                                              klineMultiTfStore.getKlinesSync(safeSymbol, timeframe, 20) ||
                                               klineDailyStore.getShortlistKlineSync(safeSymbol, timeframe, 20);
         if (!cachedLocalKlines && timeframe === '10m') {
-            const cached5m = klineMultiTfStore.getKlinesSync(safeSymbol, '5m', 40) ||
+            const cached5m = positionKlineStore.getKlinesSync(safeSymbol, '5m', 40) ||
+                             klineMultiTfStore.getKlinesSync(safeSymbol, '5m', 40) ||
                              klineDailyStore.getShortlistKlineSync(safeSymbol, '5m', 40);
             if (cached5m && cached5m.length >= 40) {
                 const synth = KLineSynthesizer.synthesize(cached5m, 10);
@@ -1670,6 +1682,7 @@ const KlineChartModal: React.FC<Props> = ({
         }
 
         let hasLoadedFromLocal = false;
+        let skipRestFetch = false;
         if (cachedLocalKlines && Array.isArray(cachedLocalKlines) && cachedLocalKlines.length >= 20) {
             const localMapped: KlineData[] = cachedLocalKlines
                 .filter((k: any) => k && (k.time !== undefined || k[0] !== undefined))
@@ -1685,6 +1698,24 @@ const KlineChartModal: React.FC<Props> = ({
                         volume: parseFloat(k.volume || k[5]) || 0
                     };
                 });
+
+            // 叠加 Ticker 最新广播价到最新一根未收盘 K 线
+            const liveTickerPrice = priceRegistry.getPrice(safeSymbol);
+            const tfMs = timeframeToMs(timeframe);
+            if (liveTickerPrice && liveTickerPrice > 0 && localMapped.length > 0 && tfMs > 0) {
+                const lastIdx = localMapped.length - 1;
+                const lastBar = localMapped[lastIdx];
+                const curBucket = Math.floor(Date.now() / tfMs) * tfMs;
+                if (lastBar.time === curBucket) {
+                    localMapped[lastIdx] = {
+                        ...lastBar,
+                        high: Math.max(lastBar.high, liveTickerPrice),
+                        low: Math.min(lastBar.low, liveTickerPrice),
+                        close: liveTickerPrice
+                    };
+                }
+            }
+
             const closes = localMapped.map(k => k.close);
             const emas = {
                 10: calculateEMA(closes, 10),
@@ -1706,7 +1737,21 @@ const KlineChartModal: React.FC<Props> = ({
                 setVisibleCount(defaultVisible);
                 setStartIndex(Math.max(0, localMapped.length - defaultVisible));
                 setIsAutoScroll(true);
+
+                // 若持仓独立库已预存足量 (>=280根) 且时间新鲜，直接跳过冗余 REST 请求
+                if (retryCount === 0 && localMapped.length >= 280 && tfMs > 0) {
+                    const lastTime = localMapped[localMapped.length - 1].time;
+                    const curBucket = Math.floor(Date.now() / tfMs) * tfMs;
+                    const isFresh = (curBucket - lastTime) <= tfMs * 2;
+                    if (isFresh && (positionKlineStore.isSymbolTfProtected(safeSymbol, timeframe) || binanceKlineWs.isProtectedStream(safeSymbol, timeframe))) {
+                        skipRestFetch = true;
+                    }
+                }
             }
+        }
+
+        if (skipRestFetch) {
+            return;
         }
 
         if (isInitialLoad && !hasLoadedFromLocal) {
@@ -1854,9 +1899,51 @@ const KlineChartModal: React.FC<Props> = ({
       }
     });
 
+    let lastTickerApplyAt = 0;
+    const normSym = normalizeSymbol(safeSymbol).toUpperCase();
+    const unsubscribeTicker = priceRegistry.registerListener(() => {
+      const now = Date.now();
+      if (now - lastTickerApplyAt < 200) return;
+      const livePrice = priceRegistry.getPrice(normSym) ?? priceRegistry.getPrice(safeSymbol);
+      const tfMs = timeframeToMs(timeframe);
+      if (!livePrice || livePrice <= 0 || tfMs <= 0) return;
+      lastTickerApplyAt = now;
+
+      setFullData((prev) => {
+        if (!prev || prev.length === 0) return prev;
+        const lastIdx = prev.length - 1;
+        const last = prev[lastIdx];
+        const curBucket = Math.floor(now / tfMs) * tfMs;
+        if (last.time !== curBucket) return prev;
+        if (last.close === livePrice && livePrice <= last.high && livePrice >= last.low) {
+          return prev;
+        }
+        const updatedCandle: KlineData = {
+          ...last,
+          high: Math.max(last.high, livePrice),
+          low: Math.min(last.low, livePrice),
+          close: livePrice,
+        };
+        const updatedList = [...prev.slice(0, lastIdx), updatedCandle];
+        const closes = updatedList.map((k) => k.close);
+        setEmaData({
+          10: calculateEMA(closes, 10),
+          20: calculateEMA(closes, 20),
+          30: calculateEMA(closes, 30),
+          40: calculateEMA(closes, 40),
+          80: calculateEMA(closes, 80),
+        });
+        return updatedList;
+      });
+    });
+
     return () => {
       unsubscribe();
-      binanceKlineWs.unsubscribe(safeSymbol, timeframe);
+      unsubscribeTicker();
+      // 活跃持仓受保护周期由 positionKlineStore 长驻守护，关闭弹窗不触发退订
+      if (!binanceKlineWs.isProtectedStream(safeSymbol, timeframe)) {
+        binanceKlineWs.unsubscribe(safeSymbol, timeframe);
+      }
     };
   }, [symbol, timeframe, backtest]);
 
@@ -1901,6 +1988,36 @@ const KlineChartModal: React.FC<Props> = ({
           divergenceStatus
       };
   }, [fullData, emaData, hoverIndex]);
+
+  const onEmaSnapshotRef = useRef(onEmaSnapshot);
+  onEmaSnapshotRef.current = onEmaSnapshot;
+
+  useEffect(() => {
+      if (!onEmaSnapshotRef.current) return;
+      if (fullData.length === 0) {
+          onEmaSnapshotRef.current(null);
+          return;
+      }
+      const lastIdx = fullData.length - 1;
+      const lastKline = fullData[lastIdx];
+      const getLatestEma = (period: number): number | null => {
+          const arr = emaData[period];
+          if (!arr) return null;
+          const offsetIdx = lastIdx - (period - 1);
+          const val = (offsetIdx >= 0 && offsetIdx < arr.length) ? arr[offsetIdx] : null;
+          return typeof val === 'number' && Number.isFinite(val) ? val : null;
+      };
+      onEmaSnapshotRef.current({
+          symbol,
+          timeframe,
+          ema10: getLatestEma(10),
+          ema20: getLatestEma(20),
+          ema30: getLatestEma(30),
+          ema40: getLatestEma(40),
+          close: Number(lastKline?.close || 0),
+          time: Number(lastKline?.time || 0)
+      });
+  }, [symbol, timeframe, fullData, emaData]);
 
   // Mouse Handlers
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -2330,15 +2447,39 @@ const KlineChartModal: React.FC<Props> = ({
               });
           }
       } else {
-          let focalTime: number | null = entryTime || appearedTime || highlightTime || null;
+          const explicitDir = (propDirection || propSide || '').toUpperCase();
+          const hasExplicitDir = explicitDir === 'LONG' || explicitDir === 'BUY' || explicitDir === '多' || explicitDir === 'SHORT' || explicitDir === 'SELL' || explicitDir === '空';
+          const targetSigType: 'LONG' | 'SHORT' = (explicitDir === 'SHORT' || explicitDir === 'SELL' || explicitDir === '空') ? 'SHORT' : 'LONG';
+          const isNativeTf = !initialTimeframe || timeframe === initialTimeframe;
+
+          let focalTime: number | null = entryTime || appearedTime || (isNativeTf ? highlightTime : null) || null;
           focalIdx = focalTime ? getCandleIdxFast(focalTime, fullData) : -1;
 
           if (focalIdx === -1 && signalsToShow.length > 0) {
-              const latest = signalsToShow[signalsToShow.length - 1];
+              const dirMatched = (hasExplicitDir && isNativeTf)
+                  ? signalsToShow.filter(s => s.type === targetSigType)
+                  : [];
+              const pool = dirMatched.length > 0 ? dirMatched : signalsToShow;
+              const latest = pool[pool.length - 1];
               focalIdx = latest.signalIdx ?? getCandleIdxFast(latest.time, fullData);
           }
           if (focalIdx === -1 && (showAuditLines || source === 'list4' || propList4Config) && fullData.length > 0) {
               focalIdx = fullData.length - 1;
+          }
+
+          // 确保在原生周期且明确传入方向 (如列表2点击“空”信号进入) 时，focalIdx 对应的信号K线标记必然存在且方向严格一致
+          if (focalIdx !== -1 && focalIdx < fullData.length && hasExplicitDir && isNativeTf) {
+              const existingAtFocal = signalsToShow.find(s => s.signalIdx === focalIdx);
+              if (!existingAtFocal) {
+                  const fd = fullData[focalIdx];
+                  signalsToShow.push({
+                      time: fd.time,
+                      type: targetSigType,
+                      signalIdx: focalIdx
+                  });
+              } else if (existingAtFocal.type !== targetSigType) {
+                  existingAtFocal.type = targetSigType;
+              }
           }
       }
 

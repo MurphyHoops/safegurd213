@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { Play, Pause, RotateCw, Globe, Copy, Check, RefreshCw, Activity, AlertTriangle, ShieldCheck, BarChart2 } from 'lucide-react';
 import { binanceWs } from '../../../services/binanceWs';
+import { priceRegistry } from '../../../services/priceRegistry';
 import { audioService } from '../../../services/audioService';
 import { NetworkWidget } from '../../../components/NetworkWidget';
 import { AppSettings } from '../../../types';
+import { ScoutLauncherButton, CopySignalModal } from '../../../src/copySignal/CopySignalPanel';
 
 interface Props {
     networkStatus: 'healthy' | 'delayed' | 'disconnected' | 'unknown';
@@ -13,17 +15,33 @@ interface Props {
     onToggleSimulation: () => void;
     settings?: AppSettings;
     onOpenScanner?: () => void;
+    onUpdateSettings?: (section: keyof AppSettings, key: string, value: any) => void;
 }
 
 export const GlobalActionsPanel: React.FC<Props> = ({
-    networkStatus, isOnline, realPricesCount, isSimulating, onToggleSimulation, settings, onOpenScanner
+    networkStatus, isOnline, realPricesCount, isSimulating, onToggleSimulation, settings, onOpenScanner, onUpdateSettings
 }) => {
     const [serverIp, setServerIp] = useState<string>('');
     const [isFetchingIp, setIsFetchingIp] = useState<boolean>(false);
     const [copiedIp, setCopiedIp] = useState<boolean>(false);
+    const [scoutModalOpen, setScoutModalOpen] = useState<boolean>(false);
 
     const isNetworkError = !isOnline || networkStatus === 'disconnected';
     const isRealTrading = settings?.system?.realTrading;
+    const activeExchange = settings?.system?.activeExchange || 'BINANCE';
+    const isOkxActive = activeExchange === 'OKX';
+    const isOkxSimulated = !!settings?.system?.okxSimulated;
+
+    const handleToggleActiveExchange = () => {
+        const nextExchange: 'BINANCE' | 'OKX' = isOkxActive ? 'BINANCE' : 'OKX';
+        onUpdateSettings?.('system', 'activeExchange', nextExchange);
+        audioService.speak(
+            nextExchange === 'OKX'
+                ? (isOkxSimulated ? '主交易平台已切换为欧易模拟盘' : '主交易平台已切换为欧易')
+                : '主交易平台已切换为币安',
+            true
+        );
+    };
 
     const fetchServerIp = async () => {
         setIsFetchingIp(true);
@@ -66,9 +84,9 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                     ? 'border-emerald-500/30 shadow-[0_0_10px_rgba(16,185,129,0.05)]' 
                     : 'border-slate-800'
         }`}>
-            {/* Top Bar: Title + IP Badge & Refresh + Network Widget */}
+            {/* Top Bar: Title + LIVE/SIM + Global Exchange Switcher + IP Badge + Network Widget */}
             <div className="flex items-center justify-between gap-1 px-0.5">
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
                     <span className="text-[9px] text-slate-400 font-black uppercase tracking-wider">
                         {isRealTrading ? '实盘控制台' : isNetworkError ? '网络故障警报' : '核心控制台'}
                     </span>
@@ -86,6 +104,23 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                             SIM
                         </span>
                     )}
+                    <button
+                        type="button"
+                        onClick={handleToggleActiveExchange}
+                        title="点击一键切换全局主交易平台（币安 Binance ↔ 欧易 OKX）"
+                        className={`px-1.5 py-0.5 rounded-full text-[8.5px] font-black border transition-all cursor-pointer active:scale-95 flex items-center gap-1 shrink-0 ${
+                            isOkxActive
+                                ? 'bg-slate-900 hover:bg-slate-800 border-sky-500/50 text-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.15)]'
+                                : 'bg-amber-950/50 hover:bg-amber-900/60 border-amber-500/50 text-amber-300 shadow-[0_0_8px_rgba(245,158,11,0.12)]'
+                        }`}
+                    >
+                        <span>{isOkxActive ? '⚫' : '🟡'}</span>
+                        <span>
+                            {isOkxActive
+                                ? (isOkxSimulated ? '欧易 OKX · 模拟盘' : '欧易 OKX')
+                                : '币安 Binance'}
+                        </span>
+                    </button>
                 </div>
 
                 {/* Right Side: IP Pill + Network Status */}
@@ -132,18 +167,29 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                 </div>
             </div>
 
-            {/* Bottom Bar: 左右并排紧凑布局 (方案 A: 左侧扫描器 + 右侧快捷控制) */}
+            {/* Bottom Bar: 左右并排紧凑布局 (方案 A: 左侧50%/50%双按钮 [打开智能扫描器 + 侦察兵获取运行] + 右侧快捷控制) */}
             <div className="flex-1 flex gap-1.5 min-h-0 items-center">
-                {/* 左侧：打开智能扫描器 (主功能入口) */}
-                <button 
-                    type="button"
-                    onClick={onOpenScanner}
-                    className="flex-1 h-full min-w-0 bg-gradient-to-r from-cyan-950/70 via-cyan-900/40 to-blue-950/70 hover:from-cyan-900/90 hover:via-cyan-800/50 hover:to-blue-900/90 border border-cyan-500/40 hover:border-cyan-400 text-cyan-300 hover:text-white rounded py-1 px-2 text-[9px] font-black flex items-center justify-center gap-1.5 transition-all shadow-sm active:scale-98 group cursor-pointer"
-                    title="打开智能市场多维扫描器 (快捷入池与行情监控)"
-                >
-                    <BarChart2 size={13} className="text-cyan-400 group-hover:scale-110 transition-transform shrink-0" />
-                    <span className="truncate tracking-wide">打开智能扫描器</span>
-                </button>
+                <div className="flex-1 grid grid-cols-2 gap-1.5 h-full min-w-0">
+                    {/* 左半边：原打开智能扫描器按钮（原封不动保留） */}
+                    <button 
+                        type="button"
+                        onClick={onOpenScanner}
+                        className="w-full h-full min-w-0 bg-gradient-to-r from-cyan-950/70 via-cyan-900/40 to-blue-950/70 hover:from-cyan-900/90 hover:via-cyan-800/50 hover:to-blue-900/90 border border-cyan-500/40 hover:border-cyan-400 text-cyan-300 hover:text-white rounded py-1 px-2 text-[9px] font-black flex items-center justify-center gap-1.5 transition-all shadow-sm active:scale-98 group cursor-pointer"
+                        title="打开智能市场多维扫描器 (快捷入池与行情监控)"
+                    >
+                        <BarChart2 size={13} className="text-cyan-400 group-hover:scale-110 transition-transform shrink-0" />
+                        <span className="truncate tracking-wide">打开智能扫描器</span>
+                    </button>
+                    {/* 右半边：新增侦察兵获取运行按钮 */}
+                    <ScoutLauncherButton onClick={() => setScoutModalOpen(true)} />
+                </div>
+                <CopySignalModal
+                    open={scoutModalOpen}
+                    onClose={() => setScoutModalOpen(false)}
+                    getMarkPrice={(symbol) => priceRegistry.getPrice(symbol)}
+                    systemSettings={settings?.system}
+                    onUpdateSystemSetting={(key, value) => onUpdateSettings?.('system', key, value)}
+                />
 
                 {/* 右侧：紧凑控制区 (抓取/重连 + 模拟/实盘状态) */}
                 {isNetworkError ? (

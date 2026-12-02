@@ -5,10 +5,12 @@
 import React, { useMemo } from 'react';
 import { ProfitSettings, VariableTrailingTier } from '../../../types';
 import { Plus, Trash2, Shield, Sparkles } from 'lucide-react';
+import { notifyVariableTrailingToggled } from '../../../services/rules/profit/conventional';
 
 interface Props {
     settings: ProfitSettings;
     updateNested: (subsection: string, key: string, value: any) => void;
+    symbol?: string;
 }
 
 const DEFAULT_VARIABLE_TIERS: VariableTrailingTier[] = [
@@ -25,7 +27,7 @@ const DEFAULT_VARIABLE_TIERS: VariableTrailingTier[] = [
     { minProfit: 900, maxProfit: 3000, retentionPercent: 75 }
 ];
 
-export const ConventionalMode: React.FC<Props> = ({ settings, updateNested }) => {
+export const ConventionalMode: React.FC<Props> = ({ settings, updateNested, symbol }) => {
     const config = settings.conventional;
     const rawVariableTiers = config.variableTrailingTiers;
     
@@ -134,7 +136,11 @@ export const ConventionalMode: React.FC<Props> = ({ settings, updateNested }) =>
                 <input 
                     type="checkbox" 
                     checked={config.trailingEnabled ?? false} 
-                    onChange={(e) => updateNested('conventional', 'trailingEnabled', e.target.checked)}
+                    onChange={(e) => {
+                        const nextChecked = e.target.checked;
+                        notifyVariableTrailingToggled(nextChecked, symbol);
+                        updateNested('conventional', 'trailingEnabled', nextChecked);
+                    }}
                     className="accent-emerald-500 h-4 w-4 cursor-pointer rounded bg-slate-800 border-slate-700"
                 />
             </div>

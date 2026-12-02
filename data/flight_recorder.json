@@ -1,352 +1,352 @@
 [
   {
-    "id": "fa_mwk26j1l_y6hf",
-    "timestamp": 1794881632233,
-    "timeStr": "10:13:52",
+    "id": "fa_mx5poe2v_dp74",
+    "timestamp": 1796190886471,
+    "timeStr": "13:54:46",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_mwk26nar_y9g0",
-    "timestamp": 1794881637747,
-    "timeStr": "10:13:57",
+    "id": "fa_mx5poj5v_h8lq",
+    "timestamp": 1796190893059,
+    "timeStr": "13:54:53",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":2,\"tradeLogCount\":200}"
+    "details": "{\"key\":\"SCANNER_LIST4_RESULTS_strat-1\",\"sizeKB\":906}"
   },
   {
-    "id": "fa_mwk26v5s_p90w",
-    "timestamp": 1794881647936,
-    "timeStr": "10:14:07",
+    "id": "fa_mx5poma3_dj0p",
+    "timestamp": 1796190897099,
+    "timeStr": "13:54:57",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":2,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwk26xnj_ghoz",
-    "timestamp": 1794881651167,
-    "timeStr": "10:14:11",
+    "id": "fa_mx5poyvw_ks1h",
+    "timestamp": 1796190913436,
+    "timeStr": "13:55:13",
     "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"XPLUSDT\",\"tf\":\"2h\"}"
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"IREN/USDT\",\"tf\":\"10m\"}"
   },
   {
-    "id": "fa_mwk2767d_06xk",
-    "timestamp": 1794881662249,
-    "timeStr": "10:14:22",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
-  },
-  {
-    "id": "fa_mwk27cow_nbvy",
-    "timestamp": 1794881670656,
-    "timeStr": "10:14:30",
-    "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST4_RESULTS_strat-1\",\"sizeKB\":103}"
-  },
-  {
-    "id": "fa_mwk27ibl_gsqn",
-    "timestamp": 1794881677953,
-    "timeStr": "10:14:37",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":2,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_mwk27kt2_syxa",
-    "timestamp": 1794881681174,
-    "timeStr": "10:14:41",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"USARUSDT\",\"tf\":\"1h\"}"
-  },
-  {
-    "id": "fa_mwk27tdg_5g9j",
-    "timestamp": 1794881692276,
-    "timeStr": "10:14:52",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
-  },
-  {
-    "id": "fa_mwk28zfx_2ler",
-    "timestamp": 1794881746797,
-    "timeStr": "10:15:46",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"volume_pool_24h_sync\"}"
-  },
-  {
-    "id": "fa_mwk28zqf_d2hz",
-    "timestamp": 1794881747175,
-    "timeStr": "10:15:47",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwk290eh_cxxb",
-    "timestamp": 1794881748041,
-    "timeStr": "10:15:48",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"App:fetchRealState\",\"force\":true}"
-  },
-  {
-    "id": "fa_mwk291a4_gybv",
-    "timestamp": 1794881749180,
-    "timeStr": "10:15:49",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"SPACEUSDT\",\"tf\":\"4h\"}"
-  },
-  {
-    "id": "fa_mwk2925m_4b4k",
-    "timestamp": 1794881750314,
-    "timeStr": "10:15:50",
-    "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_MAJOR_TREND_LIMITS_strat-1\",\"sizeKB\":27}"
-  },
-  {
-    "id": "fa_mwk29mpz_4hal",
-    "timestamp": 1794881776967,
-    "timeStr": "10:16:16",
+    "id": "fa_mx5pp6g7_nfy5",
+    "timestamp": 1796190923239,
+    "timeStr": "13:55:23",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"major_trend_discovery\",\"strategyId\":\"strat-1\",\"isManual\":false}"
   },
   {
-    "id": "fa_mwk29nlk_emy4",
-    "timestamp": 1794881778104,
-    "timeStr": "10:16:18",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":2,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_mwk29ojs_0x04",
-    "timestamp": 1794881779336,
-    "timeStr": "10:16:19",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"HEIUSDT\",\"tf\":\"5m\"}"
-  },
-  {
-    "id": "fa_mwk29q04_j72w",
-    "timestamp": 1794881781220,
-    "timeStr": "10:16:21",
+    "id": "fa_mx5pp706_rpry",
+    "timestamp": 1796190923958,
+    "timeStr": "13:55:23",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST2_CAPTURED_SIGNALS_strat-1\",\"sizeKB\":17}"
+    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":63}"
   },
   {
-    "id": "fa_mwk2aavi_jpxp",
-    "timestamp": 1794881808270,
-    "timeStr": "10:16:48",
+    "id": "fa_mx5pp9rx_q991",
+    "timestamp": 1796190927549,
+    "timeStr": "13:55:27",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":2,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwk2abxj_4ff6",
-    "timestamp": 1794881809639,
-    "timeStr": "10:16:49",
+    "id": "fa_mx5ppmrj_tvyy",
+    "timestamp": 1796190944383,
+    "timeStr": "13:55:44",
     "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"USARUSDT\",\"tf\":\"5m\"}"
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"SNDK/USDT\",\"tf\":\"10m\"}"
   },
   {
-    "id": "fa_mwk2ae42_h3o7",
-    "timestamp": 1794881812466,
-    "timeStr": "10:16:52",
+    "id": "fa_mx5ppukm_9nej",
+    "timestamp": 1796190954502,
+    "timeStr": "13:55:54",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":2,\"tradeLogCount\":200}"
+    "details": "{\"key\":\"SCANNER_LIST4_RESULTS_strat-1\",\"sizeKB\":901}"
   },
   {
-    "id": "fa_mwk2ahmi_41b3",
-    "timestamp": 1794881817018,
-    "timeStr": "10:16:57",
+    "id": "fa_mx5ppvur_voua",
+    "timestamp": 1796190956163,
+    "timeStr": "13:55:56",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_mwk2ay8f_5u54",
-    "timestamp": 1794881838543,
-    "timeStr": "10:17:18",
+    "id": "fa_mx5ppwxo_ehhi",
+    "timestamp": 1796190957564,
+    "timeStr": "13:55:57",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":2,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwk2azjz_pcnt",
-    "timestamp": 1794881840255,
-    "timeStr": "10:17:20",
+    "id": "fa_mx5pqa90_4c9d",
+    "timestamp": 1796190974820,
+    "timeStr": "13:56:14",
     "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"HEIUSDT\",\"tf\":\"1h\"}"
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"RE/USDT\",\"tf\":\"10m\"}"
   },
   {
-    "id": "fa_mwk2b19t_w8ch",
-    "timestamp": 1794881842481,
-    "timeStr": "10:17:22",
+    "id": "fa_mx5pqi41_y5n9",
+    "timestamp": 1796190985009,
+    "timeStr": "13:56:25",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":2,\"tradeLogCount\":200}"
+    "details": "{\"key\":\"SCANNER_LIST4_RESULTS_strat-1\",\"sizeKB\":901}"
   },
   {
-    "id": "fa_mwk2b4ts_pg1w",
-    "timestamp": 1794881847088,
-    "timeStr": "10:17:27",
+    "id": "fa_mx5pqk7d_lojp",
+    "timestamp": 1796190987721,
+    "timeStr": "13:56:27",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5pqqow_8o1i",
+    "timestamp": 1796190996128,
+    "timeStr": "13:56:36",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_mwoz73it_9zuc",
-    "timestamp": 1795178950805,
-    "timeStr": "12:49:10 PM",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
+    "id": "fa_mx5pqxin_dsqg",
+    "timestamp": 1796191004975,
+    "timeStr": "13:56:44",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"DATAIP/USDT\",\"tf\":\"15m\"}"
   },
   {
-    "id": "fa_mwoz73m1_kgoo",
-    "timestamp": 1795178950921,
-    "timeStr": "12:49:10 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwoz743d_7q1q",
-    "timestamp": 1795178951545,
-    "timeStr": "12:49:11 PM",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":15,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_mwoz75ou_bv7a",
-    "timestamp": 1795178953614,
-    "timeStr": "12:49:13 PM",
+    "id": "fa_mx5pr5hd_ykf3",
+    "timestamp": 1796191015297,
+    "timeStr": "13:56:55",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST1_strat-1\",\"sizeKB\":84}"
+    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":62}"
   },
   {
-    "id": "fa_mwoz8l9e_k76j",
-    "timestamp": 1795179020450,
-    "timeStr": "12:50:20 PM",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
-  },
-  {
-    "id": "fa_mwoz8lbw_og01",
-    "timestamp": 1795179020540,
-    "timeStr": "12:50:20 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwoz8lwz_rkaa",
-    "timestamp": 1795179021299,
-    "timeStr": "12:50:21 PM",
+    "id": "fa_mx5pr7f1_vtxz",
+    "timestamp": 1796191017805,
+    "timeStr": "13:56:57",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":18,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwoz8nbj_52jt",
-    "timestamp": 1795179023119,
-    "timeStr": "12:50:23 PM",
+    "id": "fa_mx5prlq3_xvri",
+    "timestamp": 1796191036347,
+    "timeStr": "13:57:16",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"volume_pool_24h_sync\"}"
+  },
+  {
+    "id": "fa_mx5prmh8_xhas",
+    "timestamp": 1796191037324,
+    "timeStr": "13:57:17",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useMomentumAudit\",\"count\":25}"
+  },
+  {
+    "id": "fa_mx5prt82_m01d",
+    "timestamp": 1796191046066,
+    "timeStr": "13:57:26",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST1_strat-1\",\"sizeKB\":85}"
+    "details": "{\"key\":\"SAVIOR_LOGS\",\"sizeKB\":28}"
   },
   {
-    "id": "fa_mwozaud4_sww8",
-    "timestamp": 1795179125560,
-    "timeStr": "12:52:05 PM",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
-  },
-  {
-    "id": "fa_mwozauen_hf8i",
-    "timestamp": 1795179125615,
-    "timeStr": "12:52:05 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwozbjbw_o0fg",
-    "timestamp": 1795179157916,
-    "timeStr": "12:52:37 PM",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
-  },
-  {
-    "id": "fa_mwozbjd3_qdkp",
-    "timestamp": 1795179157959,
-    "timeStr": "12:52:37 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwozbjmy_t1wp",
-    "timestamp": 1795179158314,
-    "timeStr": "12:52:38 PM",
+    "id": "fa_mx5prust_230s",
+    "timestamp": 1796191048109,
+    "timeStr": "13:57:28",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":18,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwozbleb_amka",
-    "timestamp": 1795179160595,
-    "timeStr": "12:52:40 PM",
+    "id": "fa_mx5psahj_2x5x",
+    "timestamp": 1796191068439,
+    "timeStr": "13:57:48",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"NVDL/USDT\",\"tf\":\"4h\"}"
+  },
+  {
+    "id": "fa_mx5psgk7_wzip",
+    "timestamp": 1796191076311,
+    "timeStr": "13:57:56",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST1_strat-1\",\"sizeKB\":84}"
+    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":63}"
   },
   {
-    "id": "fa_mwozce6k_y075",
-    "timestamp": 1795179197900,
-    "timeStr": "12:53:17 PM",
+    "id": "fa_mx5psgk9_jkjj",
+    "timestamp": 1796191076313,
+    "timeStr": "13:57:56",
     "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_mwozce96_1jyh",
-    "timestamp": 1795179197994,
-    "timeStr": "12:53:17 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwozcwwd_nfoc",
-    "timestamp": 1795179222157,
-    "timeStr": "12:53:42 PM",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
-  },
-  {
-    "id": "fa_mwozcwyd_c0ou",
-    "timestamp": 1795179222229,
-    "timeStr": "12:53:42 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwozcxiz_fimq",
-    "timestamp": 1795179222971,
-    "timeStr": "12:53:42 PM",
+    "id": "fa_mx5pshym_93on",
+    "timestamp": 1796191078126,
+    "timeStr": "13:57:58",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":18,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_mwozd0y1_wwds",
-    "timestamp": 1795179227401,
-    "timeStr": "12:53:47 PM",
-    "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":18,\"tradeLogCount\":19}"
+    "id": "fa_mx5psy37_nw63",
+    "timestamp": 1796191099027,
+    "timeStr": "13:58:19",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"INTC/USDT\",\"tf\":\"10m\"}"
   },
   {
-    "id": "fa_mwozeaax_2w44",
-    "timestamp": 1795179286185,
-    "timeStr": "12:54:46 PM",
+    "id": "fa_mx5pt3wm_huid",
+    "timestamp": 1796191106566,
+    "timeStr": "13:58:26",
     "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":true}"
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_mwozeach_nqe4",
-    "timestamp": 1795179286241,
-    "timeStr": "12:54:46 PM",
-    "actionType": "BOOT_INIT",
-    "details": "主系统引导加载，黑匣子飞行记录仪已启动"
-  },
-  {
-    "id": "fa_mwozeasc_r529",
-    "timestamp": 1795179286812,
-    "timeStr": "12:54:46 PM",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":18,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_mwozeeen_a9cm",
-    "timestamp": 1795179291503,
-    "timeStr": "12:54:51 PM",
+    "id": "fa_mx5pt3yi_ym35",
+    "timestamp": 1796191106634,
+    "timeStr": "13:58:26",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":18,\"tradeLogCount\":19}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":9,\"tradeLogCount\":245}"
+  },
+  {
+    "id": "fa_mx5pt57q_m1si",
+    "timestamp": 1796191108262,
+    "timeStr": "13:58:28",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5ptll0_r18p",
+    "timestamp": 1796191129476,
+    "timeStr": "13:58:49",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"BLUR/USDT\",\"tf\":\"10m\"}"
+  },
+  {
+    "id": "fa_mx5ptshn_1o87",
+    "timestamp": 1796191138427,
+    "timeStr": "13:58:58",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5ptsxr_qhbo",
+    "timestamp": 1796191139007,
+    "timeStr": "13:58:59",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":63}"
+  },
+  {
+    "id": "fa_mx5ptyei_n92z",
+    "timestamp": 1796191146090,
+    "timeStr": "13:59:06",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_mx5pu91t_lug1",
+    "timestamp": 1796191159889,
+    "timeStr": "13:59:19",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"GRVT/USDT\",\"tf\":\"10m\"}"
+  },
+  {
+    "id": "fa_mx5pufp2_9gfj",
+    "timestamp": 1796191168502,
+    "timeStr": "13:59:28",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5puhrq_89qc",
+    "timestamp": 1796191171190,
+    "timeStr": "13:59:31",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"key\":\"SCANNER_LIST4_RESULTS_strat-1\",\"sizeKB\":901}"
+  },
+  {
+    "id": "fa_mx5pulsj_jq9o",
+    "timestamp": 1796191176403,
+    "timeStr": "13:59:36",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_mx5puy0s_9dxo",
+    "timestamp": 1796191192252,
+    "timeStr": "13:59:52",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useMomentumAudit\",\"count\":24}"
+  },
+  {
+    "id": "fa_mx5pv302_71fn",
+    "timestamp": 1796191198706,
+    "timeStr": "13:59:58",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5pv5au_pufu",
+    "timestamp": 1796191201686,
+    "timeStr": "14:00:01",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":9,\"tradeLogCount\":245}"
+  },
+  {
+    "id": "fa_mx5pvgbg_p4ls",
+    "timestamp": 1796191215964,
+    "timeStr": "14:00:15",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_mx5pvlnx_07qu",
+    "timestamp": 1796191222893,
+    "timeStr": "14:00:22",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useMomentumAudit\",\"count\":24}"
+  },
+  {
+    "id": "fa_mx5pvq77_rhrj",
+    "timestamp": 1796191228771,
+    "timeStr": "14:00:28",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5pvsuk_mgfa",
+    "timestamp": 1796191232204,
+    "timeStr": "14:00:32",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":60}"
+  },
+  {
+    "id": "fa_mx5pw3s8_jz54",
+    "timestamp": 1796191246376,
+    "timeStr": "14:00:46",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_mx5pw9st_kcxu",
+    "timestamp": 1796191254173,
+    "timeStr": "14:00:54",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useMomentumAudit\",\"count\":23}"
+  },
+  {
+    "id": "fa_mx5pwdiu_ajgq",
+    "timestamp": 1796191258998,
+    "timeStr": "14:00:58",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":9,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_mx5pwgmc_atel",
+    "timestamp": 1796191263012,
+    "timeStr": "14:01:03",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"key\":\"SCANNER_LIST3_CACHE_MAP_strat-1\",\"sizeKB\":477}"
+  },
+  {
+    "id": "fa_mx5pwx57_9sqx",
+    "timestamp": 1796191284427,
+    "timeStr": "14:01:24",
+    "actionType": "KLINE_CALC_START",
+    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"CFG/USDT\",\"tf\":\"1h\"}"
   }
 ]

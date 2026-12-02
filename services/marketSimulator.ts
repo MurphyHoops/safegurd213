@@ -70,9 +70,57 @@ export class MarketSimulator {
     // 🔒 [平仓在途缓冲与自愈重试池]
     private inFlightClosingPool: Map<string, { symbol: string; side: PositionSide; amount: number; requestTime: number; retryCount: number }> = new Map();
 
+    // 🔒 [断臂砍仓在途快照保护池] 防止 WebSocket (ORDER_TRADE_UPDATE / ACCOUNT_UPDATE) 或 REST 轮询在 handleRealAmputationSuccess 前抢先删改仓位导致丢负债
+    private inFlightAmputationPool: Map<string, { symbol: string; side: PositionSide; cutAmount: number; ratio: number; clientOrderId?: string; snapshotPos: Position; timestamp: number }> = new Map();
+
     // 🔒 [防连续重复补仓三层硬锁 - 内核级在途锁与持久冷却时间戳]
     public inFlightRefillPool: Set<string> = new Set();
     public lastRefillTimestampMap: Map<string, number> = new Map();
+
+    public registerInFlightAmputation(position: Position, cutAmount: number, ratio: number, clientOrderId?: string) {
+        const cleanSym = normalizeSymbol(position.symbol);
+        const key = `${cleanSym}_${position.side}`;
+        const record = {
+            symbol: cleanSym,
+            side: position.side,
+            cutAmount,
+            ratio,
+            clientOrderId,
+            snapshotPos: { ...position },
+            timestamp: Date.now()
+        };
+        this.inFlightAmputationPool.set(key, record);
+        this.inFlightAmputationPool.set(cleanSym, record);
+    }
+
+    public clearInFlightAmputation(symbol: string, side?: PositionSide) {
+        const cleanSym = normalizeSymbol(symbol);
+        this.inFlightAmputationPool.delete(cleanSym);
+        if (side) {
+            this.inFlightAmputationPool.delete(`${cleanSym}_${side}`);
+        } else {
+            this.inFlightAmputationPool.delete(`${cleanSym}_${PositionSide.LONG}`);
+            this.inFlightAmputationPool.delete(`${cleanSym}_${PositionSide.SHORT}`);
+        }
+    }
+
+    public isInFlightAmputation(symbol: string, side?: PositionSide): boolean {
+        const cleanSym = normalizeSymbol(symbol);
+        const now = Date.now();
+        const checkKey = (k: string) => {
+            const rec = this.inFlightAmputationPool.get(k);
+            if (!rec) return false;
+            if (now - rec.timestamp > 30000) {
+                this.inFlightAmputationPool.delete(k);
+                return false;
+            }
+            return true;
+        };
+        if (side) {
+            return checkKey(`${cleanSym}_${side}`) || checkKey(cleanSym);
+        }
+        return checkKey(cleanSym) || checkKey(`${cleanSym}_${PositionSide.LONG}`) || checkKey(`${cleanSym}_${PositionSide.SHORT}`);
+    }
 
     // 🔒 [日线极值缓存与限流防打爆冷却池]
     private extremeCache: Map<string, { lowest: number; highest: number; timestamp: number }> = new Map();
@@ -510,6 +558,8 @@ export class MarketSimulator {
             filteredNewPositions.push(np);
         }
 
+        let shouldForcePersistAmputationLock = false;
+
         // 1. Process and match new/existing positions
         for (const newPos of filteredNewPositions) {
             const symbolKey = normalizeSymbol(newPos.symbol);
@@ -557,6 +607,13 @@ export class MarketSimulator {
                     ...matchingOldPositions.map(p => p.amputationCount || 0),
                     newPos.amputationCount || 0
                 );
+                const maxSymbolRefillCount = Math.max(
+                    0,
+                    ...symbolAllOld.map(p => p.refillCount || 0),
+                    ...matchingOldPositions.map(p => p.refillCount || 0),
+                    newPos.refillCount || 0
+                );
+                const isRefillQuotaExhausted = maxSymbolAmpCount > 0 && maxSymbolRefillCount >= maxSymbolAmpCount;
                 
                 // 🔒 精确识别被砍仓位本方：只要该方向自身处于砍仓标记或有砍仓扣减数量，且两边不处于等量对冲时即保持 isAmputatedState
                 const opposingInOld = symbolAllOld.find(p => p.side !== newPos.side);
@@ -565,7 +622,18 @@ export class MarketSimulator {
                 const isOpposingEqual = effectiveOpposingAmt > 0 && Math.abs(newPos.amount - effectiveOpposingAmt) <= Math.max(newPos.amount, effectiveOpposingAmt) * 0.05;
 
                 let mySideAmpAmount = matchingOldPositions.find(p => (p.amputatedAmount || 0) > 0)?.amputatedAmount || (primaryOldPos.isAmputated ? (primaryOldPos.amputatedAmount || 0) : 0);
-                let isAmputatedState = !isOpposingEqual && (primaryOldPos.isAmputated && mySideAmpAmount > 0);
+                let isAmputatedState = !isOpposingEqual && !isRefillQuotaExhausted && (primaryOldPos.isAmputated && mySideAmpAmount > 0);
+
+                // 🔒 [一砍一补硬计数器门禁]：当补仓次数已追平或超过砍仓次数时，强制锁定 isAmputated = false、amputatedAmount = 0，并标记立即持久化落盘
+                if (isRefillQuotaExhausted && (primaryOldPos.isAmputated || mySideAmpAmount > 0 || isAmputatedState)) {
+                    primaryOldPos.isAmputated = false;
+                    primaryOldPos.amputatedAmount = 0;
+                    delete primaryOldPos.amputationEntryPrice;
+                    mySideAmpAmount = 0;
+                    isAmputatedState = false;
+                    this.amputatedSymbolsInCycle.delete(cleanSym);
+                    shouldForcePersistAmputationLock = true;
+                }
 
                 // 🔒 [方案3：实盘持仓恢复平衡权威自愈引擎]
                 // 当币安实盘双向持仓数量已对称平衡，但本地仍残留被砍标记时，权威证实补仓已成交，立即自愈解除待补状态！
@@ -579,6 +647,7 @@ export class MarketSimulator {
                     this.inFlightRefillPool.delete(`${cleanSym}_${newPos.side}`);
                     this.lastRefillTimestampMap.set(`${cleanSym}_${newPos.side}`, Date.now());
                     this.amputatedSymbolsInCycle.delete(cleanSym);
+                    shouldForcePersistAmputationLock = true;
 
                     const hasRecentRefillLog = this.tradeLogs.some(l => 
                         normalizeSymbol(l.symbol) === cleanSym && 
@@ -614,21 +683,25 @@ export class MarketSimulator {
                     }
                 }
 
-                // 🔒 [自愈兜底恢复]：如果原标记因网络重连或重启刷新丢失，严格比对最新砍仓与最新补仓流水时间
-                if (!isAmputatedState && !primaryOldPos.isAmputated && opposingInOld && (opposingInOld.amount - newPos.amount) > (opposingInOld.amount * 0.2)) {
+                // 🔒 [自愈兜底恢复]：如果原标记因网络重连或重启刷新丢失，严格比对最新真实 CLOSED 砍仓与最新补仓流水时间
+                // 铁律：若补仓次数已追平砍仓次数 (isRefillQuotaExhausted)，绝对禁止自愈恢复 isAmputated！
+                if (!isRefillQuotaExhausted && !isAmputatedState && !primaryOldPos.isAmputated && opposingInOld && (opposingInOld.amount - newPos.amount) > (opposingInOld.amount * 0.2)) {
                     const latestCutLog = this.tradeLogs.find(l => 
                         normalizeSymbol(l.symbol) === cleanSym && 
                         l.direction === newPos.side && 
+                        l.status === 'CLOSED' &&
+                        !l.exit_reason?.includes('补仓') &&
+                        !l.entry_id?.includes('_refill_') &&
                         (l.exit_reason?.includes('砍仓') || l.exit_reason?.includes('断臂'))
                     );
                     const latestRefillLog = this.tradeLogs.find(l => 
                         normalizeSymbol(l.symbol) === cleanSym && 
                         l.direction === newPos.side && 
-                        l.exit_reason?.includes('补仓')
+                        (l.exit_reason?.includes('补仓') || l.entry_id?.includes('_refill_') || l.entry_id?.includes('_heal_refill_'))
                     );
                     const cutTime = latestCutLog?.exit_timestamp || latestCutLog?.entry_timestamp || 0;
                     const refillTime = latestRefillLog?.entry_timestamp || latestRefillLog?.exit_timestamp || 0;
-                    // 仅当砍仓发生在补仓之后（即存在尚未补仓的真实砍仓），且真实流水中有记录砍掉数量时才恢复
+                    // 仅当砍仓明确发生在补仓之后（即存在尚未补仓的真实砍仓），且真实流水中有记录砍掉数量时才恢复
                     if (latestCutLog && (!latestRefillLog || cutTime > refillTime)) {
                         const recoveredCutQty = (latestCutLog.current_amount && latestCutLog.current_amount > 0) ? latestCutLog.current_amount : 0;
                         if (recoveredCutQty > 0) {
@@ -642,7 +715,7 @@ export class MarketSimulator {
                 
                 if (isAmputatedState) {
                     this.amputatedSymbolsInCycle.add(cleanSym);
-                } else if (isOpposingEqual || !opposingInNew) {
+                } else if (isOpposingEqual || !opposingInNew || isRefillQuotaExhausted) {
                     this.amputatedSymbolsInCycle.delete(cleanSym);
                 }
 
@@ -669,7 +742,7 @@ export class MarketSimulator {
                     markPrice: (realWsPrice && realWsPrice > 0)
                         ? realWsPrice
                         : (primaryOldPos.markPrice > 0 ? primaryOldPos.markPrice : newPos.markPrice),
-                    amputationEntryPrice: primaryOldPos.amputationEntryPrice,
+                    amputationEntryPrice: isAmputatedState ? primaryOldPos.amputationEntryPrice : undefined,
                     originalEntryPrice: primaryOldPos.originalEntryPrice || primaryOldPos.entryPrice || newPos.entryPrice,
                     signalTf: primaryOldPos.signalTf || newPos.signalTf,
                     signalCandle: primaryOldPos.signalCandle || newPos.signalCandle,
@@ -681,7 +754,7 @@ export class MarketSimulator {
                     hedgeOrderInFlightTime: primaryOldPos.hedgeOrderInFlightTime,
                     isReopened: primaryOldPos.isReopened,
                     reopenCount: primaryOldPos.reopenCount,
-                    refillCount: Math.max(primaryOldPos.refillCount || 0, ...matchingOldPositions.map(p => p.refillCount || 0)),
+                    refillCount: maxSymbolRefillCount,
                     lastRefillTime: Math.max(primaryOldPos.lastRefillTime || 0, this.lastRefillTimestampMap.get(`${cleanSym}_${newPos.side}`) || 0),
                     isOscillationLocked: primaryOldPos.isOscillationLocked || matchingOldPositions.some(p => p.isOscillationLocked),
                     triggerReason: primaryOldPos.triggerReason,
@@ -701,6 +774,12 @@ export class MarketSimulator {
                     isAmputated: isAmputatedState,
                     amputatedAmount: finalAmpAmount,
                     maxPnLPercent: primaryOldPos.maxPnLPercent,
+                    variableTrailingWasEnabled: primaryOldPos.variableTrailingWasEnabled,
+                    variableTrailingActivated: primaryOldPos.variableTrailingActivated,
+                    variableTrailingMaxPnl: primaryOldPos.variableTrailingMaxPnl,
+                    variableTrailingEnabledAt: primaryOldPos.variableTrailingEnabledAt,
+                    variableTrailingActivatedAt: primaryOldPos.variableTrailingActivatedAt,
+                    variableTrailingEntryPrice: primaryOldPos.variableTrailingEntryPrice,
                     customProfitSettings: 'customProfitSettings' in newPos ? newPos.customProfitSettings : primaryOldPos.customProfitSettings,
                     // ⚡【智能补仓 DCA 状态持久化继承】：防止每秒实盘轮询同步时重置极值与次数
                     dcaExtremePrice: primaryOldPos.dcaExtremePrice,
@@ -748,20 +827,33 @@ export class MarketSimulator {
         }
 
         // 1.8 无论模拟模式还是实盘交易，保全处于被砍待补仓状态 (isAmputated 且 amputatedAmount > 0) 的活跃被砍仓位，确保回踩补仓引擎能够持续监听并即时补回
+        // 🔒 [实盘幽灵仓位止血]: 在实盘模式下，若币安权威持仓列表已不存在该方向仓位，仅允许在【在途订单或砍仓后15秒异步缓冲窗内】短暂保全；
+        // 一旦超过缓冲窗且币安仍无持仓，严禁凭空复活幽灵残仓，直接收敛为归零状态！
+        const syncNow = Date.now();
         for (const oldPos of oldPositions) {
             const cleanSym = normalizeSymbol(oldPos.symbol);
             const lookupKey = `${cleanSym}_${oldPos.side}`;
-            const isUnderActiveAmp = (oldPos.isAmputated && (oldPos.amputatedAmount || 0) > 0 && (oldPos.amount || 0) > 0.0001) &&
+            const alreadyUpdated = updatedPositions.some(p => normalizeSymbol(p.symbol) === cleanSym && p.side === oldPos.side);
+            const isRecentlyClosed = this.recentlyClosedKeys.has(lookupKey);
+            const isInFlightOp = this.isInFlightAmputation(cleanSym, oldPos.side) || this.isInFlightClosing(cleanSym, oldPos.side);
+            const isWithinRealAmpGrace = !isReal || isInFlightOp || (syncNow - (oldPos.lastAmputationTime || 0) < 15000);
+
+            const isUnderActiveAmp = (oldPos.isAmputated && (oldPos.amputatedAmount || 0) > 0 && (oldPos.amount || 0) > 0.0001 && !oldPos.isAmputatedToZero && isWithinRealAmpGrace) &&
                 updatedPositions.some(p => normalizeSymbol(p.symbol) === cleanSym && p.side !== oldPos.side && p.amount > 0);
             const isUnderSimActiveHedge = !isReal && (oldPos.isHedged || !!oldPos.mainPositionId) && (oldPos.amount || 0) > 0.0001;
             // 🛡️ 实盘对冲仓位在途与初建保全：若该对冲仓位是在最近 25 秒内创建/更新的，在币安 REST 尚未返回该对冲仓位前，严格予以保全，严禁被暂时的 REST 延迟或缓存覆盖冲掉
-            const isRecentRealHedge = isReal && (oldPos.isHedged || !!oldPos.mainPositionId || oldPos.entryId?.includes('hedge') || oldPos.entryId?.includes('instant_open')) && (Date.now() - (oldPos.entryTime || 0) < 25000) && (oldPos.amount || 0) > 0.0001;
-            const alreadyUpdated = updatedPositions.some(p => normalizeSymbol(p.symbol) === cleanSym && p.side === oldPos.side);
-            const isRecentlyClosed = this.recentlyClosedKeys.has(lookupKey);
+            const isRecentRealHedge = isReal && (oldPos.isHedged || !!oldPos.mainPositionId || oldPos.entryId?.includes('hedge') || oldPos.entryId?.includes('instant_open')) && (syncNow - (oldPos.entryTime || 0) < 25000) && (oldPos.amount || 0) > 0.0001;
 
             if ((isUnderActiveAmp || isUnderSimActiveHedge || isRecentRealHedge) && !alreadyUpdated && !isRecentlyClosed) {
                 console.log(`[MarketSimulator] 🛡️ 保全被砍待补或新建立对冲仓位: ${oldPos.symbol} (${oldPos.side}) | 待补/对冲数量: ${oldPos.amputatedAmount || oldPos.amount}`);
                 updatedPositions.push(oldPos);
+            } else if (isReal && !alreadyUpdated && oldPos.isAmputated && !isWithinRealAmpGrace) {
+                // 币安真实持仓已彻底不存在且超出异步缓冲窗，收敛本地残余状态防止幽灵循环
+                oldPos.amount = 0;
+                oldPos.amputatedAmount = 0;
+                oldPos.isAmputated = false;
+                oldPos.isAmputatedToZero = true;
+                this.amputatedSymbolsInCycle.delete(cleanSym);
             }
         }
 
@@ -988,7 +1080,8 @@ export class MarketSimulator {
         // 2. Detect closed positions
         for (const oldPos of oldPositions) {
             const existsInNew = newPositions.some(p => normalizeSymbol(p.symbol) === normalizeSymbol(oldPos.symbol) && p.side === oldPos.side);
-            if (!existsInNew) {
+            const existsInUpdated = updatedPositions.some(p => normalizeSymbol(p.symbol) === normalizeSymbol(oldPos.symbol) && p.side === oldPos.side);
+            if (!existsInNew && !existsInUpdated) {
                 // If in real trading, only sync-close positions that are actually real (starts with 'real_' or 'HEDGE_')
                 const isRealPos = oldPos.entryId?.startsWith('real_') || oldPos.entryId?.startsWith('HEDGE_') || oldPos.isPendingSync;
                 if (isReal && !isRealPos) {
@@ -1025,16 +1118,26 @@ export class MarketSimulator {
                     continue;
                 }
 
-                // Position has been closed! Check if we already logged it as CLOSED
-                // 🔒 铁律：只有真正经历了存续期（>30秒）且确实不在新列表中且未记录过的仓位，才允许记录平仓
-                const alreadyClosed = this.tradeLogs.some(l => 
-                    l.status === 'CLOSED' && (
-                        l.entry_id === oldPos.entryId || 
-                        (normalizeSymbol(l.symbol) === normalizeSymbol(oldPos.symbol) && l.direction === oldPos.side && Math.abs((l.exit_timestamp || 0) - now) < 60000)
-                    )
-                );
+                // Position has been closed! Check if we already logged a full close for this cycle
+                // 🔒 铁律：校验 entry_id、parent_entry_id（recordRealTradeLog 会将原 entryId 存入 parent_entry_id）及同开仓时间戳，彻底杜绝 60 秒后重复写入幽灵平仓
+                const normOldSym = normalizeSymbol(oldPos.symbol);
+                const alreadyClosed = this.tradeLogs.some(l => {
+                    if (l.status !== 'CLOSED') return false;
+                    const isPartialCutOrRefill = l.entry_id?.includes('_cut_') || l.entry_id?.includes('_refill_') || l.exit_reason?.includes('砍仓') || l.exit_reason?.includes('减仓') || l.exit_reason?.includes('补仓');
+                    if (isPartialCutOrRefill) return false;
+                    if (oldPos.entryId && (l.entry_id === oldPos.entryId || l.parent_entry_id === oldPos.entryId)) return true;
+                    if (normalizeSymbol(l.symbol) === normOldSym && l.direction === oldPos.side) {
+                        if ((oldPos.entryTime || 0) > 0 && (l.entry_timestamp || 0) > 0 && Math.abs((l.entry_timestamp || 0) - (oldPos.entryTime || 0)) < 5000) {
+                            return true;
+                        }
+                        if (Math.abs((l.exit_timestamp || 0) - now) < 60000) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
                 if (!alreadyClosed && !isRecentlyOpened && (now - (oldPos.entryTime || 0) > 30000)) {
-                    const isHedgePos = oldPos.isHedged || !!oldPos.mainPositionId;
+                    const isHedgePos = this.isHedgePosition(oldPos);
                     const defaultExitReason = isHedgePos ? '实盘防爆对冲仓位平仓' : '实盘平仓 / 止盈止损已执行';
                     this.recordRealTradeLog(oldPos, defaultExitReason);
                 }
@@ -1093,7 +1196,7 @@ export class MarketSimulator {
         const hadPositions = oldPositions.length > 0;
         const countChanged = oldPositions.length !== finalPositions.length;
         this.positions = finalPositions;
-        if (countChanged) {
+        if (countChanged || shouldForcePersistAmputationLock) {
             this.syncPositionsToStorage(hadPositions && finalPositions.length === 0);
         }
         
@@ -1137,11 +1240,13 @@ export class MarketSimulator {
      * 委托至独立原子模块 DebtManager 执行精确去重与防污染校准。
      */
     public recalculateSymbolAmputationDebt(symbol: string): number {
+        const hasInFlightAmp = this.isInFlightAmputation(symbol);
         return debtManager.recalculateSymbolAmputationDebt(
             symbol,
             this.positions,
             this.tradeLogs,
-            (msg) => this.addLog('INFO', msg)
+            (msg) => this.addLog('INFO', msg),
+            hasInFlightAmp
         );
     }
 
@@ -1538,6 +1643,13 @@ export class MarketSimulator {
         return true;
     }
 
+    private shouldDispatchExchangeOrder(pos?: Partial<Position>): boolean {
+        const sys = this.settings?.system;
+        if (sys?.realTrading) return true;
+        const posEx = pos?.exchange || sys?.activeExchange || 'BINANCE';
+        return Boolean(sys?.okxSimulated && posEx === 'OKX');
+    }
+
     public openHedgePosition(mainPosition: Position, side: PositionSide, amount: number, price: number, reason?: string) {
         if (!this.isNetworkHealthy) {
             this.addLog('WARNING', `网络异常拦截: 拒绝开对冲仓 ${mainPosition.symbol} ${side}`);
@@ -1643,7 +1755,7 @@ export class MarketSimulator {
         const exactUsdtAmount = currentCostUsdt * (activeHedgeRatio / 100);
         const exactQty = executionPrice > 0 ? (exactUsdtAmount / executionPrice) : (currentQty * (activeHedgeRatio / 100));
 
-        if (this.settings?.system?.realTrading && this.onRealHedge) {
+        if (this.shouldDispatchExchangeOrder(mainPosition) && this.onRealHedge) {
             this.onRealHedge(mainPosition, side, exactUsdtAmount, reason || '自动防爆对冲', exactQty);
             mainPosition.isHedged = true;
             delete mainPosition.isUnshackled;
@@ -1672,12 +1784,13 @@ export class MarketSimulator {
             entryId,
             entryTime: Date.now(),
             isHedged: true,
-            isPendingSync: this.settings.system?.realTrading ? true : undefined,
+            isPendingSync: this.shouldDispatchExchangeOrder(mainPosition) ? true : undefined,
             mainPositionId: mainPosition.entryId,
             triggerReason: reason,
             correlationId: mainPosition.correlationId,
             reopenCount: mainPosition.reopenCount,
-            leverage: mainPosition.leverage || 20
+            leverage: mainPosition.leverage || 20,
+            exchange: mainPosition.exchange || this.settings?.system?.activeExchange || 'BINANCE'
         };
         
         mainPosition.isHedged = true;
@@ -1775,7 +1888,7 @@ export class MarketSimulator {
             this.recentlyClosedKeys.set(`${cleanTarget}_${pos.side}`, nowClose);
             this.saveRecentlyClosedKeys();
 
-            if (this.settings?.system?.realTrading && this.onRealClose) {
+            if (this.shouldDispatchExchangeOrder(pos) && this.onRealClose) {
                 this.onRealClose(pos, reason);
                 this.recordTradeLog(pos, reason);
                 // Filter out immediately locally to avoid double-triggering before sync
@@ -2000,7 +2113,7 @@ export class MarketSimulator {
             const isMainProfitable = (main.unrealizedPnL || 0) > 0;
 
             // Real-trading close dispatch
-            if (this.settings?.system?.realTrading && this.onRealClose) {
+            if ((this.shouldDispatchExchangeOrder(main) || (hedge && this.shouldDispatchExchangeOrder(hedge))) && this.onRealClose) {
                 if (isAmputationProfitExit) {
                     const positionsToClose = this.positions.filter(p => normalizeSymbol(p.symbol) === cleanMainSym);
                     for (const p of positionsToClose) {
@@ -2142,7 +2255,8 @@ export class MarketSimulator {
             isAmputated: false,
             amputatedAmount: 0,
             isHedged: false,
-            ema10Cross20Price: pos.ema10Cross20Price || pos.entryEmas?.ema20 || pos.entryEmas?.ema10 || refPrice
+            ema10Cross20Price: pos.ema10Cross20Price || pos.entryEmas?.ema20 || pos.entryEmas?.ema10 || refPrice,
+            exchange: pos.exchange || this.settings?.system?.activeExchange || 'BINANCE'
         };
 
         // 检查复开后是否达到熔断上限
@@ -2178,7 +2292,7 @@ export class MarketSimulator {
             }
         }
 
-        if (this.settings?.system?.realTrading && this.onRealReopen) {
+        if (this.shouldDispatchExchangeOrder(pos) && this.onRealReopen) {
             this.registerPendingRealOpenProps(pos.symbol, pos.side, extraProps);
             this.addLog('INFO', `⚡ [实盘自动复开触发] 正在向币安发送原仓位复开指令: ${pos.symbol} ${pos.side} | 原始金额: ${initialUsdtCost.toFixed(2)} USDT | 原因: ${reason}`);
             this.onRealReopen(pos.symbol, pos.side, initialUsdtCost, reason, extraProps);
@@ -2303,7 +2417,11 @@ export class MarketSimulator {
 
         const cutAmount = position.amount * (ratio / 100);
 
-        if (this.settings?.system?.realTrading) {
+        if (this.shouldDispatchExchangeOrder(position)) {
+            if (this.isInFlightAmputation(cleanSym, position.side) || this.isInFlightClosing(cleanSym, position.side)) {
+                console.warn(`[Amputation Lock] 🛡️ 拦截并发砍仓请求: ${position.symbol} ${position.side} 已有在途平仓/砍仓执行中`);
+                return;
+            }
             // 🔒【实盘绝对零虚假铁律】在实盘模式下，严禁提前修改 position.isAmputated、amputatedAmount、amputationCount 等状态！
             // 仅记录在途触发时间戳防止短时间重复提交，一切持仓扣减、标记与负债记录严格等待 handleRealAmputationSuccess 收到币安真实成功回执后执行！
             position.lastAmputationTime = now;
@@ -2386,8 +2504,15 @@ export class MarketSimulator {
         };
         this.tradeLogs.unshift(cutLogEntry);
 
-        // 🔒 原仓位的开仓价值即时扣减为留存金额
-        const parentOpenLog = this.tradeLogs.find(l => (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position.side)) && l.status === 'OPEN');
+        // 🔒 原仓位的开仓价值即时扣减为留存金额（严禁命中补仓子流水）
+        const parentOpenLog = this.tradeLogs.find(l =>
+            l.status === 'OPEN' &&
+            !l.parent_entry_id &&
+            !l.exit_reason?.includes('补仓') &&
+            !l.entry_id?.includes('_refill_') &&
+            !l.entry_id?.includes('_heal_refill_') &&
+            (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position.side))
+        );
         if (parentOpenLog) {
             parentOpenLog.cost_usdt = Math.max(0, parentOpenLog.cost_usdt - cutCostUsdt);
             parentOpenLog.current_amount = position.amount;
@@ -2405,6 +2530,7 @@ export class MarketSimulator {
         } else {
             this.addLog('WARNING', `✂️ 部分止损: ${position.symbol} ${position.side} 减仓 ${ratio}% | 数量: ${cutAmount.toFixed(4)} (约 ${cutCostUsdt.toFixed(2)} USDT) | 实现亏损: ${realizedPnL.toFixed(2)} USDT | ${reason}`);
         }
+        this.syncPositionsToStorage(false);
         this.emitUpdate(true);
     }
 
@@ -2415,11 +2541,53 @@ export class MarketSimulator {
         ratio: number, 
         reason: string, 
         realizedPnL: number,
-        execData?: { orderId?: string | number, price?: number, qty?: number, realizedPnl?: number }
+        execData?: { orderId?: string | number, price?: number, qty?: number, realizedPnl?: number },
+        fallbackPosition?: Position
     ) {
         const cleanSym = normalizeSymbol(symbol);
         this.amputatedSymbolsInCycle.add(cleanSym);
-        const position = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side === side);
+        const ampKey = `${cleanSym}_${side}`;
+        const inFlightAmp = this.inFlightAmputationPool.get(ampKey) || this.inFlightAmputationPool.get(cleanSym);
+        this.clearInFlightAmputation(cleanSym, side);
+
+        let position = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side === side);
+        const opposingPos = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side !== side);
+
+        // 🔒 [强兜底防丢负债] 即使 position 刚好被其它异步通道先移除，仍从在途快照、入参 fallbackPosition 或 OPEN 流水恢复被砍仓对象，确保 100% 记入对手仓负债与 cutLogEntry！
+        const wasAlreadyRemoved = !position;
+        if (!position) {
+            if (inFlightAmp && inFlightAmp.side === side && inFlightAmp.snapshotPos) {
+                position = { ...inFlightAmp.snapshotPos };
+            } else if (fallbackPosition) {
+                position = { ...fallbackPosition };
+            } else {
+                const openLog = this.tradeLogs.find(l =>
+                    normalizeSymbol(l.symbol) === cleanSym &&
+                    l.direction === side &&
+                    l.status === 'OPEN' &&
+                    !l.parent_entry_id &&
+                    !l.exit_reason?.includes('补仓') &&
+                    !l.entry_id?.includes('_refill_')
+                );
+                if (openLog || opposingPos) {
+                    position = {
+                        symbol: opposingPos?.symbol || openLog?.symbol || symbol,
+                        side,
+                        amount: cutAmount,
+                        entryPrice: openLog?.entry_price || execData?.price || opposingPos?.entryPrice || 0,
+                        markPrice: execData?.price || opposingPos?.markPrice || openLog?.entry_price || 0,
+                        liquidationPrice: 0,
+                        unrealizedPnL: realizedPnL,
+                        unrealizedPnLPercentage: 0,
+                        entryId: openLog?.entry_id || `amp_fallback_${cleanSym}_${side}_${Date.now()}`,
+                        entryTime: openLog?.entry_timestamp || opposingPos?.entryTime || Date.now(),
+                        isHedged: true,
+                        mainPositionId: openLog?.main_entry_id,
+                        leverage: opposingPos?.leverage || 20
+                    };
+                }
+            }
+        }
         if (!position) return;
 
         const now = Date.now();
@@ -2433,21 +2601,23 @@ export class MarketSimulator {
         if (!position.originalEntryPrice) {
             position.originalEntryPrice = position.entryPrice;
         }
-        const currentAmpCount = position.amputationCount || 0;
+        const currentAmpCount = Math.max(position.amputationCount || 0, opposingPos?.amputationCount || 0);
         position.amputationCount = currentAmpCount + 1;
-        const opposingPos = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side !== side);
         if (opposingPos) {
             opposingPos.amputationCount = position.amputationCount;
             opposingPos.isHedged = true;
         }
         
-        position.amount = Math.max(0, position.amount - cutAmount);
+        position.amount = wasAlreadyRemoved ? 0 : Math.max(0, position.amount - cutAmount);
         if (position.amount <= 0.0001) {
             position.amount = 0;
             position.isAmputatedToZero = true;
-            this.positions = this.positions.filter(p => p.entryId !== position.entryId);
+            position.amputatedAmount = 0;
+            this.recentlyClosedKeys.set(`${cleanSym}_${side}`, now);
+            this.positions = this.positions.filter(p => p.entryId !== position!.entryId && !(normalizeSymbol(p.symbol) === cleanSym && p.side === side));
+        } else {
+            position.amputatedAmount = (position.amputatedAmount || 0) + cutAmount;
         }
-        position.amputatedAmount = (position.amputatedAmount || 0) + cutAmount;
 
         if (realizedPnL < 0) {
             const cutOrderId = execData?.orderId ? String(execData.orderId) : `${position.entryId || position.symbol}_cut_${now}`;
@@ -2466,9 +2636,6 @@ export class MarketSimulator {
             }
         }
 
-        const isStopLoss = realizedPnL < 0;
-        const wasEverHedged = position.isHedged || (position.hedgeRetries || 0) > 0 || !!position.mainPositionId || (position.cumulativeHedgeLoss || 0) > 0 || (position.cumulativeHedgeProfit || 0) > 0;
-
         const isHedgePos = this.isHedgePosition(position);
         const cutActionName = isHedgePos ? `防爆对冲砍仓 (${ratio}%)` : `原仓位砍仓 (${ratio}%)`;
 
@@ -2479,29 +2646,55 @@ export class MarketSimulator {
         const cutProfitPercent = position.entryPrice > 0 ? (priceDiff / position.entryPrice) * 100 : (position.unrealizedPnLPercentage || 0);
 
         const cutCostUsdt = cutAmount * position.entryPrice;
-        const cutLogEntry: TradeLog = {
-            symbol: position.symbol,
-            entry_id: `${position.entryId || position.symbol}_cut_${now}`,
-            binance_order_id: execData?.orderId ? String(execData.orderId) : undefined,
-            parent_entry_id: position.entryId,
-            status: 'CLOSED',
-            profit_usdt: realizedPnL,
-            profit_percent: cutProfitPercent,
-            exit_reason: reason || cutActionName,
-            is_hedge: isHedgePos,
-            entry_timestamp: position.entryTime || now,
-            exit_timestamp: now,
-            direction: position.side,
-            cost_usdt: cutCostUsdt,
-            entry_price: position.entryPrice,
-            exit_price: execMark,
-            current_amount: cutAmount,
-            timeframe: (position as any).timeframe
-        };
-        this.tradeLogs.unshift(cutLogEntry);
+        const orderIdStr = execData?.orderId ? String(execData.orderId) : undefined;
 
-        // 🔒 原仓位的开仓价值即时扣减为留存金额
-        const parentOpenLog = this.tradeLogs.find(l => (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position.side)) && l.status === 'OPEN');
+        // 检查是否已被其它通道抢先生成了同 orderId 的 CLOSED 日志，若有则直接升级为规范的砍仓流水标签与金额
+        const existingOrderLog = orderIdStr
+            ? this.tradeLogs.find(l => l.status === 'CLOSED' && l.binance_order_id && String(l.binance_order_id) === orderIdStr)
+            : undefined;
+
+        if (existingOrderLog) {
+            existingOrderLog.parent_entry_id = existingOrderLog.parent_entry_id || position.entryId;
+            existingOrderLog.profit_usdt = realizedPnL;
+            existingOrderLog.profit_percent = cutProfitPercent;
+            existingOrderLog.exit_reason = reason || cutActionName;
+            existingOrderLog.is_hedge = isHedgePos;
+            existingOrderLog.cost_usdt = cutCostUsdt;
+            existingOrderLog.entry_price = position.entryPrice;
+            existingOrderLog.exit_price = execMark;
+            existingOrderLog.current_amount = cutAmount;
+        } else {
+            const cutLogEntry: TradeLog = {
+                symbol: position.symbol,
+                entry_id: `${position.entryId || position.symbol}_cut_${now}`,
+                binance_order_id: orderIdStr,
+                parent_entry_id: position.entryId,
+                status: 'CLOSED',
+                profit_usdt: realizedPnL,
+                profit_percent: cutProfitPercent,
+                exit_reason: reason || cutActionName,
+                is_hedge: isHedgePos,
+                entry_timestamp: position.entryTime || now,
+                exit_timestamp: now,
+                direction: position.side,
+                cost_usdt: cutCostUsdt,
+                entry_price: position.entryPrice,
+                exit_price: execMark,
+                current_amount: cutAmount,
+                timeframe: (position as any).timeframe
+            };
+            this.tradeLogs.unshift(cutLogEntry);
+        }
+
+        // 🔒 原仓位的开仓价值即时扣减为留存金额（严禁命中补仓子流水）
+        const parentOpenLog = this.tradeLogs.find(l =>
+            l.status === 'OPEN' &&
+            !l.parent_entry_id &&
+            !l.exit_reason?.includes('补仓') &&
+            !l.entry_id?.includes('_refill_') &&
+            !l.entry_id?.includes('_heal_refill_') &&
+            (l.entry_id === position!.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position!.side))
+        );
         if (parentOpenLog) {
             parentOpenLog.cost_usdt = Math.max(0, parentOpenLog.cost_usdt - cutCostUsdt);
             parentOpenLog.current_amount = position.amount;
@@ -2521,6 +2714,7 @@ export class MarketSimulator {
             // 🔒【负债账单只记入一次】立即核准并同步双方负债
             this.recalculateSymbolAmputationDebt(cleanSym);
         }
+        this.syncPositionsToStorage(false);
         this.emitUpdate(true);
     }
 
@@ -2534,6 +2728,9 @@ export class MarketSimulator {
         const isManual = typeof customRefillQty === 'boolean' ? customRefillQty : (isManualParam ?? reason.includes('手动'));
         const explicitQty = typeof customRefillQty === 'number' ? customRefillQty : undefined;
 
+        const cleanSym = normalizeSymbol(position.symbol);
+        const lockKey = `${cleanSym}_${position.side}`;
+
         // 🛡️ [Hedge State Lock for Refill]
         const upperSymbol = position.symbol.toUpperCase();
         const oppositePos = this.positions.find(p => 
@@ -2543,6 +2740,21 @@ export class MarketSimulator {
         );
 
         const isRescueRefill = isManual || reason.includes('断臂') || reason.includes('求生');
+
+        // 🔒 [一砍一补硬计数器门禁]：砍仓1次严格只允许补仓1次！若补仓次数已追平或超过砍仓次数，强制锁定并持久化落盘
+        const totalAmpCount = Math.max(position.amputationCount || 0, oppositePos?.amputationCount || 0);
+        const totalRefillCount = Math.max(position.refillCount || 0, oppositePos?.refillCount || 0);
+        if (!isManual && totalAmpCount > 0 && totalRefillCount >= totalAmpCount) {
+            if (position.isAmputated || (position.amputatedAmount || 0) > 0) {
+                position.isAmputated = false;
+                position.amputatedAmount = 0;
+                delete position.amputationEntryPrice;
+                this.amputatedSymbolsInCycle.delete(cleanSym);
+                this.syncPositionsToStorage(false);
+            }
+            console.warn(`[Refill Quota Intercepted] 🛡️ 一砍一补硬锁拦截: ${position.symbol} ${position.side} 补仓次数(${totalRefillCount})已达到砍仓次数(${totalAmpCount})，拒绝重复补仓！`);
+            return;
+        }
 
         // 🔒 [有效对冲绝对禁补铁律]：当原仓位与对冲仓位数量一样多时（处于有效等额对冲），非断臂救世补仓绝对严禁补仓！
         if (oppositePos && !isRescueRefill && Math.abs(position.amount - oppositePos.amount) <= Math.max(position.amount, oppositePos.amount) * 0.05) {
@@ -2555,12 +2767,21 @@ export class MarketSimulator {
             return;
         }
 
-        // 🔒 [精确补仓铁律] 严格优先读取透传的 customRefillQty，其次读取该仓位被砍掉的实际数量，最后以对冲差额兜底
+        // 🔒 [精确补仓铁律：只补砍掉部分]
+        // 自动断臂补仓必须严格处于 isAmputated 且仅补回被砍掉的真实数量，严禁在无被砍数量时用对冲差额乱补！
+        if (!isManual && isRescueRefill && (!position.isAmputated || (position.amputatedAmount || 0) <= 0)) {
+            console.warn(`[Refill Skipped] 🛡️ 自动断臂补仓拦截: ${position.symbol} ${position.side} 当前未处于被砍待补状态 (isAmputated=${position.isAmputated}, amputatedAmount=${position.amputatedAmount})`);
+            return;
+        }
+
         let refillAmount = (typeof explicitQty === 'number' && explicitQty > 0)
             ? explicitQty
             : (position.amputatedAmount || 0);
 
-        if (refillAmount <= 0 && oppositePos && oppositePos.amount > position.amount) {
+        if (!isManual && isRescueRefill && (position.amputatedAmount || 0) > 0) {
+            // 自动断臂补仓数量严格封顶为实际被砍数量，确保“只补砍掉部分”
+            refillAmount = Math.min(refillAmount, position.amputatedAmount!);
+        } else if (isManual && refillAmount <= 0 && oppositePos && oppositePos.amount > position.amount) {
             refillAmount = Math.max(0, oppositePos.amount - position.amount);
         }
 
@@ -2568,9 +2789,6 @@ export class MarketSimulator {
             console.warn(`[Refill Skipped] 🛡️ 补仓数量计算为0: ${position.symbol} ${position.side} (customRefillQty=${explicitQty}, amputatedAmount=${position.amputatedAmount})`);
             return;
         }
-
-        const cleanSym = normalizeSymbol(position.symbol);
-        const lockKey = `${cleanSym}_${position.side}`;
 
         // 🔒 [震荡磨损保护熔断机制 Strategy 5] 熔断锁检测（交易员手动补仓特权放行）
         const fuseEnabled = this.settings?.stopLoss?.fuseEnabled;
@@ -2599,17 +2817,17 @@ export class MarketSimulator {
             return;
         }
 
-        if (this.settings?.system?.realTrading) {
+        if (this.shouldDispatchExchangeOrder(position)) {
             // 🔒【实盘绝对零虚假铁律】在实盘模式下，严禁提前清空 position.isAmputated、amputatedAmount！
             // 立即加上在途锁与持久时间戳，一切持仓增加、标记清空与流水记录严格等待 handleRealRefillSuccess 收到币安真实成功回执后执行！
             this.inFlightRefillPool.add(lockKey);
             this.lastRefillTimestampMap.set(lockKey, now);
             position.lastRefillTime = now;
 
-            // 10秒安全超时防死锁（防止前端网络阻塞或未正确返回回执）
+            // 15秒安全超时防死锁（与实盘下单6s + 反查探针周期对齐，防止过早释放）
             setTimeout(() => {
                 this.inFlightRefillPool.delete(lockKey);
-            }, 10000);
+            }, 15000);
 
             if (this.onRealOpen) {
                 this.onRealOpen(position, refillAmount, reason);
@@ -2639,8 +2857,15 @@ export class MarketSimulator {
         
         const wasEverHedged = position.isHedged || (position.hedgeRetries || 0) > 0 || !!position.mainPositionId || (position.cumulativeHedgeLoss || 0) > 0 || (position.cumulativeHedgeProfit || 0) > 0;
 
-        // 🔒 [回踩补仓恢复开仓价值]
-        const parentOpenLog = this.tradeLogs.find(l => (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position.side)) && l.status === 'OPEN');
+        // 🔒 [回踩补仓恢复母仓开仓价值]（严格排除任何补仓子流水，防止篡改历史补仓记录的金额与数量）
+        const parentOpenLog = this.tradeLogs.find(l =>
+            l.status === 'OPEN' &&
+            !l.parent_entry_id &&
+            !l.exit_reason?.includes('补仓') &&
+            !l.entry_id?.includes('_refill_') &&
+            !l.entry_id?.includes('_heal_refill_') &&
+            (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === position.side))
+        );
         if (parentOpenLog) {
             parentOpenLog.cost_usdt = (parentOpenLog.cost_usdt || 0) + (refillAmount * position.entryPrice);
             parentOpenLog.current_amount = position.amount;
@@ -2689,7 +2914,11 @@ export class MarketSimulator {
         position.refillCount = nextRefillCount;
         if (oppositePos) {
             oppositePos.refillCount = nextRefillCount;
+            oppositePos.lastRefillTime = now;
         }
+
+        // 立即持久化落盘，防止重启后从缓存读回旧状态
+        this.syncPositionsToStorage(false);
 
         // 🔒 检查震荡磨损熔断机制
         if (fuseEnabled && nextRefillCount >= maxRetries) {
@@ -2761,7 +2990,9 @@ export class MarketSimulator {
         const position = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side === side);
         const opposingPos = this.positions.find(p => normalizeSymbol(p.symbol) === cleanSym && p.side !== side);
         
-        const nextRefillCount = Math.max(position?.refillCount || 0, opposingPos?.refillCount || 0) + 1;
+        const totalAmpCount = Math.max(position?.amputationCount || 0, opposingPos?.amputationCount || 0);
+        const currentMaxRefill = Math.max(position?.refillCount || 0, opposingPos?.refillCount || 0);
+        const nextRefillCount = Math.max(currentMaxRefill + 1, totalAmpCount);
         
         if (position) {
             position.lastRefillTime = successNow;
@@ -2772,8 +3003,15 @@ export class MarketSimulator {
             position.amount += refillAmount;
             delete (position as any)._slTriggered;
 
-            // 🔒 [实盘回踩补仓恢复开仓价值]
-            const parentOpenLog = this.tradeLogs.find(l => (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === side)) && l.status === 'OPEN');
+            // 🔒 [实盘回踩补仓恢复母仓开仓价值]（严格排除任何补仓子流水，防止将本次金额累加到上一条补仓记录上）
+            const parentOpenLog = this.tradeLogs.find(l =>
+                l.status === 'OPEN' &&
+                !l.parent_entry_id &&
+                !l.exit_reason?.includes('补仓') &&
+                !l.entry_id?.includes('_refill_') &&
+                !l.entry_id?.includes('_heal_refill_') &&
+                (l.entry_id === position.entryId || (normalizeSymbol(l.symbol) === cleanSym && l.direction === side))
+            );
             if (parentOpenLog) {
                 parentOpenLog.cost_usdt = (parentOpenLog.cost_usdt || 0) + (refillAmount * position.entryPrice);
                 parentOpenLog.current_amount = position.amount;
@@ -2810,8 +3048,12 @@ export class MarketSimulator {
         }
         if (opposingPos) {
             opposingPos.refillCount = nextRefillCount;
+            opposingPos.lastRefillTime = successNow;
         }
         this.amputatedSymbolsInCycle.delete(cleanSym);
+
+        // 🔒 当 totalRefillCount >= totalAmpCount 强制锁定 isAmputated = false 和 amputatedAmount = 0 时，立即持久化落盘
+        this.syncPositionsToStorage(false);
 
         const fuseEnabled = this.settings?.stopLoss?.fuseEnabled;
         const maxRetries = this.settings?.stopLoss?.maxHedgeRetries || 3;
@@ -2863,7 +3105,7 @@ export class MarketSimulator {
 
         for (const pos of matchingPositions) {
             pos.isBeingClosed = true;
-            if (this.settings?.system?.realTrading && this.onRealClose) {
+            if (this.shouldDispatchExchangeOrder(pos) && this.onRealClose) {
                 this.onRealClose(pos, reason);
             }
             this.recordTradeLog(pos, reason);
@@ -2908,7 +3150,7 @@ export class MarketSimulator {
             this.saveCooldowns();
             const main = this.positions.find(p => p.entryId === hedge.mainPositionId);
             
-            if (this.settings?.system?.realTrading && this.onRealClose) {
+            if (this.shouldDispatchExchangeOrder(hedge) && this.onRealClose) {
                 this.onRealClose(hedge, reason);
             }
 
@@ -3121,12 +3363,22 @@ export class MarketSimulator {
 
         const isHedgePos = !!p.mainPositionId || (p.entryId && p.entryId.startsWith('HEDGE_'));
 
-        // Check if an instant WebSocket closed log was already created for this execution
+        // Check if an instant WebSocket closed log was already created for this execution,
+        // or if a sync-detected close without an exchange orderId already exists for this exact position lifecycle
         const orderIdStr = execData?.orderId ? String(execData.orderId) : "";
-        const existingInstantClosed = this.tradeLogs.find(l => 
-            (orderIdStr && l.binance_order_id && String(l.binance_order_id) === orderIdStr && l.status === 'CLOSED') ||
-            (normalizeSymbol(l.symbol) === normalizeSymbol(p.symbol) && l.direction === p.side && l.status === 'CLOSED' && Math.abs((l.exit_timestamp || 0) - now) < 5000)
-        );
+        const normPSym = normalizeSymbol(p.symbol);
+        const existingInstantClosed = this.tradeLogs.find(l => {
+            if (l.status !== 'CLOSED') return false;
+            if (orderIdStr && l.binance_order_id && String(l.binance_order_id) === orderIdStr) return true;
+            if (normalizeSymbol(l.symbol) === normPSym && l.direction === p.side && Math.abs((l.exit_timestamp || 0) - now) < 5000) return true;
+            if (!orderIdStr) {
+                const isPartial = l.entry_id?.includes('_cut_') || l.entry_id?.includes('_refill_') || l.exit_reason?.includes('砍仓') || l.exit_reason?.includes('减仓') || l.exit_reason?.includes('补仓');
+                if (!isPartial && p.entryId && (l.entry_id === p.entryId || l.parent_entry_id === p.entryId)) {
+                    return true;
+                }
+            }
+            return false;
+        });
 
         if (existingInstantClosed) {
             if (orderIdStr) existingInstantClosed.binance_order_id = orderIdStr;
@@ -3229,37 +3481,97 @@ export class MarketSimulator {
 
         let hasNewUpdates = false;
 
-        // Group trades by orderId or symbol
-        for (const trade of binanceTrades) {
-            const rawSymbol = trade.symbol;
-            if (!rawSymbol) continue;
+        // 🔒【分笔成交按 orderId 先聚合铁律】
+        // 币安 userTrades 接口会按单笔成交(Fill)拆成多条记录返回（同一 orderId 对应多条 fill）。
+        // 遍历前必须先按 symbol + orderId 将全部 fills 聚合求和（去重 trade.id 后累加 qty、quote、realizedPnl、commission），
+        // 严禁逐笔覆盖 existingLog.profit_usdt 或用单笔分笔金额触发负债校准！
+        interface AggregatedBinanceOrderTrade {
+            symbol: string;
+            orderId: string;
+            side: string;
+            positionSide: string;
+            price: number;
+            qty: number;
+            quoteQty: number;
+            realizedPnl: number;
+            commission: number;
+            time: number;
+            seenTradeIds: Set<string>;
+        }
 
-            const price = parseFloat(trade.price || "0");
-            const qty = parseFloat(trade.qty || "0");
+        const aggregatedMap = new Map<string, AggregatedBinanceOrderTrade>();
+        for (let idx = 0; idx < binanceTrades.length; idx++) {
+            const raw = binanceTrades[idx];
+            if (!raw || !raw.symbol) continue;
 
-            // 🔒 [零成本/虚假流水拦截铁律] 必须为真实成交价格 > 0 且成交数量 > 0 的真实订单回报，严禁资金费或价格为0的数据混入
-            if (price <= 0 || qty <= 0 || trade.incomeType) {
-                continue;
+            const rawPrice = parseFloat(raw.price || "0");
+            const rawQty = parseFloat(raw.qty || "0");
+            if (rawPrice <= 0 || rawQty <= 0 || raw.incomeType) continue;
+
+            const norm = normalizeSymbol(raw.symbol);
+            const rawTime = parseInt(raw.time || raw.timestamp || "0") || Date.now();
+            if (this.clearedTradeLogsTimestamp && rawTime <= this.clearedTradeLogsTimestamp) continue;
+
+            const rawOrderId = raw.orderId ? String(raw.orderId) : "";
+            const tradeUniqueId = raw.id !== undefined && raw.id !== null ? String(raw.id) : `idx_${idx}`;
+            const groupKey = rawOrderId ? `${norm}_${rawOrderId}` : `${norm}_SINGLE_${tradeUniqueId}`;
+
+            const rawPnl = parseFloat(raw.realizedPnl || "0") || 0;
+            const rawComm = parseFloat(raw.commission || "0") || 0;
+            const rawSide = raw.side === "BUY" ? "BUY" : "SELL";
+            const rawPosSide = raw.positionSide || "BOTH";
+
+            const existingGroup = aggregatedMap.get(groupKey);
+            if (!existingGroup) {
+                const seenIds = new Set<string>();
+                if (raw.id !== undefined && raw.id !== null) seenIds.add(tradeUniqueId);
+                aggregatedMap.set(groupKey, {
+                    symbol: raw.symbol,
+                    orderId: rawOrderId || String(raw.id || ""),
+                    side: rawSide,
+                    positionSide: rawPosSide,
+                    price: rawPrice,
+                    qty: rawQty,
+                    quoteQty: rawPrice * rawQty,
+                    realizedPnl: rawPnl,
+                    commission: rawComm,
+                    time: rawTime,
+                    seenTradeIds: seenIds
+                });
+            } else {
+                if (raw.id !== undefined && raw.id !== null && existingGroup.seenTradeIds.has(tradeUniqueId)) {
+                    continue;
+                }
+                if (raw.id !== undefined && raw.id !== null) existingGroup.seenTradeIds.add(tradeUniqueId);
+                existingGroup.qty += rawQty;
+                existingGroup.quoteQty += rawPrice * rawQty;
+                existingGroup.price = existingGroup.qty > 0 ? (existingGroup.quoteQty / existingGroup.qty) : rawPrice;
+                existingGroup.realizedPnl += rawPnl;
+                existingGroup.commission += rawComm;
+                if (rawTime > existingGroup.time) existingGroup.time = rawTime;
             }
+        }
+
+        for (const trade of aggregatedMap.values()) {
+            const rawSymbol = trade.symbol;
+            const price = trade.price;
+            const qty = trade.qty;
+            if (price <= 0 || qty <= 0) continue;
 
             const normSym = normalizeSymbol(rawSymbol);
-            const tradeTime = parseInt(trade.time || trade.timestamp || "0") || Date.now();
-            if (this.clearedTradeLogsTimestamp && tradeTime <= this.clearedTradeLogsTimestamp) {
-                continue;
-            }
-
-            const realizedPnl = parseFloat(trade.realizedPnl || "0");
-            const commission = parseFloat(trade.commission || "0");
-            const side = trade.side === "BUY" ? "BUY" : "SELL"; // BUY or SELL
-            const positionSide = trade.positionSide || "BOTH"; // LONG, SHORT, BOTH
-            const orderId = String(trade.orderId || trade.id || "");
+            const tradeTime = trade.time;
+            const realizedPnl = trade.realizedPnl;
+            const commission = trade.commission;
+            const side = trade.side; // BUY or SELL
+            const positionSide = trade.positionSide; // LONG, SHORT, BOTH
+            const orderId = trade.orderId;
 
             if (realizedPnl !== 0) {
                 const inferredDirection = (positionSide === "LONG" || (positionSide === "BOTH" && side === "SELL")) ? PositionSide.LONG : PositionSide.SHORT;
                 const logReason = realizedPnl >= 0 ? '实盘止盈 / App平仓 (币安对账)' : '实盘止损 / App平仓 (币安对账)';
 
                 // 1. 优先根据 binance_order_id 精确匹配已有的 CLOSED 日志
-                let existingLog = this.tradeLogs.find(l => l.binance_order_id && String(l.binance_order_id) === orderId);
+                let existingLog = orderId ? this.tradeLogs.find(l => l.binance_order_id && String(l.binance_order_id) === orderId) : undefined;
 
                 // 2. 检查是否为同币种已平仓记录但尚未关联 binance_order_id
                 if (!existingLog) {
@@ -3283,27 +3595,32 @@ export class MarketSimulator {
                     );
                 }
 
-                const isKnownInternalOrder = this.knownOrderIds.has(orderId);
+                const isKnownInternalOrder = orderId ? this.knownOrderIds.has(orderId) : false;
 
                 if (existingLog) {
-                    // Update existing log with exact realized PnL from Binance if not already exact
-                    existingLog.binance_order_id = orderId;
-                    this.knownOrderIds.add(orderId);
+                    // Update existing log with aggregated order realized PnL from Binance when fills are complete
+                    if (orderId) {
+                        existingLog.binance_order_id = orderId;
+                        this.knownOrderIds.add(orderId);
+                    }
                     if (price > 0 && (!existingLog.exit_price || existingLog.exit_price === existingLog.entry_price)) {
                         existingLog.exit_price = price;
                     }
                     if (commission > 0) {
-                        existingLog.commission = (existingLog.commission || 0) + commission;
+                        existingLog.commission = Math.max(existingLog.commission || 0, commission);
                     }
 
-                    if (existingLog.profit_usdt === undefined || Math.abs(existingLog.profit_usdt - realizedPnl) > 0.001) {
+                    const expectedLogQty = existingLog.current_amount || 0;
+                    const isPartialFillSlice = expectedLogQty > 0 && qty < expectedLogQty * 0.95;
+
+                    if (!isPartialFillSlice && (existingLog.profit_usdt === undefined || Math.abs(existingLog.profit_usdt - realizedPnl) > 0.001)) {
                         existingLog.profit_usdt = realizedPnl;
                         hasNewUpdates = true;
 
                         // 🔒【官方账单负债校准 - 只记入一次铁律】
-                        // 不管轮询或分笔回报多少次，负债金额只记入一次，由权威去重函数统一核准，严禁重复累加
+                        // 已按 orderId 聚合全部 fills，负债金额只记入一次，由权威去重函数统一核准，严禁重复累加或分笔覆盖
                         if (realizedPnl < 0) {
-                            this.processedDebtOrderKeys.add(orderId);
+                            if (orderId) this.processedDebtOrderKeys.add(orderId);
                             this.recalculateSymbolAmputationDebt(normSym);
                         }
                     }
@@ -3578,9 +3895,11 @@ export class MarketSimulator {
         if (avgPrice <= 0 || qty <= 0) return;
 
         const orderStatus = trade.orderStatus || "FILLED";
-        if (orderStatus !== "FILLED" && orderStatus !== "PARTIALLY_FILLED" && orderStatus !== "CLOSED") return;
+        // 🔒【严禁分笔抢跑铁律】过滤掉 PARTIALLY_FILLED 分笔成交，仅处理终态 FILLED / CLOSED，杜绝单笔分笔 o.rp 抢先污染流水与持仓
+        if (orderStatus !== "FILLED" && orderStatus !== "CLOSED") return;
 
         const realizedPnl = trade.realizedPnl || 0;
+        const isAggregatedOrderPnl = Boolean((trade as any).isAggregatedOrderPnl);
         const side = trade.side === "BUY" ? "BUY" : "SELL";
         const positionSide = trade.positionSide || (side === "BUY" ? "LONG" : "SHORT");
 
@@ -3594,6 +3913,13 @@ export class MarketSimulator {
 
         if (isInferredClose) {
             const inferredDirection = (positionSide === "LONG" || (positionSide === "BOTH" && side === "SELL")) ? PositionSide.LONG : PositionSide.SHORT;
+            const clientOrdId = String(trade.clientOrderId || "");
+            const isInternalInFlightCloseOrAmp =
+                clientOrdId.startsWith("AMP_") ||
+                clientOrdId.startsWith("CLS_") ||
+                this.isInFlightAmputation(normSym, inferredDirection) ||
+                this.isInFlightClosing(normSym, inferredDirection) ||
+                (orderId !== "" && this.knownOrderIds.has(orderId));
             
             // 检查是否已有该 orderId 的 CLOSED 记录
             const existingClosed = this.tradeLogs.find(l => 
@@ -3603,10 +3929,30 @@ export class MarketSimulator {
 
             if (existingClosed) {
                 if (orderId) existingClosed.binance_order_id = orderId;
-                if (realizedPnl !== 0 && existingClosed.profit_usdt === 0) existingClosed.profit_usdt = realizedPnl;
-                if (trade.commission) existingClosed.commission = (existingClosed.commission || 0) + trade.commission;
+                // 🔒 仅当收到服务端 300ms 汇总整单 fills 后的权威 realizedPnl（或原先为0）时才更新并触发负债校准
+                if (realizedPnl !== 0 && (isAggregatedOrderPnl || existingClosed.profit_usdt === 0)) {
+                    existingClosed.profit_usdt = realizedPnl;
+                    if (realizedPnl < 0) {
+                        if (orderId) this.processedDebtOrderKeys.add(orderId);
+                        this.recalculateSymbolAmputationDebt(normSym);
+                    }
+                }
+                if (trade.commission) {
+                    existingClosed.commission = isAggregatedOrderPnl
+                        ? trade.commission
+                        : Math.max(existingClosed.commission || 0, trade.commission);
+                }
                 if (orderId) this.knownOrderIds.add(orderId);
                 this.emitUpdate(true);
+                return;
+            }
+
+            // 🔒【在途砍仓/平仓原子保护铁律】
+            // 若该订单属于本系统正在执行的砍仓/平仓（AMP_ / CLS_ / inFlightAmputationPool / inFlightClosingPool），
+            // 严禁在此处抢先扣减/删除 this.positions 或生成无“砍仓/断臂”标签的普通平仓流水！
+            // 一切持仓扣减、流水落库与对手仓负债继承统一交由 handleAutoClose -> handleRealAmputationSuccess / recordRealTradeLog 原子执行。
+            if (isInternalInFlightCloseOrAmp) {
+                if (orderId) this.knownOrderIds.add(orderId);
                 return;
             }
 
@@ -3881,6 +4227,10 @@ export class MarketSimulator {
                 }
 
                 if (Math.abs(posAmount) <= 0.00001) {
+                    // 🔒 若当前币种方向正处于本系统在途断臂砍仓/平仓中，禁止 ACCOUNT_UPDATE 抢先删除 position，交由 handleRealAmputationSuccess 原子结算负债后再清理
+                    if (this.isInFlightAmputation(normSym, inferredSide) || this.isInFlightClosing(normSym, inferredSide)) {
+                        continue;
+                    }
                     // 交易所端已彻底清仓该方向持仓 (如手机 App 一键全平)
                     const beforeLen = this.positions.length;
                     this.positions = this.positions.filter(p => {
@@ -3901,6 +4251,10 @@ export class MarketSimulator {
                         this.amputatedSymbolsInCycle.delete(normSym);
                     }
                 } else if (inferredSide) {
+                    // 🔒 若该方向正处于本系统在途砍仓中，禁止 ACCOUNT_UPDATE 提前改写 amount，避免 handleRealAmputationSuccess 二次扣减
+                    if (this.isInFlightAmputation(normSym, inferredSide)) {
+                        continue;
+                    }
                     // 持仓量发生变化 (部分平仓或加仓或新开)
                     const existingIdx = this.positions.findIndex(p => normalizeSymbol(p.symbol) === normSym && p.side === inferredSide);
                     const ep = parseFloat(pos.ep || "0");
@@ -4082,10 +4436,10 @@ export class MarketSimulator {
                 try {
                     const normSym = normalizeSymbol(symbol);
                     // 100% 本地 0ms 数据库同步读取，彻底消除 HTTP 网络请求
-                    const searchTfs = ['1h', '15m', '5m'];
+                    const searchTfs = ['1h', '15m', '5m', '1m'];
                     let klines: any[] = [];
                     for (const tf of searchTfs) {
-                        const list = klineMultiTfStore.getKlinesSync(normSym, tf, 100);
+                        const list = klineMultiTfStore.getKlinesSync(normSym, tf, 100) || klineMultiTfStore.getKlinesSync(normSym, tf, 14);
                         if (list && list.length >= 14) {
                             klines = list;
                             break;
@@ -4168,7 +4522,7 @@ export class MarketSimulator {
 
                     const cacheKey = `${normSym}_${tf}_${atrSettings.emaPeriod}`;
                     const cached = this.emaCacheMap.get(cacheKey);
-                    if (cached && (now - cached.time < 15000)) {
+                    if (cached && (now - cached.time < 900)) {
                         pos.currentEmaValue = cached.value;
                         continue;
                     }
@@ -4650,7 +5004,7 @@ export class MarketSimulator {
                             );
 
                             // 实盘加仓动作分发
-                            if (this.settings.system?.realTrading && this.onRealOpen) {
+                            if (this.shouldDispatchExchangeOrder(position) && this.onRealOpen) {
                                 const qty = dcaResult.addAmountUsdt / currentPrice;
                                 this.onRealOpen(position, qty, `⚡ DCA 智能补仓 (第 ${newDcaCount} 次 | ${newRecord.triggerModeLabel})`);
                             }
@@ -5146,14 +5500,18 @@ export class MarketSimulator {
           }
       }
 
-      // --- 0.1 EMA CACHE UPDATE (15s interval to save network) ---
-      if (now - this.lastEmaCheckTime > 15000) { 
+      // --- 0.1 EMA CACHE UPDATE (1s pure local refresh + immediate for new positions) ---
+      const isAtrEmaEnabled = !!(this.settings.profit?.enabled && this.settings.profit.oEnabledMap?.['ATR'] && this.settings.profit.atr?.emaEnabled);
+      const hasMissingEma = isAtrEmaEnabled && this.positions.some(p => p && p.amount > 0.0001 && !p.isHedged && !p.mainPositionId && !p.currentEmaValue);
+      if (hasMissingEma || (now - this.lastEmaCheckTime >= 1000)) { 
           this.lastEmaCheckTime = now;
           this.updateEmaCache();
       }
 
-      // --- 0.2 INDICATOR UPDATE (For AI & DNA - 60s optimized interval to save network) ---
-      if (now - this.lastIndicatorCheckTime > 60000) {
+      // --- 0.2 INDICATOR UPDATE (4s anti-glitch local cadence + immediate for new positions) ---
+      const isAiEnabled = !!(this.settings.profit?.enabled && this.settings.profit.oEnabledMap?.['AI']);
+      const hasMissingIndicators = isAiEnabled && this.positions.some(p => p && p.amount > 0.0001 && !p.currentIndicators);
+      if (hasMissingIndicators || (now - this.lastIndicatorCheckTime >= 4000)) {
           this.lastIndicatorCheckTime = now;
           this.updateIndicators();
       }

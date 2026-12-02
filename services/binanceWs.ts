@@ -4,6 +4,7 @@ import { fetchWithFallback } from './apiService';
 import { priceRegistry } from './priceRegistry';
 import { recordBreadcrumb } from './monitor/monitorService';
 import { klineDailyStore } from './klineDailyStore';
+import { positionKlineStore } from './positionKlineStore';
 
 type PriceCallback = (prices: Record<string, number>) => void;
 type StatusCallback = (status: { isConnected: boolean, lastMessageTime: number }) => void;
@@ -392,6 +393,9 @@ export class BinanceWebSocket {
 
         // 1. Dispatch consolidated batch to price registry
         priceRegistry.updatePrices(batch);
+
+        // 1.5 Sync active position kline latest candles at ticker broadcast speed
+        positionKlineStore.applyTickerPrices(batch);
 
         // 2. Notify subscribers with merged batch
         this.notifyCallbacks(batch);
