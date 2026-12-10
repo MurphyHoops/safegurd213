@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Layers, Trash2, RefreshCw, ChevronDown, Database, AlertCircle, FolderTree, Activity } from 'lucide-react';
+import { Layers, Trash2, RefreshCw, ChevronDown, Database, AlertCircle, FolderTree } from 'lucide-react';
 import { deepCleanAndResetSystem, logger } from '../services/monitor/monitorService';
 import { priceRegistry } from '../services/priceRegistry';
 import { ForensicReportModal } from './ForensicReportModal';

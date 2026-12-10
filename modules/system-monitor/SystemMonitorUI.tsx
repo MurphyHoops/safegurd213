@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { Terminal, Trash2, Settings, Activity, Clock, ShieldAlert, Cpu, AlertOctagon, Copy, Check, ChevronDown, ChevronRight, Zap } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Terminal, Trash2, Settings, Clock, ShieldAlert, Cpu, AlertOctagon, Copy, Check, ChevronDown, ChevronRight, Zap } from 'lucide-react';
 import { useMonitorStore, getCrashBlackbox, clearCrashBlackbox, deepCleanAndResetSystem, CrashBlackboxEntry } from '../../services/monitor/monitorService';
 import { cacheManager } from '../../services/cacheManager';
 
@@ -248,6 +248,20 @@ export const SystemMonitorModule: React.FC = () => {
         useMonitorStore.getState().addLog('INFO', 'KERNEL', `自动定时执行：安全缓存轻量优化已完成（每 ${autoRepairInterval} 小时一次）`);
         runDiagnostic();
     };
+
+    const performAutoRepairRef = useRef(performAutoRepair);
+    performAutoRepairRef.current = performAutoRepair;
+
+    // Auto-repair timer matching configured autoRepairInterval (hours)
+    useEffect(() => {
+        const interval = setInterval(() => {
+            const elapsedHours = (Date.now() - lastRepair) / (1000 * 60 * 60);
+            if (elapsedHours >= autoRepairInterval) {
+                performAutoRepairRef.current();
+            }
+        }, 60000);
+        return () => clearInterval(interval);
+    }, [autoRepairInterval, lastRepair]);
 
     // Auto-sync crash records whenever updated or tab switched
     useEffect(() => {

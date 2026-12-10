@@ -1,11 +1,13 @@
 
 import React, { useEffect } from 'react';
-import { Shield, ShieldAlert, ShieldCheck, Hourglass, Zap, Trash2 } from 'lucide-react';
+import { Shield, ShieldAlert, ShieldCheck, Hourglass, Zap, Trash2, Filter } from 'lucide-react';
 import { ScannerItem, List2Config } from '../../../components/Scanner/scannerTypes';
 import { verifyAndFixSymbolPrice } from '../../../services/priceVerifier';
 import { getCoinChineseName } from '../../../services/coinNames';
 import { normalizeSymbol } from '../../../services/symbolUtils';
 import { eventBus } from '../../../core/EventBus';
+import { TriggerSourceBadges } from '../../../components/TriggerSourceBadges';
+import { resolveTriggerSourcesFromGroupedResult, resolveTriggerSourcesFromItem } from '../../../services/triggerSourceUtils';
 
 const getTfMinutes = (tf: string) => {
     const unit = tf.slice(-1);
@@ -35,6 +37,45 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
     const isLong = !isGray && item.direction === 'LONG';
     const isShort = !isGray && item.direction === 'SHORT';
 
+    const grouped = item.groupedResults || [];
+    const hasFormalSignal = grouped.some(r => !r.isPreWaitEma30 && !r.isWaitDivergencePending && !r.isPendingGray);
+    const isPreWaitCard = Boolean(item.isPreWaitEma30 || (grouped.length > 0 && grouped.every(r => !!r.isPreWaitEma30)));
+    const isWaitDivCard = !isPreWaitCard && !hasFormalSignal && grouped.some(r => !!r.isWaitDivergencePending);
+    const isGrayCard = !isPreWaitCard && !hasFormalSignal && !isWaitDivCard && (isGray || (grouped.length > 0 && grouped.every(r => !!r.isPendingGray)));
+
+    const isCross10x30Wait = primarySignal?.crossType === 'ema10_20' || (primarySignal?.crossType === 'ema10_30' && !!primarySignal?.isMaCrossed);
+    const isCross4EmaWait = primarySignal?.crossType === 'ema4_candle';
+    const isCandleRangeWait = primarySignal?.crossType === 'candle_range';
+    const isAntSignalCard = !isPreWaitCard && !isWaitDivCard && !isGrayCard && grouped.some(r => !!r.isAntAccumulation || r.crossType === 'ant_accumulation');
+    const isHoldZoneWait = isCross10x30Wait || isCross4EmaWait || isCandleRangeWait;
+    const stageMeta = isPreWaitCard
+        ? {
+            label: isCandleRangeWait
+                ? `K线穿越·${primarySignal?.blockReason || '等待达标'}`
+                : isCross4EmaWait
+                    ? `穿4线·${primarySignal?.blockReason || '等待达标'}`
+                    : isCross10x30Wait
+                        ? `EMA10×EMA30·${primarySignal?.blockReason || '等待达标'}`
+                        : '蓄势等待·未推L3',
+            cls: isHoldZoneWait
+                ? 'bg-purple-950/70 text-purple-200 border-purple-500/40'
+                : 'bg-cyan-950/70 text-cyan-300 border-cyan-500/40',
+            tip: isCandleRangeWait
+                ? '已收盘K线[low, high]已覆盖全部4条EMA，正在等待9宫格条件达标后标记为信号K线推入列表3'
+                : isCross4EmaWait
+                    ? '单根已收盘K线已同时穿越EMA10/20/30/40，正在等待9宫格条件达标后标记为信号K线推入列表3'
+                    : isCross10x30Wait
+                        ? `EMA10已穿EMA30${primarySignal?.crossBarClose !== undefined ? `（穿越收盘=${primarySignal.crossBarClose}）` : ''}，正在等待9宫格及顺势确认条件达标后标记为信号K线推入列表3`
+                        : 'EMA10已穿EMA30，正等待穿越EMA40收盘确立正式信号',
+        }
+        : isWaitDivCard
+            ? { label: '等待发散·观察中', cls: 'bg-indigo-950/70 text-amber-300 border-indigo-500/40', tip: '已出现穿越，正在等待四线发散排列确立后推送列表3' }
+            : isGrayCard
+                ? { label: '未收盘待定·观察', cls: 'bg-slate-800/90 text-slate-300 border-slate-600/60', tip: '实时价格暂未稳定确认阳/阴线收盘条件，暂不推送列表3' }
+                : isAntSignalCard
+                    ? { label: '蚂蚁建仓·已推L3', cls: 'bg-amber-950/70 text-amber-300 border-amber-500/50', tip: '已通过蚂蚁建仓独立发现条件（跳过9宫格），直达列表3/列表4准备触发开仓' }
+                    : { label: '正式信号·已推L3', cls: 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40', tip: '已完成列表2条件确立，正向下游列表3输送审计' };
+
     useEffect(() => {
         verifyAndFixSymbolPrice(item.symbol);
     }, [item.symbol]);
@@ -61,6 +102,9 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
             ? Math.max(...signals.map(s => s.time))
             : (matchedRes?.signalTime || undefined);
         const isPreWait = Boolean(item.isPreWaitEma30 || (item.groupedResults && item.groupedResults.length > 0 && item.groupedResults.every(r => !!r.isPreWaitEma30)));
+        const chartTriggerSources = matchedRes
+            ? resolveTriggerSourcesFromGroupedResult(matchedRes)
+            : resolveTriggerSourcesFromItem(item, defaultTf, targetDir);
         setChartData({
             symbol: item.symbol,
             tf: defaultTf,
@@ -72,7 +116,8 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
             list2Config: config,
             showAuditLines: false,
             source: isPreWait ? 'list2_prewait' : 'list2',
-            isPreWait
+            isPreWait,
+            triggerSources: chartTriggerSources,
         });
     };
 
@@ -112,8 +157,8 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                     <span className="text-slate-500">{Number(item.price || 0).toFixed(8)}</span>
                 </div>
             </div>
-            <div className="flex justify-between items-center mb-1">
-                <div className="flex items-center gap-1">
+            <div className="flex justify-between items-center mb-1 gap-1">
+                <div className="flex items-center gap-1 flex-wrap">
                     {isGray ? (
                         <span className="text-[9px] text-slate-400 font-bold bg-slate-700/60 px-1 py-0.2 rounded border border-slate-600/50" title="实时价格暂不符阳/阴线关系，待K线收盘终审">
                             待定(变灰)
@@ -125,17 +170,34 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                     ) : (
                         <span className="text-[9px] text-slate-500 font-bold">T-</span>
                     )}
+                    <span className={`text-[8.5px] px-1.5 py-0.5 rounded border font-bold ${stageMeta.cls}`} title={stageMeta.tip}>
+                        {stageMeta.label}
+                    </span>
                 </div>
-                <button 
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onRemove();
-                    }}
-                    className="text-slate-500 hover:text-red-400 transition-all p-1 bg-red-900/10 rounded border border-red-500/10 hover:border-red-500/40"
-                    title="从列表中移除"
-                >
-                    <Trash2 size={12} />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                    <button
+                        type="button"
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            eventBus.emit('OPEN_FUNNEL_INSPECTOR', { symbol: item.symbol });
+                        }}
+                        className="text-slate-400 hover:text-cyan-300 transition-all px-1.5 py-0.5 bg-cyan-950/30 rounded border border-cyan-500/20 hover:border-cyan-400/50 flex items-center gap-0.5 text-[9px] font-bold cursor-pointer"
+                        title="单币漏斗卡点透视：查看该币在列表1→2→3→4→开仓门禁卡点"
+                    >
+                        <Filter size={10} />
+                        <span>透视</span>
+                    </button>
+                    <button 
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onRemove();
+                        }}
+                        className="text-slate-500 hover:text-red-400 transition-all p-1 bg-red-900/10 rounded border border-red-500/10 hover:border-red-500/40"
+                        title="从列表中移除"
+                    >
+                        <Trash2 size={12} />
+                    </button>
+                </div>
             </div>
             <div className="flex flex-wrap gap-1">
                 {item.groupedResults?.map((res, rIdx) => {
@@ -214,6 +276,7 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                                 ? Math.max(...signals.map(s => s.time))
                                 : (res.signalTime || undefined);
                             const isPreWait = Boolean(item.isPreWaitEma30 || res.isPreWaitEma30 || (item.groupedResults && item.groupedResults.length > 0 && item.groupedResults.every(r => !!r.isPreWaitEma30)));
+                            const chipTriggerSources = resolveTriggerSourcesFromGroupedResult(res);
                             setChartData({
                                 symbol: item.symbol,
                                 tf: res.tf,
@@ -225,7 +288,8 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                                 list2Config: config,
                                 showAuditLines: false,
                                 source: isPreWait ? 'list2_prewait' : 'list2',
-                                isPreWait
+                                isPreWait,
+                                triggerSources: chipTriggerSources,
                             }); 
                         }} className={`relative overflow-hidden flex flex-col border rounded cursor-pointer transition-all min-w-[50px] ${containerClass} hover:border-indigo-400`}>
                             
@@ -237,25 +301,23 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                                         <span className={`text-[8px] px-0.5 rounded font-bold ${res.direction === 'LONG' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-red-500/20 text-red-400 border border-red-500/30'}`}>
                                             {res.direction === 'LONG' ? '多' : '空'}
                                         </span>
-                                        {/* Signal source & Resonance badges */}
+                                        {/* Signal trigger sources (compact side-by-side when multiple hit) */}
                                         {(() => {
-                                            const matchCount = (res.isCandleCrossed ? 1 : 0) + (res.isMaCrossed ? 1 : 0) + (res.isAligned ? 1 : 0);
-                                            if (matchCount >= 3) {
-                                                return <span className="text-[7px] bg-amber-500/20 text-amber-300 px-0.5 rounded border border-amber-500/40 font-bold animate-pulse" title="K线穿越 + 均线穿越 + 均线发散 三重共振">🔥三重共振</span>;
-                                            } else if (matchCount === 2) {
-                                                return <span className="text-[7px] bg-emerald-500/20 text-emerald-300 px-0.5 rounded border border-emerald-500/40 font-bold" title="双条件共振触发">⚡双重共振</span>;
-                                            } else if (res.isMaCrossed) {
-                                                return (
-                                                    <span className="text-[7px] bg-purple-500/20 text-purple-300 px-0.5 rounded border border-purple-500/30 font-bold" title={res.isFirstMaCross ? 'EMA10 首次穿越 EMA20/30/40' : 'EMA10 穿越 EMA20/30/40'}>
-                                                        {res.isFirstMaCross ? '均线首穿' : '均线穿越'}
-                                                    </span>
-                                                );
-                                            } else if (res.isCandleCrossed) {
-                                                return <span className="text-[7px] bg-emerald-500/20 text-emerald-300 px-0.5 rounded border border-emerald-500/30 font-bold" title="K线实体/影线穿越EMA均线簇">K线穿越</span>;
-                                            } else if (res.isAligned) {
-                                                return <span className="text-[7px] bg-indigo-500/20 text-indigo-300 px-0.5 rounded border border-indigo-500/30 font-bold" title="EMA 10-20-30-40 完美发散排列">均线发散</span>;
-                                            }
-                                            return null;
+                                            const sources = resolveTriggerSourcesFromGroupedResult(res);
+                                            if (sources.length === 0) return null;
+                                            return (
+                                                <>
+                                                    <TriggerSourceBadges sources={sources} variant="xs" />
+                                                    {sources.length >= 2 && (
+                                                        <span
+                                                            className="text-[7px] bg-amber-500/20 text-amber-300 px-0.5 rounded border border-amber-500/40 font-bold"
+                                                            title={`同时命中 ${sources.length} 项触发条件`}
+                                                        >
+                                                            ⚡共振
+                                                        </span>
+                                                    )}
+                                                </>
+                                            );
                                         })()}
                                         {res.isPriorReverseFound && (
                                             <span 
@@ -266,11 +328,15 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                                             </span>
                                         )}
                                     </div>
-                                    {res.bodyRatio !== undefined && (
+                                    {(res.isAntAccumulation || res.crossType === 'ant_accumulation') ? (
+                                        <span className="text-[7.5px] font-mono text-amber-300/90">
+                                            R²:{(res.antRSquared ?? 0).toFixed(2)} · 主动流:{(res.antTakerImbalancePct ?? 0).toFixed(0)}%
+                                        </span>
+                                    ) : res.bodyRatio !== undefined ? (
                                         <span className={`text-[7px] font-mono ${res.bodyRatio < (config.minBodyRatio || 0) ? 'text-red-400' : 'text-emerald-400/80'}`}>
                                             B:{Number(res.bodyRatio || 0).toFixed(0)}%
                                         </span>
-                                    )}
+                                    ) : null}
                                 </div>
                                 <span className={`text-[8px] font-mono flex items-center gap-0.5 ${textColor}`}>
                                     <Icon size={8} />

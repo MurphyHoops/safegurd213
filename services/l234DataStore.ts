@@ -507,11 +507,41 @@ class L234DataStoreService {
     }
   }
 
+  public pruneStaleEntries(maxSymbols: number = 100, protectedSymbols?: Set<string>): number {
+    if (this.klineCache.size <= maxSymbols) return 0;
+    let removed = 0;
+    const activeProtected = protectedSymbols || new Set<string>();
+    for (const sym of Array.from(this.klineCache.keys())) {
+      if (this.klineCache.size <= maxSymbols) break;
+      if (activeProtected.has(sym) || this.registeredSymbols.has(sym)) continue;
+      this.klineCache.delete(sym);
+      this.emaCache.delete(sym);
+      removed++;
+    }
+    // Second pass if registered non-protected symbols exceed cap
+    if (this.klineCache.size > maxSymbols) {
+      for (const sym of Array.from(this.klineCache.keys())) {
+        if (this.klineCache.size <= maxSymbols) break;
+        if (activeProtected.has(sym)) continue;
+        const tfs = this.registeredSymbolTfs.get(sym);
+        const isPosProtected = tfs ? Array.from(tfs).some(tf => klineMultiTfStore.isProtectedKey(sym, tf)) : false;
+        if (isPosProtected) continue;
+        this.unregisterSymbol(sym);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   public destroy(): void {
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
+    for (const timer of this.evictionTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.evictionTimers.clear();
     this.klineUpdateBuffer.clear();
   }
 }

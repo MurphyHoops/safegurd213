@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Zap, TrendingUp, TrendingDown, ShieldAlert, DollarSign, ArrowRight } from 'lucide-react';
+import { X, Zap, TrendingUp, TrendingDown } from 'lucide-react';
 import { PositionSide } from '../types';
 import { formatPrice } from '../services/symbolUtils';
 import { getCoinChineseName } from '../services/coinNames';

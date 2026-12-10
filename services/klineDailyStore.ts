@@ -223,12 +223,24 @@ class KlineDailyStore {
     /**
      * 🛡️ [内存卫兵]: 彻底清理旧/非活跃 K 线对象与全局 window.KLINE_LIMIT_CACHE，防止长时间运行 OOM 崩溃
      */
-    public purgeStaleMemoryCache(): void {
+    public purgeStaleMemoryCache(aggressive: boolean = false): void {
         const now = Date.now();
-        if (this.memoryMap.size > 200) {
+        const maxDailyEntries = aggressive ? 100 : 150;
+        const maxAgeMs = aggressive ? 15 * 60 * 1000 : 30 * 60 * 1000;
+        if (aggressive || this.memoryMap.size > 200) {
             for (const [key, entry] of this.memoryMap.entries()) {
-                if (now - entry.timestamp > 30 * 60 * 1000 || this.memoryMap.size > 150) {
+                if (now - entry.timestamp > maxAgeMs || this.memoryMap.size > maxDailyEntries) {
                     this.memoryMap.delete(key);
+                }
+            }
+        }
+
+        const maxShortlistEntries = aggressive ? 100 : 200;
+        if (aggressive || this.shortlistTfMemoryMap.size > maxShortlistEntries) {
+            for (const [key, entry] of this.shortlistTfMemoryMap.entries()) {
+                if (klineMultiTfStore.isProtectedKey(entry.symbol, entry.tf)) continue;
+                if (now - entry.timestamp > maxAgeMs || this.shortlistTfMemoryMap.size > maxShortlistEntries) {
+                    this.shortlistTfMemoryMap.delete(key);
                 }
             }
         }
@@ -237,8 +249,9 @@ class KlineDailyStore {
             const winCache = (window as any).KLINE_LIMIT_CACHE;
             if (winCache && typeof winCache === 'object') {
                 const keys = Object.keys(winCache);
-                if (keys.length > 300) {
-                    const toDelete = keys.slice(0, keys.length - 120);
+                const winCap = aggressive ? 80 : 120;
+                if (keys.length > (aggressive ? 150 : 300)) {
+                    const toDelete = keys.slice(0, keys.length - winCap);
                     for (const k of toDelete) {
                         delete winCache[k];
                     }
@@ -393,6 +406,10 @@ class KlineDailyStore {
             rawList.push(entry);
         });
 
+        if (this.pendingTickerSaves.length > 1000) {
+            this.pendingTickerSaves = this.pendingTickerSaves.slice(-1000);
+        }
+
         // 🏛️ [全量市场币种持久保留]: 保留所有有效的 USDT 交易对行情缓存，绝不因 1 分钟未推送而蒸发清空！
         const uniqueEntries = new Map<string, CachedTickerEntry>();
         this.tickerMemoryMap.forEach(v => {
@@ -465,6 +482,9 @@ class KlineDailyStore {
 
         this.shortlistTfMemoryMap.set(key, entry);
         this.pendingShortlistSaves.push(entry);
+        if (this.pendingShortlistSaves.length > 500) {
+            this.pendingShortlistSaves = this.pendingShortlistSaves.slice(-500);
+        }
 
         // 防抖异步持久化到 IndexedDB
         if (this.db && !this.shortlistSaveTimer) {

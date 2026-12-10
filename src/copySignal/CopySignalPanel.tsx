@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Minus, Maximize2, Activity, ChevronDown, ChevronRight, BookOpen } from 'lucide-react';
 import { copySignalEngine } from './copySignalEngine';
-import { copySignalStore } from './copySignalStore';
+import { copySignalStore, getNextDefaultScoutName } from './copySignalStore';
 import {
   CopySignalPersistedState,
   ExitStrategyMode,
@@ -81,6 +81,21 @@ export const ScoutLauncherButton: React.FC<{ onClick: () => void }> = ({ onClick
   );
 };
 
+export interface CopySignalMappingBodyProps {
+  getMarkPrice?: (symbol: string) => number | undefined;
+  systemSettings?: SystemSettings;
+  onUpdateSystemSetting?: (key: keyof SystemSettings, value: any) => void;
+  selectedScoutId?: string;
+  onSelectScoutId?: (scoutId: string) => void;
+  onAddScout?: () => void;
+  onRemoveScout?: (scoutId: string) => void;
+  onScoutChannelChanged?: (scout: ScoutAccountConfig, nextExchange: ScoutExchangeType) => void;
+  onFirstEntryToggled?: (scoutId: string, onlyFirst: boolean) => void;
+  onBackupImported?: () => void;
+  onRequestLiveModeSwitch?: () => void;
+  embeddedInHub?: boolean;
+}
+
 /**
  * 侦察兵跟单映射完整控制台弹窗（支持最小化至主页面右下角，排在「扫描终端运行中」右侧）
  */
@@ -94,15 +109,6 @@ export const CopySignalModal: React.FC<{
   const [state, setState] = useState<CopySignalPersistedState>(() =>
     copySignalStore.getState()
   );
-  const [blacklistDraft, setBlacklistDraft] = useState<string>(() =>
-    copySignalStore.getState().globalConfig.symbolBlacklist.join(', ')
-  );
-  const [showBinanceMainConfig, setShowBinanceMainConfig] = useState<boolean>(false);
-  const [showOkxMainConfig, setShowOkxMainConfig] = useState<boolean>(false);
-  const [showGuide, setShowGuide] = useState<boolean>(true);
-  const [verifyStateMap, setVerifyStateMap] = useState<
-    Record<string, { testing: boolean; ok?: boolean; text?: string }>
-  >({});
   const [isMinimized, setIsMinimized] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SCOUT_MINIMIZED_KEY) === 'true';
@@ -110,22 +116,7 @@ export const CopySignalModal: React.FC<{
       return false;
     }
   });
-  const [saveNotice, setSaveNotice] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
-  const [importRefreshKey, setImportRefreshKey] = useState<number>(0);
   const [confirmLiveSwitch, setConfirmLiveSwitch] = useState<boolean>(false);
-  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
-  const saveNoticeTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (saveNoticeTimerRef.current !== null) {
-        window.clearTimeout(saveNoticeTimerRef.current);
-      }
-    };
-  }, []);
 
   useEffect(() => copySignalStore.subscribe(setState), []);
 
@@ -166,8 +157,7 @@ export const CopySignalModal: React.FC<{
 
   if (!open && !isMinimized) return null;
 
-  const { globalConfig, scouts, slots, logs } = state;
-  const activeSlots = slots.filter((s) => s.status === 'ACTIVE');
+  const { globalConfig } = state;
 
   if (isMinimized) {
     return (
@@ -187,6 +177,146 @@ export const CopySignalModal: React.FC<{
       </div>
     );
   }
+
+  const handleHeaderToggleRunMode = () => {
+    if (globalConfig.runMode === 'SIMULATION') {
+      setConfirmLiveSwitch((prev) => !prev);
+    } else {
+      setConfirmLiveSwitch(false);
+      copySignalStore.updateGlobalConfig({ runMode: 'SIMULATION' });
+      copySignalStore.appendLog({
+        scoutName: 'SYSTEM',
+        symbol: 'MODE',
+        side: 'LONG',
+        action: '运行模式切换',
+        detail: '已切换为【模拟演练模式】（仅记录虚拟槽位，不向主账号发送实盘订单）',
+        level: 'INFO',
+      });
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-6xl max-h-[92vh] bg-[#0b111e] border border-cyan-500/40 rounded-xl shadow-2xl flex flex-col overflow-hidden text-slate-200">
+        {/* 顶部标题与模式控制 */}
+        <div className="px-5 py-3.5 bg-[#0f172a] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <span className="text-base md:text-lg font-bold text-cyan-400">
+              🛰️ 侦察兵跟单映射控制台
+            </span>
+            <span className="text-xs text-slate-400">
+              多源独立隔离 · 非对称防爆仓接管 · 虚拟子账本独立控制
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleHeaderToggleRunMode}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                globalConfig.runMode === 'LIVE'
+                  ? 'bg-emerald-600/20 border-emerald-400 text-emerald-300 hover:bg-emerald-600/30'
+                  : 'bg-amber-500/20 border-amber-400 text-amber-300 hover:bg-amber-500/30'
+              }`}
+            >
+              {globalConfig.runMode === 'LIVE'
+                ? '🟢 当前：实盘映射模式（点击切回模拟）'
+                : '🟡 当前：模拟演练模式（免IP弹窗 · 点击切实盘）'}
+            </button>
+            <button
+              type="button"
+              onClick={handleMinimize}
+              title="最小化至主页面右下角后台运行"
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Minus size={14} />
+              <span>最小化</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleFullClose}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs cursor-pointer whitespace-nowrap shrink-0"
+            >
+              关闭面板 ✕
+            </button>
+          </div>
+        </div>
+
+        <CopySignalMappingBody
+          getMarkPrice={getMarkPrice}
+          systemSettings={systemSettings}
+          onUpdateSystemSetting={onUpdateSystemSetting}
+          externalConfirmLiveSwitch={confirmLiveSwitch}
+          onSetExternalConfirmLiveSwitch={setConfirmLiveSwitch}
+        />
+      </div>
+    </div>
+  );
+};
+
+export function CopySignalMappingBody({
+  getMarkPrice,
+  systemSettings,
+  onUpdateSystemSetting,
+  selectedScoutId,
+  onSelectScoutId,
+  onAddScout: externalAddScout,
+  onRemoveScout: externalRemoveScout,
+  onScoutChannelChanged,
+  onFirstEntryToggled,
+  onBackupImported,
+  externalConfirmLiveSwitch,
+  onSetExternalConfirmLiveSwitch,
+  embeddedInHub = false,
+}: CopySignalMappingBodyProps & {
+  externalConfirmLiveSwitch?: boolean;
+  onSetExternalConfirmLiveSwitch?: (val: boolean) => void;
+}) {
+  const [state, setState] = useState<CopySignalPersistedState>(() =>
+    copySignalStore.getState()
+  );
+  const [blacklistDraft, setBlacklistDraft] = useState<string>(() =>
+    copySignalStore.getState().globalConfig.symbolBlacklist.join(', ')
+  );
+  const [showBinanceMainConfig, setShowBinanceMainConfig] = useState<boolean>(false);
+  const [showOkxMainConfig, setShowOkxMainConfig] = useState<boolean>(false);
+  const [showGuide, setShowGuide] = useState<boolean>(true);
+  const [verifyStateMap, setVerifyStateMap] = useState<
+    Record<string, { testing: boolean; ok?: boolean; text?: string }>
+  >({});
+  const [saveNotice, setSaveNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [importRefreshKey, setImportRefreshKey] = useState<number>(0);
+  const [internalConfirmLiveSwitch, setInternalConfirmLiveSwitch] = useState<boolean>(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveNoticeTimerRef = useRef<number | null>(null);
+
+  const confirmLiveSwitch =
+    externalConfirmLiveSwitch !== undefined ? externalConfirmLiveSwitch : internalConfirmLiveSwitch;
+  const setConfirmLiveSwitch = (val: boolean | ((prev: boolean) => boolean)) => {
+    const next = typeof val === 'function' ? val(confirmLiveSwitch) : val;
+    setInternalConfirmLiveSwitch(next);
+    onSetExternalConfirmLiveSwitch?.(next);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveNoticeTimerRef.current !== null) {
+        window.clearTimeout(saveNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => copySignalStore.subscribe(setState), []);
+
+  useEffect(() => {
+    setBlacklistDraft(state.globalConfig.symbolBlacklist.join(', '));
+  }, [state.globalConfig.symbolBlacklist]);
+
+  const { globalConfig, scouts, slots, logs } = state;
+  const activeSlots = slots.filter((s) => s.status === 'ACTIVE');
 
   const handleToggleRunMode = () => {
     if (globalConfig.runMode === 'SIMULATION') {
@@ -219,10 +349,13 @@ export const CopySignalModal: React.FC<{
   };
 
   const handleAddScout = () => {
-    const idx = scouts.length + 1;
+    if (externalAddScout) {
+      externalAddScout();
+      return;
+    }
     const newScout: ScoutAccountConfig = {
       id: `SCOUT_${Date.now()}`,
-      name: `侦察兵${idx}号 - 带单员${idx}`,
+      name: getNextDefaultScoutName(scouts),
       exchange: 'OKX',
       targetExchange: 'ACTIVE',
       apiKey: '',
@@ -332,6 +465,7 @@ export const CopySignalModal: React.FC<{
 
       const { importedCount } = copySignalStore.importScoutsBackup(parsed);
       setImportRefreshKey((k) => k + 1);
+      onBackupImported?.();
       showSaveNotice('success', `✅ 已成功导入并恢复 ${importedCount} 个侦察兵账号配置（已自动保存至本地）`);
       copySignalStore.appendLog({
         scoutName: 'SYSTEM',
@@ -390,6 +524,12 @@ export const CopySignalModal: React.FC<{
           return;
         }
       }
+      setVerifyStateMap((prev) => {
+        if (!(scout.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[scout.id];
+        return next;
+      });
       copySignalEngine.startScoutWatcher(scout.id);
     } else {
       copySignalEngine.stopScoutWatcher(scout.id, true);
@@ -501,8 +641,20 @@ export const CopySignalModal: React.FC<{
 
         copySignalStore.updateScoutPatch(scout.id, {
           detectedPositions: normalizedDetected,
-          ...(leadInfo ? { leadInfo } : {}),
+          ...(leadInfo
+            ? {
+                leadInfo,
+                leadTraderId: leadInfo.portfolioId,
+                ...(leadInfo.nickname ? { leadTraderName: leadInfo.nickname } : {}),
+              }
+            : {}),
           ...(okxProbeTrace ? { okxProbeTrace } : {}),
+          ...(!data.positionHidden && !scout.enabled
+            ? {
+                errorMsg: undefined,
+                ...(scout.wsStatus === 'ERROR' ? { wsStatus: 'DISCONNECTED' as const } : {}),
+              }
+            : {}),
           ...(rawBal && typeof rawBal === 'object'
             ? {
                 accountBalance: {
@@ -550,7 +702,12 @@ export const CopySignalModal: React.FC<{
             okxProbeTrace: data.okxProbeTrace.map(String),
           });
         }
-        const errText = `❌ ${data?.error || '连接校验失败'}`;
+        const rawErr = String(data?.error || '').trim();
+        const friendlyErr =
+          rawErr && !/^no message available$/i.test(rawErr)
+            ? rawErr
+            : `连接校验失败 (HTTP ${res.status} · 阶段：校验信号源)，请核对带单 ID 或公开持仓设置`;
+        const errText = `❌ ${friendlyErr}`;
         setVerifyStateMap((prev) => ({
           ...prev,
           [scout.id]: { testing: false, ok: false, text: errText },
@@ -569,52 +726,7 @@ export const CopySignalModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-6xl max-h-[92vh] bg-[#0b111e] border border-cyan-500/40 rounded-xl shadow-2xl flex flex-col overflow-hidden text-slate-200">
-        {/* 顶部标题与模式控制 */}
-        <div className="px-5 py-3.5 bg-[#0f172a] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <span className="text-base md:text-lg font-bold text-cyan-400">
-              🛰️ 侦察兵跟单映射控制台
-            </span>
-            <span className="text-xs text-slate-400">
-              多源独立隔离 · 非对称防爆仓接管 · 虚拟子账本独立控制
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleToggleRunMode}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                globalConfig.runMode === 'LIVE'
-                  ? 'bg-emerald-600/20 border-emerald-400 text-emerald-300 hover:bg-emerald-600/30'
-                  : 'bg-amber-500/20 border-amber-400 text-amber-300 hover:bg-amber-500/30'
-              }`}
-            >
-              {globalConfig.runMode === 'LIVE'
-                ? '🟢 当前：实盘映射模式（点击切回模拟）'
-                : '🟡 当前：模拟演练模式（免IP弹窗 · 点击切实盘）'}
-            </button>
-            <button
-              type="button"
-              onClick={handleMinimize}
-              title="最小化至主页面右下角后台运行"
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Minus size={14} />
-              <span>最小化</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleFullClose}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs cursor-pointer whitespace-nowrap shrink-0"
-            >
-              关闭面板 ✕
-            </button>
-          </div>
-        </div>
-
+    <div className={embeddedInHub ? 'flex-1 min-h-0 flex flex-col overflow-hidden text-slate-200' : 'flex-1 min-h-0 flex flex-col overflow-hidden text-slate-200'}>
         {confirmLiveSwitch && globalConfig.runMode === 'SIMULATION' && (
           <div className="px-5 py-2.5 bg-amber-950/60 border-b border-amber-500/50 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="text-amber-200 font-medium">
@@ -768,6 +880,7 @@ export const CopySignalModal: React.FC<{
               <div>
                 <label className="block text-slate-400 mb-1">跟单总保证金占用上限 (%)</label>
                 <input
+                  key={`margin-${globalConfig.maxTotalMarginPct}-${importRefreshKey}`}
                   type="text"
                   defaultValue={globalConfig.maxTotalMarginPct}
                   onBlur={(e) => {
@@ -782,6 +895,7 @@ export const CopySignalModal: React.FC<{
               <div>
                 <label className="block text-slate-400 mb-1">防爆仓同时接管上限 (币种数)</label>
                 <input
+                  key={`rescues-${globalConfig.maxConcurrentRescues}-${importRefreshKey}`}
                   type="text"
                   defaultValue={globalConfig.maxConcurrentRescues}
                   onBlur={(e) => {
@@ -796,6 +910,7 @@ export const CopySignalModal: React.FC<{
               <div>
                 <label className="block text-slate-400 mb-1">最小 24H 成交额门槛 (万 USDT)</label>
                 <input
+                  key={`minvol-${globalConfig.min24hVolumeUsdt}-${importRefreshKey}`}
                   type="text"
                   defaultValue={globalConfig.min24hVolumeUsdt / 10000}
                   onBlur={(e) => {
@@ -1038,21 +1153,35 @@ export const CopySignalModal: React.FC<{
                   const verifyState = verifyStateMap[scout.id];
                   const exchangeType = scout.exchange || 'BINANCE';
 
+                  const isSelected = Boolean(selectedScoutId && scout.id === selectedScoutId);
+
                   return (
                     <div
                       key={`${scout.id}-${importRefreshKey}`}
-                      className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-3.5"
+                      onClick={() => onSelectScoutId?.(scout.id)}
+                      className={`p-4 rounded-xl bg-slate-900/90 border space-y-3.5 transition-colors ${
+                        isSelected
+                          ? 'border-cyan-500/70 ring-1 ring-cyan-500/25'
+                          : 'border-slate-800 hover:border-slate-700'
+                      }`}
                     >
                       {/* 卡片顶栏：名称 + 连接/启停/删除操作 */}
                       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
-                        <input
-                          type="text"
-                          value={scout.name}
-                          onChange={(e) =>
-                            copySignalStore.updateScoutPatch(scout.id, { name: e.target.value })
-                          }
-                          className="min-w-0 flex-1 bg-transparent font-bold text-sm text-cyan-300 focus:outline-none border-b border-transparent focus:border-cyan-500"
-                        />
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {isSelected && (
+                            <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold shrink-0">
+                              当前槽位
+                            </span>
+                          )}
+                          <input
+                            type="text"
+                            value={scout.name}
+                            onChange={(e) =>
+                              copySignalStore.updateScoutPatch(scout.id, { name: e.target.value })
+                            }
+                            className="min-w-0 flex-1 bg-transparent font-bold text-sm text-cyan-300 focus:outline-none border-b border-transparent focus:border-cyan-500"
+                          />
+                        </div>
                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                           <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 whitespace-nowrap shrink-0">
                             {scout.wsStatus === 'CONNECTED'
@@ -1066,14 +1195,20 @@ export const CopySignalModal: React.FC<{
                           <button
                             type="button"
                             disabled={Boolean(verifyState?.testing)}
-                            onClick={() => handleVerifyScoutConnection(scout)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleVerifyScoutConnection(scout);
+                            }}
                             className="px-2.5 py-1 rounded text-xs font-semibold bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 border border-cyan-500/50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors whitespace-nowrap shrink-0"
                           >
                             {verifyState?.testing ? '检测中...' : '🔍 验证连接'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleToggleScoutEnabled(scout)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleScoutEnabled(scout);
+                            }}
                             className={`px-2.5 py-1 rounded text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                               isRunning
                                 ? 'bg-amber-600/30 text-amber-200 border border-amber-500/50 hover:bg-amber-600/40'
@@ -1084,9 +1219,14 @@ export const CopySignalModal: React.FC<{
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              copySignalEngine.stopScoutWatcher(scout.id, true);
-                              copySignalStore.removeScout(scout.id);
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (externalRemoveScout) {
+                                externalRemoveScout(scout.id);
+                              } else {
+                                copySignalEngine.stopScoutWatcher(scout.id, true);
+                                copySignalStore.removeScout(scout.id);
+                              }
                             }}
                             className="px-2 py-1 rounded bg-rose-950/60 text-rose-300 text-xs hover:bg-rose-900/60 cursor-pointer whitespace-nowrap shrink-0"
                           >
@@ -1095,23 +1235,51 @@ export const CopySignalModal: React.FC<{
                         </div>
                       </div>
 
-                      {verifyState?.text && (
-                        <div
-                          className={`text-xs px-2.5 py-1.5 rounded border ${
-                            verifyState.ok
-                              ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
-                              : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
-                          }`}
-                        >
-                          {verifyState.text}
-                        </div>
-                      )}
+                      {(() => {
+                        const normalizeAlertMsg = (msg?: string) =>
+                          (msg || '').replace(/^[❌⚠️✅]\s*/u, '').trim();
+                        const cleanVerifyMsg = normalizeAlertMsg(verifyState?.text);
+                        const cleanScoutErrorMsg = normalizeAlertMsg(scout.errorMsg);
+                        const showVerifyBox = Boolean(verifyState?.text);
+                        const showScoutErrorBox = Boolean(
+                          cleanScoutErrorMsg &&
+                            (!showVerifyBox ||
+                              verifyState?.ok ||
+                              cleanVerifyMsg !== cleanScoutErrorMsg)
+                        );
+                        const isVerifyWarn = Boolean(
+                          verifyState?.text && !verifyState.ok && verifyState.text.trim().startsWith('⚠️')
+                        );
+                        const scoutErrText = scout.errorMsg?.trim() || '';
+                        const formattedScoutErr =
+                          scoutErrText.startsWith('⚠️') || scoutErrText.startsWith('❌')
+                            ? scoutErrText
+                            : `⚠️ ${scoutErrText}`;
 
-                      {scout.errorMsg && (
-                        <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-500/30 px-2.5 py-1.5 rounded">
-                          ⚠️ {scout.errorMsg}
-                        </div>
-                      )}
+                        return (
+                          <>
+                            {showVerifyBox && verifyState?.text && (
+                              <div
+                                className={`text-xs px-2.5 py-1.5 rounded border ${
+                                  verifyState.ok
+                                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                                    : isVerifyWarn
+                                      ? 'bg-amber-950/45 border-amber-500/40 text-amber-200'
+                                      : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                                }`}
+                              >
+                                {verifyState.text}
+                              </div>
+                            )}
+
+                            {showScoutErrorBox && (
+                              <div className="text-xs text-amber-200 bg-amber-950/45 border border-amber-500/40 px-2.5 py-1.5 rounded">
+                                {formattedScoutErr}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
 
                       {/* 第 1 组 · 信号源与去向（盯谁抓单 & 去哪开仓） */}
                       <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80 space-y-2.5 text-xs">
@@ -1130,16 +1298,18 @@ export const CopySignalModal: React.FC<{
                             <select
                               value={exchangeType}
                               disabled={Boolean(scout.enabled)}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextExchange = e.target.value as ScoutExchangeType;
                                 copySignalStore.updateScoutPatch(scout.id, {
-                                  exchange: e.target.value as ScoutExchangeType,
+                                  exchange: nextExchange,
                                   accountBalance: undefined,
                                   detectedPositions: undefined,
                                   okxProbeTrace: undefined,
                                   leadInfo: undefined,
                                   errorMsg: undefined,
-                                })
-                              }
+                                });
+                                onScoutChannelChanged?.(scout, nextExchange);
+                              }}
                               className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-cyan-200"
                             >
                               <option value="OKX">欧易统一账户 (OKX · 支持跟单直读)</option>
@@ -1279,6 +1449,7 @@ export const CopySignalModal: React.FC<{
                                 单笔开仓名义价值 (USDT·免疫杠杆差)
                               </label>
                               <input
+                                key={`notional-${scout.id}-${scout.notionalUsdt}-${importRefreshKey}`}
                                 type="text"
                                 defaultValue={scout.notionalUsdt}
                                 onBlur={(e) => {
@@ -1298,6 +1469,7 @@ export const CopySignalModal: React.FC<{
                                     缩放倍数 (如 0.5=跟一半, 2.0=两倍)
                                   </label>
                                   <input
+                                    key={`ratio-${scout.id}-${scout.sizeRatio ?? 1}-${importRefreshKey}`}
                                     type="number"
                                     step="0.1"
                                     min="0.01"
@@ -1317,6 +1489,7 @@ export const CopySignalModal: React.FC<{
                                   单笔最大资金封顶 (USDT)
                                 </label>
                                 <input
+                                  key={`maxnotional-${scout.id}-${scout.maxNotionalUsdt ?? 500}-${importRefreshKey}`}
                                   type="text"
                                   defaultValue={scout.maxNotionalUsdt ?? 500}
                                   onBlur={(e) => {
@@ -1349,6 +1522,7 @@ export const CopySignalModal: React.FC<{
                           <div>
                             <label className="block text-slate-400 mb-1">最大滑点熔断 (%)</label>
                             <input
+                              key={`slip-${scout.id}-${scout.maxSlippagePct}-${importRefreshKey}`}
                               type="text"
                               defaultValue={scout.maxSlippagePct}
                               onBlur={(e) => {
@@ -1396,6 +1570,7 @@ export const CopySignalModal: React.FC<{
                               触发防爆仓接管浮亏线 (% · 不含杠杆)
                             </label>
                             <input
+                              key={`rescue-${scout.id}-${scout.rescueTriggerLossPct}-${importRefreshKey}`}
                               type="text"
                               defaultValue={scout.rescueTriggerLossPct}
                               onBlur={(e) => {
@@ -1413,11 +1588,13 @@ export const CopySignalModal: React.FC<{
                           <input
                             type="checkbox"
                             checked={scout.onlyFirstEntryPerSymbol}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
                               copySignalStore.updateScoutPatch(scout.id, {
-                                onlyFirstEntryPerSymbol: e.target.checked,
-                              })
-                            }
+                                onlyFirstEntryPerSymbol: nextChecked,
+                              });
+                              onFirstEntryToggled?.(scout.id, nextChecked);
+                            }}
                           />
                           <span>同币种同方向仅跟首单（拦截该带单员的连续加仓，防重仓扛单）</span>
                         </label>
@@ -1766,7 +1943,6 @@ export const CopySignalModal: React.FC<{
             </div>
           </section>
         </div>
-      </div>
     </div>
   );
-};
+}

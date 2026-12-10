@@ -4,6 +4,8 @@ import { useGrandCrossing } from './useGrandCrossing';
 import { ScannerItem, ScanConfig, List2Config } from '../../components/Scanner/scannerTypes';
 import List2_GrandCrossing from './components/List2_GrandCrossing';
 import { normalizeSymbol } from '../../services/symbolUtils';
+import { applyStrictRegimePreset, detectList1RegimeMode } from '../../services/rules/list2_strict_rules';
+import { validateList2GroupedResultAlignment } from '../../services/rules/list2_signal_validation';
 
 interface Props {
     networkStatus?: 'healthy' | 'delayed' | 'disconnected';
@@ -22,6 +24,7 @@ interface Props {
     isBackground?: boolean;
     activePositions?: any[]; // Active positions for standby buffer
     executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
+    onAllList2Update?: (items: ScannerItem[], config: List2Config) => void;
 }
 
 const DEFAULT_CONFIG: List2Config = {
@@ -47,28 +50,52 @@ const DEFAULT_CONFIG: List2Config = {
     strictFiltering: true,
     strictVolWindow: 3,
     strictMinQuoteVolume: 100000,
+    autoScaleTurnoverByTimeframe: true,
+    baseTurnoverPerMinuteU: 10000,
+    autoScaleAmplitudeByTimeframe: true,
     enableConsecutiveVolRise: true,
     consecutiveVolBars: 2,
     viewMode: 'ALL',
     syncDirectionFilterToList3: false,
+    autoPopupMode: 'on_cross',
     enableEma30PreWait: true,
-    ema30PreWaitBars: 5
+    ema30PreWaitBars: 5,
+    maCrossMode: 'ema10_cross_ema30',
+    enableEma10CrossEma30: true,
+    enableSingleKCross4Ema: false,
+    crossHoldBars: 4,
+    requireFollowThroughCandleDirection: true,
+    requireSignalBeyondCrossClose: true,
+    regimeMode: 'auto',
+    oiChange1hThresholdPct: 3.0,
+    fundingRateThresholdPct: 0.025,
+    ema20FilterMode: 'pullback_ema10',
+    requireAntAccumulation: false,
+    antLookbackBars: 16,
+    antMinRSquared: 0.70,
+    antMinTakerImbalancePct: 54,
+    antMinSlopePct: 1.5,
+    antMaxSlopePct: 7.0,
+    antMinAvgTurnoverPerMinU: 5000
 };
 
 export const GrandCrossingModule: React.FC<Props> = ({ 
-    networkStatus, candidates, onResultsUpdate, scanConfig, setScanConfig, setChartData, initialConfig, directMode = false, onLog, onRemoveSignalReady, strategyId, isBackground = false, activePositions, executeTradeSafe
+    networkStatus, candidates, onResultsUpdate, scanConfig, setScanConfig, setChartData, initialConfig, directMode = false, onLog, onRemoveSignalReady, strategyId, isBackground = false, activePositions, executeTradeSafe, onAllList2Update
 }) => {
     
     // 🔒 [DATA INTEGRITY]: 列表2直接无缝承接列表1（市场初筛）推送的全部候选币种进行全周期多维穿透扫描
     const { 
         config, setConfig, list2, status, scanText, countdowns, tfCounts, activeScanTfs, scanningSymbols, lastScanTime, diagnostics, totalScanCount, removeItem, clearItems, removeSignal, diagnoseSingleSymbol
-    } = useGrandCrossing(candidates || [], initialConfig || DEFAULT_CONFIG, directMode, onLog, strategyId);
+    } = useGrandCrossing(candidates || [], initialConfig || DEFAULT_CONFIG, directMode, onLog, strategyId, scanConfig);
 
     const onRemoveSignalReadyRef = React.useRef(onRemoveSignalReady);
     onRemoveSignalReadyRef.current = onRemoveSignalReady;
 
     const onResultsUpdateRef = React.useRef(onResultsUpdate);
     onResultsUpdateRef.current = onResultsUpdate;
+
+    const onAllList2UpdateRef = React.useRef(onAllList2Update);
+    onAllList2UpdateRef.current = onAllList2Update;
 
     // Expose removeSignal to parent
     useEffect(() => {
@@ -83,6 +110,36 @@ export const GrandCrossingModule: React.FC<Props> = ({
             (window as any).SAVIOR_LIST2_ACTIVE_TIMEFRAMES = config.timeframes;
         }
     }, [config?.timeframes]);
+
+    // 🔗 [STRICT RULES 场景自动联动]: 当处于 auto 模式时，监听列表1场景变化或旧配置首次补全，自动应用对应预设
+    const detectedList1Regime = React.useMemo(() => detectList1RegimeMode(scanConfig), [scanConfig]);
+    const lastDetectedRegimeRef = React.useRef<string | null>(null);
+    useEffect(() => {
+        const activeRegimeMode = config?.regimeMode ?? 'auto';
+        const needsLegacyHydration =
+            config?.oiChange1hThresholdPct === undefined ||
+            config?.fundingRateThresholdPct === undefined ||
+            config?.ema20FilterMode === undefined;
+
+        if (activeRegimeMode === 'auto') {
+            const regimeChanged =
+                lastDetectedRegimeRef.current !== null &&
+                lastDetectedRegimeRef.current !== detectedList1Regime;
+
+            if (needsLegacyHydration || regimeChanged) {
+                setConfig((prev) => applyStrictRegimePreset(prev, 'auto', scanConfig));
+            }
+        }
+        lastDetectedRegimeRef.current = detectedList1Regime;
+    }, [
+        detectedList1Regime,
+        config?.regimeMode,
+        config?.oiChange1hThresholdPct,
+        config?.fundingRateThresholdPct,
+        config?.ema20FilterMode,
+        scanConfig,
+        setConfig,
+    ]);
 
     // Active open position symbols for position standby buffer (stabilized string hash key to avoid Set reference churn)
     const openPositionSymbolsKey = React.useMemo(() => {
@@ -150,10 +207,12 @@ export const GrandCrossingModule: React.FC<Props> = ({
             return !openPositionSymbols.has(norm);
         });
 
-        // 🔒 [USER MANDATORY RULE] 列表3承接列表2所有“非待定且非折叠等待”数据 (正式完成EMA40穿越并收盘确立)
+        // 🔒 [USER MANDATORY RULE] 列表3承接列表2所有“非待定、非折叠等待且通过最终信号K线组合门禁”的数据
         outputList = outputList.map(item => {
             if (!item || !item.groupedResults || item.groupedResults.length === 0) return null;
-            const validResults = item.groupedResults.filter(r => !r.isPendingGray && !r.isPreWaitEma30 && !r.isWaitDivergencePending);
+            const validResults = item.groupedResults.filter(
+                r => !r.isPendingGray && !r.isPreWaitEma30 && !r.isWaitDivergencePending && validateList2GroupedResultAlignment(r).passed
+            );
             if (validResults.length === 0) return null;
             return {
                 ...item,
@@ -193,6 +252,24 @@ export const GrandCrossingModule: React.FC<Props> = ({
             onResultsUpdateRef.current?.(outputList);
         }
     }, [sanitizedList2, config?.syncDirectionFilterToList3, config?.viewMode, openPositionSymbolsKey]);
+
+    // 🔍 只读全量列表2快照同步（包含蓄势等待/等待发散/变灰待定/持仓避让，仅用于漏斗卡点透视，不影响任何下游流转）
+    const lastAllList2SigRef = React.useRef<string>('');
+    useEffect(() => {
+        if (isBackground || !onAllList2UpdateRef.current) return;
+        const listSig = (sanitizedList2 || []).map(item => {
+            const sigs = (item.groupedResults || [])
+                .map(r => `${r.tf}_${r.direction}_${r.isPendingGray ? 1 : 0}_${r.isPreWaitEma30 ? 1 : 0}_${r.isWaitDivergencePending ? 1 : 0}_${r.signalTime ?? 0}`)
+                .join(';');
+            return `${item.symbol}:${item.direction}:${item.isPreWaitEma30 ? 1 : 0}:${sigs}`;
+        }).join('|');
+        const cfgSig = `${config?.viewMode || 'ALL'}_${config?.syncDirectionFilterToList3 ? 1 : 0}_${config?.enableEma30PreWait ? 1 : 0}_${(config?.timeframes || []).join(',')}`;
+        const fullSig = `${cfgSig}::${listSig}`;
+        if (fullSig !== lastAllList2SigRef.current) {
+            lastAllList2SigRef.current = fullSig;
+            onAllList2UpdateRef.current(sanitizedList2, config);
+        }
+    }, [isBackground, sanitizedList2, config]);
 
     // --- LOCAL UI STATE ---
     const [activeFilterTf, setActiveFilterTf] = useState<string | null>(null);

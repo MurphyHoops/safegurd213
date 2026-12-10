@@ -13,6 +13,7 @@ import { ScannerVisualizerModal } from '../../../components/ScannerVisualizerMod
 import { ScannerHistoryModal } from './ScannerHistoryModal';
 
 import { normalizeSymbol } from '../../../services/symbolUtils';
+import { resolveTriggerSourcesFromItem } from '../../../services/triggerSourceUtils';
 
 interface Props {
     config: List4Config;
@@ -140,6 +141,7 @@ const List4_Momentum: React.FC<Props> = ({ config, setConfig, list4, list3Config
                                 highlightTime: i.enterList4Time,
                                 showAuditLines: false,
                                 list4Config: config,
+                                triggerSources: resolveTriggerSourcesFromItem(i, i.tf || '15m', i.direction),
                                 source: 'list4',
                                 viewMode: 'SIGNAL'
                             };

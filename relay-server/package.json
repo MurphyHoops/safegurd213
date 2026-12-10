@@ -1,0 +1,14 @@
+{
+  "name": "savior-lead-trader-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent commercial relay & 5-minute warmup cache server for OKX and Binance copy-trading leaderboards",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

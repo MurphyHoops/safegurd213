@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldAlert, Copy, Check, Volume2, VolumeX, RefreshCw, AlertOctagon, Wifi, Server, CheckCircle2 } from 'lucide-react';
+import { ShieldAlert, Copy, Check, Volume2, VolumeX, RefreshCw, AlertOctagon, Server, CheckCircle2 } from 'lucide-react';
+import { isIpInWhitelist } from '../services/ipWhitelistService';
 
 export interface IncidentStateData {
   status: 'HEALTHY' | 'IP_DRIFT_LOCK' | 'EXCHANGE_OUTAGE' | 'LOCAL_NETWORK_DOWN';
@@ -11,12 +12,14 @@ export interface IncidentStateData {
 
 interface IpOutageAlertModalProps {
   data?: IncidentStateData | null;
+  isRealTradingBinance?: boolean;
   onClose?: () => void;
   onRecovered?: () => void;
 }
 
 export const IpOutageAlertModal: React.FC<IpOutageAlertModalProps> = ({
   data: initialData,
+  isRealTradingBinance = true,
   onClose,
   onRecovered
 }) => {
@@ -95,7 +98,12 @@ export const IpOutageAlertModal: React.FC<IpOutageAlertModalProps> = ({
     }
   } catch (_) {}
 
-  if (!incidentData || incidentData.status === 'HEALTHY' || isSameIp || isSkipped) {
+  const isSilentIpDrift = Boolean(
+    incidentData?.status === 'IP_DRIFT_LOCK' &&
+    (!isRealTradingBinance || (incidentData.currentIp && isIpInWhitelist(incidentData.currentIp) && !incidentData.reason.includes('-2015')))
+  );
+
+  if (!incidentData || incidentData.status === 'HEALTHY' || isSameIp || isSkipped || isSilentIpDrift) {
     return null;
   }
 

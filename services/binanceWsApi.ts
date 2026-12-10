@@ -42,6 +42,7 @@ class BinanceWsApiClient {
     private isConnected: boolean = false;
     private reconnectTimer: any = null;
     private pingTimer: any = null;
+    private reconnectAttempts: number = 0;
     private endpoints: string[] = [
         'wss://ws-fapi.binance.com/ws-fapi/v1',
         'wss://fstream.binance.com/ws-fapi/v1',
@@ -83,21 +84,36 @@ class BinanceWsApiClient {
     private connect() {
         if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
 
+        if (this.ws) {
+            try {
+                this.ws.onopen = null;
+                this.ws.onmessage = null;
+                this.ws.onclose = null;
+                this.ws.onerror = null;
+                this.ws.close();
+            } catch (_) {}
+            this.ws = null;
+        }
+
         const endpoint = this.endpoints[this.currentEndpointIndex];
         this.stats.activeEndpoint = endpoint;
 
         try {
-            this.ws = new WebSocket(endpoint);
+            const socket = new WebSocket(endpoint);
+            this.ws = socket;
 
-            this.ws.onopen = () => {
+            socket.onopen = () => {
+                if (this.ws !== socket) return;
                 this.isConnected = true;
+                this.reconnectAttempts = 0;
                 this.stats.isConnected = true;
                 this.stats.lastActiveTime = Date.now();
                 this.notifyStatus();
                 this.startKeepAlive();
             };
 
-            this.ws.onmessage = (event) => {
+            socket.onmessage = (event) => {
+                if (this.ws !== socket) return;
                 this.stats.lastActiveTime = Date.now();
                 try {
                     const data: WsApiResponse = JSON.parse(event.data);
@@ -123,11 +139,13 @@ class BinanceWsApiClient {
                 }
             };
 
-            this.ws.onclose = () => {
+            socket.onclose = () => {
+                if (this.ws !== socket) return;
                 this.handleDisconnect();
             };
 
-            this.ws.onerror = () => {
+            socket.onerror = () => {
+                if (this.ws !== socket) return;
                 this.handleDisconnect();
             };
 
@@ -140,6 +158,16 @@ class BinanceWsApiClient {
         this.isConnected = false;
         this.stats.isConnected = false;
         this.stopKeepAlive();
+        if (this.ws) {
+            try {
+                this.ws.onopen = null;
+                this.ws.onmessage = null;
+                this.ws.onclose = null;
+                this.ws.onerror = null;
+                this.ws.close();
+            } catch (_) {}
+            this.ws = null;
+        }
         this.notifyStatus();
 
         // Reject all pending requests immediately so callers fallback to HTTP without delay
@@ -149,13 +177,16 @@ class BinanceWsApiClient {
         });
         this.pendingRequests.clear();
 
-        // Rotate endpoint on reconnect
+        // Rotate endpoint on reconnect with exponential backoff + jitter
         if (!this.reconnectTimer) {
+            const expDelay = Math.min(1000 * Math.pow(2, Math.min(this.reconnectAttempts, 5)), 30000);
+            const jitter = Math.floor(Math.random() * 1000);
+            this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 10);
             this.reconnectTimer = setTimeout(() => {
                 this.reconnectTimer = null;
                 this.currentEndpointIndex = (this.currentEndpointIndex + 1) % this.endpoints.length;
                 this.connect();
-            }, 3000);
+            }, expDelay + jitter);
         }
     }
 

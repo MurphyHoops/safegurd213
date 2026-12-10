@@ -111,6 +111,40 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
     const activeFilterConfig: FoldedZoneFilterConfig =
         zoneFilterConfigs?.[editingZone] || DEFAULT_FOLDED_ZONE_FILTERS[editingZone];
 
+    // 数值筛选输入框本地草稿（支持清空、负号 '-' 与小数点平滑输入，失焦自动归一）
+    const [filterDrafts, setFilterDrafts] = useState<Record<string, string>>(() => ({
+        minVolume24hM: String(activeFilterConfig.minVolume24hM),
+        bottomGainMinPct: String(activeFilterConfig.bottomGainMinPct),
+        bottomGainMaxPct: String(activeFilterConfig.bottomGainMaxPct),
+        topChangeMinPct: String(activeFilterConfig.topChangeMinPct),
+        topChangeMaxPct: String(activeFilterConfig.topChangeMaxPct),
+        sidewaysMaxRangePct: String(activeFilterConfig.sidewaysMaxRangePct),
+        minVolumeChangePct:
+            activeFilterConfig.minVolumeChangePct === null ? '' : String(activeFilterConfig.minVolumeChangePct),
+    }));
+
+    useEffect(() => {
+        setFilterDrafts({
+            minVolume24hM: String(activeFilterConfig.minVolume24hM),
+            bottomGainMinPct: String(activeFilterConfig.bottomGainMinPct),
+            bottomGainMaxPct: String(activeFilterConfig.bottomGainMaxPct),
+            topChangeMinPct: String(activeFilterConfig.topChangeMinPct),
+            topChangeMaxPct: String(activeFilterConfig.topChangeMaxPct),
+            sidewaysMaxRangePct: String(activeFilterConfig.sidewaysMaxRangePct),
+            minVolumeChangePct:
+                activeFilterConfig.minVolumeChangePct === null ? '' : String(activeFilterConfig.minVolumeChangePct),
+        });
+    }, [
+        editingZone,
+        activeFilterConfig.minVolume24hM,
+        activeFilterConfig.bottomGainMinPct,
+        activeFilterConfig.bottomGainMaxPct,
+        activeFilterConfig.topChangeMinPct,
+        activeFilterConfig.topChangeMaxPct,
+        activeFilterConfig.sidewaysMaxRangePct,
+        activeFilterConfig.minVolumeChangePct,
+    ]);
+
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
     useEffect(() => {
@@ -285,20 +319,50 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
         }
     };
 
-    const updateFilterNum = (
+    const handleFilterDraftChange = (
         key: keyof FoldedZoneFilterConfig,
         rawVal: string,
         allowNegative = false,
         nullable = false
     ) => {
-        if (nullable && rawVal.trim() === '') {
+        setFilterDrafts((prev) => ({ ...prev, [key]: rawVal }));
+        const trimmed = rawVal.trim();
+        if (nullable && trimmed === '') {
             store.updateZoneFilterConfig(editingZone, { [key]: null } as Partial<FoldedZoneFilterConfig>);
             return;
         }
-        const parsed = parseFloat(rawVal);
+        if (trimmed === '' || trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+            return;
+        }
+        const parsed = Number(trimmed);
         if (!Number.isFinite(parsed)) return;
         const safeVal = allowNegative ? parsed : Math.max(0, parsed);
         store.updateZoneFilterConfig(editingZone, { [key]: safeVal } as Partial<FoldedZoneFilterConfig>);
+    };
+
+    const handleFilterDraftBlur = (
+        key: keyof FoldedZoneFilterConfig,
+        allowNegative = false,
+        nullable = false
+    ) => {
+        const raw = (filterDrafts[key] ?? '').trim();
+        if (nullable && raw === '') {
+            store.updateZoneFilterConfig(editingZone, { [key]: null } as Partial<FoldedZoneFilterConfig>);
+            setFilterDrafts((prev) => ({ ...prev, [key]: '' }));
+            return;
+        }
+        const parsed = Number(raw);
+        if (raw === '' || !Number.isFinite(parsed)) {
+            const fallback = activeFilterConfig[key];
+            setFilterDrafts((prev) => ({
+                ...prev,
+                [key]: fallback === null || fallback === undefined ? '' : String(fallback),
+            }));
+            return;
+        }
+        const safeVal = allowNegative ? parsed : Math.max(0, parsed);
+        store.updateZoneFilterConfig(editingZone, { [key]: safeVal } as Partial<FoldedZoneFilterConfig>);
+        setFilterDrafts((prev) => ({ ...prev, [key]: String(safeVal) }));
     };
 
     const updateRuleNum = (key: keyof FoldedZoneRulesConfig, rawVal: string, min = 0) => {
@@ -645,7 +709,7 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                                         onClick={() => setBatchModalScope({ type: 'ZONE', zone: z })}
                                         disabled={count === 0}
                                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 hover:bg-cyan-950/70 border border-slate-700 hover:border-cyan-500/50 text-cyan-300 text-[10px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
-                                        title={`批量放大查看${meta.label} K 线图 (每页最多12个)`}
+                                        title={`批量放大查看${meta.label} K 线图 (默认分页加载防限频)`}
                                     >
                                         <Search size={10} />
                                         <span>批量看K线</span>
@@ -744,8 +808,9 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                             type="number"
                             min={0}
                             step={1}
-                            value={activeFilterConfig.minVolume24hM}
-                            onChange={(e) => updateFilterNum('minVolume24hM', e.target.value, false)}
+                            value={filterDrafts.minVolume24hM ?? String(activeFilterConfig.minVolume24hM)}
+                            onChange={(e) => handleFilterDraftChange('minVolume24hM', e.target.value, false)}
+                            onBlur={() => handleFilterDraftBlur('minVolume24hM', false)}
                             className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-amber-300 font-bold outline-none focus:border-amber-400"
                         />
                         <span className="text-slate-400 font-mono">M</span>
@@ -781,16 +846,18 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                             <input
                                 type="number"
                                 step={0.5}
-                                value={activeFilterConfig.bottomGainMinPct}
-                                onChange={(e) => updateFilterNum('bottomGainMinPct', e.target.value, true)}
+                                value={filterDrafts.bottomGainMinPct ?? String(activeFilterConfig.bottomGainMinPct)}
+                                onChange={(e) => handleFilterDraftChange('bottomGainMinPct', e.target.value, true)}
+                                onBlur={() => handleFilterDraftBlur('bottomGainMinPct', true)}
                                 className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-emerald-300 font-bold outline-none focus:border-emerald-400"
                             />
                             <span className="text-slate-500">~</span>
                             <input
                                 type="number"
                                 step={0.5}
-                                value={activeFilterConfig.bottomGainMaxPct}
-                                onChange={(e) => updateFilterNum('bottomGainMaxPct', e.target.value, true)}
+                                value={filterDrafts.bottomGainMaxPct ?? String(activeFilterConfig.bottomGainMaxPct)}
+                                onChange={(e) => handleFilterDraftChange('bottomGainMaxPct', e.target.value, true)}
+                                onBlur={() => handleFilterDraftBlur('bottomGainMaxPct', true)}
                                 className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-emerald-300 font-bold outline-none focus:border-emerald-400"
                             />
                             <span className="text-slate-400">%</span>
@@ -804,16 +871,18 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                             <input
                                 type="number"
                                 step={0.5}
-                                value={activeFilterConfig.topChangeMinPct}
-                                onChange={(e) => updateFilterNum('topChangeMinPct', e.target.value, true)}
+                                value={filterDrafts.topChangeMinPct ?? String(activeFilterConfig.topChangeMinPct)}
+                                onChange={(e) => handleFilterDraftChange('topChangeMinPct', e.target.value, true)}
+                                onBlur={() => handleFilterDraftBlur('topChangeMinPct', true)}
                                 className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-rose-300 font-bold outline-none focus:border-rose-400"
                             />
                             <span className="text-slate-500">~</span>
                             <input
                                 type="number"
                                 step={0.5}
-                                value={activeFilterConfig.topChangeMaxPct}
-                                onChange={(e) => updateFilterNum('topChangeMaxPct', e.target.value, true)}
+                                value={filterDrafts.topChangeMaxPct ?? String(activeFilterConfig.topChangeMaxPct)}
+                                onChange={(e) => handleFilterDraftChange('topChangeMaxPct', e.target.value, true)}
+                                onBlur={() => handleFilterDraftBlur('topChangeMaxPct', true)}
                                 className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-rose-300 font-bold outline-none focus:border-rose-400"
                             />
                             <span className="text-slate-400">%</span>
@@ -828,8 +897,9 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                                 type="number"
                                 min={0.5}
                                 step={0.5}
-                                value={activeFilterConfig.sidewaysMaxRangePct}
-                                onChange={(e) => updateFilterNum('sidewaysMaxRangePct', e.target.value, false)}
+                                value={filterDrafts.sidewaysMaxRangePct ?? String(activeFilterConfig.sidewaysMaxRangePct)}
+                                onChange={(e) => handleFilterDraftChange('sidewaysMaxRangePct', e.target.value, false)}
+                                onBlur={() => handleFilterDraftBlur('sidewaysMaxRangePct', false)}
                                 className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-amber-300 font-bold outline-none focus:border-amber-400"
                             />
                             <span className="text-slate-400">%</span>
@@ -875,7 +945,7 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                         </button>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                         <span
                             className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700/80 text-[10.5px] font-mono tabular-nums text-emerald-300 font-bold whitespace-nowrap"
                             title={
@@ -886,6 +956,18 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                         >
                             命中 {filteredEvaluated.length} / 总数 {activeAllEvaluated.length} 个
                         </span>
+
+                        {missingDailyCount > 0 && (
+                            <button
+                                type="button"
+                                onClick={handleQueryFilter}
+                                disabled={isQuerySyncing}
+                                className="px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/70 border border-amber-500/40 text-[10px] font-bold text-amber-200 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                title="部分币种尚缺 7D/30D 日K极值缓存，点击立即补齐并重算"
+                            >
+                                {isQuerySyncing ? '补齐中...' : `缺${missingDailyCount}币日K·点此补齐`}
+                            </button>
+                        )}
 
                         <button
                             type="button"
@@ -913,11 +995,13 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                                 step={5}
                                 placeholder="不限"
                                 value={
-                                    activeFilterConfig.minVolumeChangePct === null
+                                    filterDrafts.minVolumeChangePct ??
+                                    (activeFilterConfig.minVolumeChangePct === null
                                         ? ''
-                                        : activeFilterConfig.minVolumeChangePct
+                                        : String(activeFilterConfig.minVolumeChangePct))
                                 }
-                                onChange={(e) => updateFilterNum('minVolumeChangePct', e.target.value, true, true)}
+                                onChange={(e) => handleFilterDraftChange('minVolumeChangePct', e.target.value, true, true)}
+                                onBlur={() => handleFilterDraftBlur('minVolumeChangePct', true, true)}
                                 className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-center font-mono tabular-nums text-cyan-300 font-bold placeholder-slate-600 outline-none focus:border-cyan-400"
                             />
                             <span className="text-slate-400">% (选填)</span>
@@ -944,7 +1028,7 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                 <div className="px-2.5 py-1.5 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
                     <span className="text-slate-300 leading-snug">
                         <span className="font-bold text-emerald-300 mr-1">说明:</span>
-                        折叠区负责按成交额与极值涨跌幅筛出目标币并批量看 K 线；均线与蓄势结构交由列表 2/3/4 确认。
+                        折叠区只管阶段位置（极值涨跌幅/振幅）与流动性筛币；均线交叉与蓄势结构交由列表 2/3/4 确认。
                     </span>
                 </div>
 
@@ -1097,9 +1181,16 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                 )}
             </div>
 
-            {/* 批量放大看 K 线多图网格弹窗 (单次最多加载 12 个 + 分页防限频) */}
+            {/* 批量放大看 K 线多图网格弹窗 (默认分页加载防限频) */}
             <FoldedBatchKlineModal
                 isOpen={batchModalScope !== null}
+                scopeId={
+                    batchModalScope
+                        ? batchModalScope.type === 'ZONE'
+                            ? `ZONE:${batchModalScope.zone}`
+                            : `FILTERED:${activeZoneTab}`
+                        : undefined
+                }
                 scopeLabel={batchModalData.scopeLabel}
                 items={batchModalData.items}
                 onClose={() => setBatchModalScope(null)}

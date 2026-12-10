@@ -24,6 +24,11 @@ import { klineDailyStore } from '../../services/klineDailyStore';
 import { KLine } from '../../types';
 import { getLatestEMA } from '../../services/indicators';
 import { eventBus } from '../../core/EventBus';
+import {
+    resolveTriggerSourcesFromGroupedResult,
+    resolveTriggerSourcesFromItem,
+    resolveTriggerSourcesFromList3Result,
+} from '../../services/triggerSourceUtils';
 
 // Helper to get minutes from tf string
 const getTfMinutes = (tf: string) => {
@@ -260,16 +265,44 @@ export const useMomentumAudit = (
     }, []);
 
     // Keep refs synced
+    configRef.current = config;
     useEffect(() => { realPricesRef.current = realPrices; }, [realPrices]);
     useEffect(() => { candidatesRef.current = candidates; }, [candidates]);
     useEffect(() => { 
         configRef.current = config; 
         fuseAuditLatchRef.current.clear();
-        localStorage.removeItem(fuseLatchKey);
-        try {
-            localStorage.setItem('SCANNER_LIST4_CONFIG', JSON.stringify(config));
-        } catch(e) {}
-    }, [config]);
+        try { localStorage.removeItem(fuseLatchKey); } catch (_) {}
+        saveState(configKey, config);
+        if (!strategyId || strategyId === 'strat-1') {
+            saveState('SCANNER_LIST4_CONFIG', config);
+        }
+    }, [config, configKey, fuseLatchKey, strategyId]);
+
+    // 🔄 [列表3 <-> 列表4 自动开仓开关联动同步]
+    const targetStratKey = strategyId || 'strat-1';
+    const lastSyncedAutoExecRef = useRef<boolean | undefined>(config.autoExecute);
+    useEffect(() => {
+        const unsub = eventBus.subscribe('SYNC_STRATEGY_AUTO_OPEN', (payload: any) => {
+            if (!payload || payload.source === 'LIST4') return;
+            const payloadStrat = payload.strategyId || 'strat-1';
+            if (payloadStrat !== targetStratKey) return;
+            const nextVal = Boolean(payload.enabled);
+            lastSyncedAutoExecRef.current = nextVal;
+            setConfig(prev => prev.autoExecute === nextVal ? prev : { ...prev, autoExecute: nextVal });
+        });
+        return () => unsub();
+    }, [targetStratKey, setConfig]);
+
+    useEffect(() => {
+        if (lastSyncedAutoExecRef.current !== config.autoExecute) {
+            lastSyncedAutoExecRef.current = config.autoExecute;
+            eventBus.emit('SYNC_STRATEGY_AUTO_OPEN', {
+                strategyId: targetStratKey,
+                enabled: Boolean(config.autoExecute),
+                source: 'LIST4'
+            });
+        }
+    }, [config.autoExecute, targetStratKey]);
     useEffect(() => { list3ConfigRef.current = list3Config; }, [list3Config]);
     useEffect(() => { activePositionsRef.current = activePositions; }, [activePositions]);
     useEffect(() => { onRemoveSignalRef.current = onRemoveSignal; }, [onRemoveSignal]);
@@ -425,6 +458,14 @@ export const useMomentumAudit = (
                         }
                     }
                     
+                    const tfSources = resolveTriggerSourcesFromList3Result(res, item);
+                    if (tfSources.length > 0 && structureEnriched) {
+                        structureEnriched = {
+                            ...structureEnriched,
+                            triggerSources: tfSources,
+                        };
+                    }
+
                     const latchedAudit = fuseAuditLatchRef.current.get(uniqueId);
                     const existing = list4CacheRef.current.get(uniqueId);
 
@@ -435,6 +476,7 @@ export const useMomentumAudit = (
                         tf: res.tf,
                         lag: structureEnriched?.lag ?? item.lag,
                         structure: structureEnriched,
+                        triggerSources: tfSources.length > 0 ? tfSources : existing?.triggerSources,
                         historyExtremes: item.historyExtremes,
                         fuseBlocked: isAnyFuseEnabled ? (existing?.fuseBlocked ?? latchedAudit?.blocked ?? false) : false,
                         fuseReason: isAnyFuseEnabled ? (existing?.fuseReason ?? latchedAudit?.reason ?? '') : '',
@@ -465,12 +507,19 @@ export const useMomentumAudit = (
                     }
                     
                     const existing = list4CacheRef.current.get(uniqueId);
+                    const grSources = resolveTriggerSourcesFromGroupedResult(gr);
+                    const finalSources = grSources.length > 0
+                        ? grSources
+                        : resolveTriggerSourcesFromItem(item, grTf, grDir);
                     list4CacheRef.current.set(uniqueId, {
                         ...item,
                         price: livePrice,
                         direction: grDir,
                         tf: grTf,
-                        structure: item.structure,
+                        structure: item.structure
+                            ? { ...item.structure, triggerSources: finalSources.length > 0 ? finalSources : item.structure.triggerSources }
+                            : item.structure,
+                        triggerSources: finalSources.length > 0 ? finalSources : existing?.triggerSources,
                         historyExtremes: item.historyExtremes,
                         fuseBlocked: isAnyFuseEnabled ? (existing?.fuseBlocked ?? false) : false,
                         fuseReason: isAnyFuseEnabled ? (existing?.fuseReason ?? '') : '',
@@ -496,15 +545,19 @@ export const useMomentumAudit = (
                     }
                 }
                 
+                const itemSources = resolveTriggerSourcesFromItem(item, item.tf, item.direction);
                 list4CacheRef.current.set(uniqueId, {
                     ...item,
                     price: livePrice,
                     direction: item.direction,
                     tf: item.tf,
-                    structure: item.structure,
+                    structure: item.structure
+                        ? { ...item.structure, triggerSources: itemSources.length > 0 ? itemSources : item.structure.triggerSources }
+                        : item.structure,
+                    triggerSources: itemSources.length > 0 ? itemSources : item.triggerSources,
                     historyExtremes: item.historyExtremes,
                     fuseBlocked: isAnyFuseEnabled ? (item.fuseBlocked || false) : false,
-                    fuseReason: isAnyFuseEnabled ? item.fuseReason : '',
+                    fuseReason: isAnyFuseEnabled ? (item.fuseReason || '') : '',
                     fuseLatched: isAnyFuseEnabled ? (item.fuseLatched || false) : false
                 });
             }

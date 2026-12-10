@@ -30,6 +30,7 @@ interface ShardSocket {
   hasConnectedOnce?: boolean;   // 是否曾成功连通过（用于识别断线重连缺口）
   pingTimer?: any;
   reconnectTimer?: any;
+  reconnectAttempts: number;
   createdTime: number;
 }
 
@@ -406,12 +407,24 @@ class WebSocketShardManager {
       streams: new Set(),
       connected: false,
       connecting: false,
+      reconnectAttempts: 0,
       createdTime: Date.now()
     };
 
     this.sockets.set(id, shard);
     this.connectShard(shard);
     return shard;
+  }
+
+  private scheduleShardReconnect(shard: ShardSocket): void {
+    this.clearShardTimers(shard);
+    const expDelay = Math.min(1000 * Math.pow(2, Math.min(shard.reconnectAttempts, 5)), 30000);
+    const jitter = Math.floor(Math.random() * 1000);
+    shard.reconnectAttempts = Math.min(shard.reconnectAttempts + 1, 10);
+    shard.reconnectTimer = setTimeout(() => {
+      shard.reconnectTimer = undefined;
+      this.connectShard(shard);
+    }, expDelay + jitter);
   }
 
   private connectShard(shard: ShardSocket): void {
@@ -428,6 +441,7 @@ class WebSocketShardManager {
       } catch (e) {
         // 忽略关闭异常
       }
+      shard.ws = null;
     }
 
     shard.connecting = true;
@@ -438,8 +452,10 @@ class WebSocketShardManager {
       shard.ws = ws;
 
       ws.onopen = () => {
+        if (shard.ws !== ws) return;
         shard.connecting = false;
         shard.connected = true;
+        shard.reconnectAttempts = 0;
         const isReconnect = !!shard.hasConnectedOnce;
         shard.hasConnectedOnce = true;
 
@@ -462,6 +478,7 @@ class WebSocketShardManager {
       };
 
       ws.onmessage = (event) => {
+        if (shard.ws !== ws) return;
         try {
           const msg = JSON.parse(event.data);
           const data = msg.data || msg;
@@ -474,16 +491,17 @@ class WebSocketShardManager {
       };
 
       ws.onclose = () => {
+        if (shard.ws !== ws) return;
         shard.connected = false;
         shard.connecting = false;
-        this.clearShardTimers(shard);
-        // 3 秒自动平滑重连守护
-        shard.reconnectTimer = setTimeout(() => this.connectShard(shard), 3000);
+        this.scheduleShardReconnect(shard);
       };
 
       ws.onerror = () => {
+        if (shard.ws !== ws) return;
         shard.connected = false;
         shard.connecting = false;
+        try { ws.close(); } catch (_) {}
       };
 
       // 20 秒心跳 Ping-Pong 存活检测
@@ -496,6 +514,7 @@ class WebSocketShardManager {
       // 23.5 小时主动平滑重连 (防币安 24 小时强制断连)
       shard.reconnectTimer = setTimeout(() => {
         console.log(`[WS分片 ${shard.id}] 触发 23.5 小时主动平滑重连`);
+        shard.reconnectAttempts = 0;
         this.connectShard(shard);
       }, 23.5 * 3600 * 1000);
 
@@ -503,6 +522,7 @@ class WebSocketShardManager {
       shard.connecting = false;
       shard.connected = false;
       console.error(`[WS分片 ${shard.id}] 连接建立异常`, e);
+      this.scheduleShardReconnect(shard);
     }
   }
 
@@ -756,6 +776,8 @@ class WebSocketShardManager {
       clearInterval(this.rateLimitTimer);
       this.rateLimitTimer = null;
     }
+    this.unsubDebounceTimers.forEach((timer) => clearTimeout(timer));
+    this.unsubDebounceTimers.clear();
     for (const shard of this.sockets.values()) {
       this.clearShardTimers(shard);
       if (shard.ws) {

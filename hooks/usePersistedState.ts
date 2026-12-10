@@ -28,7 +28,16 @@ export function usePersistedState<T>(key: string, defaultValue: T): [T, React.Di
     useEffect(() => {
         if (state.key === key && !Object.is(lastSavedValueRef.current, state.value)) {
             lastSavedValueRef.current = state.value;
-            saveStateDebounced(key, state.value, 1500);
+            const isImmediateKey =
+                key.includes('CONFIG') ||
+                key.includes('STRATEGIES') ||
+                key.includes('SELECTED_STRATEGY') ||
+                key.includes('SETTINGS');
+            if (isImmediateKey) {
+                saveState(key, state.value);
+            } else {
+                saveStateDebounced(key, state.value, 1500);
+            }
         }
     }, [key, state.key, state.value]);
 

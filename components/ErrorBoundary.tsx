@@ -1,5 +1,5 @@
 import React, { ErrorInfo, ReactNode } from 'react';
-import { RefreshCw, ShieldAlert, AlertTriangle, Zap, RotateCcw } from 'lucide-react';
+import { RefreshCw, ShieldAlert, RotateCcw } from 'lucide-react';
 import { recordCrashToBlackbox } from '../services/monitor/monitorService';
 
 interface ErrorBoundaryProps {

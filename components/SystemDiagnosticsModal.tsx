@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldCheck, AlertTriangle, XCircle, RefreshCw, X, Activity, Cpu, HardDrive, Wifi, CheckCircle2, Info, ArrowRight } from 'lucide-react';
+import { AlertTriangle, XCircle, RefreshCw, X, Activity, Cpu, HardDrive, Wifi, CheckCircle2, Info } from 'lucide-react';
 
 interface DiagnosticCheck {
   category: string;
@@ -55,6 +55,8 @@ export const SystemDiagnosticsModal: React.FC<Props> = ({ isOpen, onClose }) => 
       }
     } catch (err: any) {
       // 容错前端保底诊断生成器
+      const reasonMsg = err?.message ? `（原因: ${err.message}）` : '';
+      setError(`诊断服务连接失败，当前展示前端应急自检结果${reasonMsg}`);
       console.warn('⚠️ 守护网关未响应，运行前端应急自检模拟:', err);
       setReport({
         score: 95,
@@ -162,6 +164,13 @@ export const SystemDiagnosticsModal: React.FC<Props> = ({ isOpen, onClose }) => 
         {/* Content Body */}
         <div className="p-5 overflow-y-auto space-y-4 custom-scrollbar">
           
+          {error && (
+            <div className="p-3 bg-amber-950/40 border border-amber-500/40 rounded-lg flex items-center gap-2 text-amber-300 text-xs">
+              <AlertTriangle size={16} className="shrink-0 text-amber-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
           {/* Top Health Score Banner */}
           {report && (
             <div className={`p-4 rounded-xl border flex items-center justify-between shadow-lg transition-all ${

@@ -235,7 +235,17 @@ export const autoHealLocalStorage = () => {
 // Run auto-heal immediately on module load
 autoHealLocalStorage();
 
+const saveStateDebounceTimers: Map<string, any> = new Map();
+const saveStatePendingPayloads: Map<string, { data: any; maxSizeRows: number }> = new Map();
+
 export const saveState = (key: string, data: any, maxSizeRows: number = 800): boolean => {
+    // Cancel any stale pending debounced write for the same key so synchronous saves always win
+    if (saveStateDebounceTimers.has(key)) {
+        clearTimeout(saveStateDebounceTimers.get(key));
+        saveStateDebounceTimers.delete(key);
+    }
+    saveStatePendingPayloads.delete(key);
+
     let payload = cleanPayloadForPersistence(key, data);
     let serialized = '';
     try {
@@ -274,16 +284,40 @@ export const saveState = (key: string, data: any, maxSizeRows: number = 800): bo
             console.warn(`[Persistence] LocalStorage Quota Exceeded for ${key}! Attempting Emergency Cleanup...`);
             
             // PRIORITY CLEANUP:
-            // 1. All non-config Scanner Caches (Temporary data that gets rebuilt)
-            const scannerKeys = Object.keys(localStorage).filter(k => 
-                (k.startsWith('SCANNER_') && k.includes('CACHE')) || 
-                k.includes('CACHE_MAP') || 
-                k.includes('RESULTS') || 
-                k.includes('EXPIRED') || 
-                k.includes('CAPTURED')
+            // 1. All non-config Scanner Caches, History Caches, and Heavy Lists (Temporary data that gets rebuilt)
+            const isProtectedKey = (k: string) =>
+                k.includes('CONFIG') ||
+                k.includes('BLACKLIST') ||
+                k.includes('WHITELIST') ||
+                k.includes('SETTINGS') ||
+                k.includes('POSITIONS') ||
+                k.includes('ACCOUNT') ||
+                k.includes('TRADELOGS') ||
+                k.includes('STRATEGIES') ||
+                k.includes('SELECTED_STRATEGY');
+
+            const scannerKeys = Object.keys(localStorage).filter(k =>
+                !isProtectedKey(k) && (
+                    k.startsWith('scanner_history_') ||
+                    k.startsWith('SCANNER_SIDEWAYS') ||
+                    k.startsWith('SCANNER_LIST1') ||
+                    k.startsWith('SCANNER_LIST2') ||
+                    k.startsWith('SCANNER_LIST3') ||
+                    k.startsWith('SCANNER_LIST4_RESULTS') ||
+                    k.startsWith('SCANNER_LIST4_FUSE_LATCH') ||
+                    k.startsWith('SCANNER_LIST4_ADV_FILTER') ||
+                    (k.startsWith('SCANNER_') && k.includes('CACHE')) || 
+                    k.includes('CACHE_MAP') || 
+                    k.includes('RESULTS') || 
+                    k.includes('EXPIRED') || 
+                    k.includes('CAPTURED') ||
+                    k === 'SAVIOR_FLIGHT_RECORDER' ||
+                    k === 'SAVIOR_CRASH_BLACKBOX' ||
+                    k === 'SAVIOR_SYSTEM_MONITOR_LOGS'
+                )
             );
             scannerKeys.forEach(k => {
-                if (!k.includes('CONFIG') && !k.includes('BLACKLIST')) {
+                if (k !== key) {
                     try { localStorage.removeItem(k); } catch (_) {}
                 }
             });
@@ -318,9 +352,6 @@ export const saveState = (key: string, data: any, maxSizeRows: number = 800): bo
         return false;
     }
 };
-
-const saveStateDebounceTimers: Map<string, any> = new Map();
-const saveStatePendingPayloads: Map<string, { data: any; maxSizeRows: number }> = new Map();
 
 /**
  * ⚡ 防抖 + 浏览器空闲时间片异步落盘，消除高频同步 JSON 序列化阻塞主线程

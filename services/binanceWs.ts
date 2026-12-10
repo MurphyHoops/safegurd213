@@ -36,12 +36,17 @@ export class BinanceWebSocket {
     private reconnectLock = false;
     private fallbackTimer: any = null;
     private statusCheckTimer: any = null;
+    private keepAliveTimer: any = null;
     private lastRestFetchTime = 0;
     private lastTickersEmitTime = 0;
 
     // 🛡️ [HIGH-FREQUENCY RAF UPDATE BUFFER POOL]
     private pendingPriceBuffer: Record<string, number> = {};
     private isFlushScheduled = false;
+    private flushHandle: any = null;
+    private flushUsesRaf = false;
+    private onlineListener: (() => void) | null = null;
+    private visibilityListener: (() => void) | null = null;
     private lastBreadcrumbTime = 0;
 
     private getLocalWsUrl(): string | null {
@@ -62,33 +67,42 @@ export class BinanceWebSocket {
 
         this.connect();
         this.setupEventListeners();
+        this.startTimers();
+    }
+
+    private startTimers() {
         this.startFallbackPoller();
 
-        // Broadcast real-time network health every 1 second
-        this.statusCheckTimer = setInterval(() => {
-            this.notifyStatus();
-        }, 1000);
+        if (!this.statusCheckTimer) {
+            // Broadcast real-time network health every 1 second
+            this.statusCheckTimer = setInterval(() => {
+                this.notifyStatus();
+            }, 1000);
+        }
 
-        // 🛡️ [CLOUD RUN & PROXY KEEPALIVE]: Ping local server every 20s to keep both WS & HTTP containers alive
-        setInterval(() => {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                try {
-                    this.ws.send(JSON.stringify({ type: 'PING' }));
-                } catch (_) {}
-            }
-            // Keep Cloud Run container warm via lightweight HTTP health probe
-            if (typeof window !== 'undefined') {
-                try {
-                    fetch('/api/health', { cache: 'no-store' }).then(() => {
-                        // If socket got disconnected, revive it once health is verified
-                        if (!this.isConnected && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
-                            this.currentUrlIndex = 0;
-                            this.connect();
-                        }
-                    }).catch(() => {});
-                } catch (_) {}
-            }
-        }, 20000);
+        if (!this.keepAliveTimer) {
+            // 🛡️ [CLOUD RUN & PROXY KEEPALIVE]: Ping local server every 20s to keep both WS & HTTP containers alive
+            this.keepAliveTimer = setInterval(() => {
+                if (this.isIntentionalClose) return;
+                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    try {
+                        this.ws.send(JSON.stringify({ type: 'PING' }));
+                    } catch (_) {}
+                }
+                // Keep Cloud Run container warm via lightweight HTTP health probe
+                if (typeof window !== 'undefined') {
+                    try {
+                        fetch('/api/health', { cache: 'no-store' }).then(() => {
+                            // If socket got disconnected, revive it once health is verified
+                            if (!this.isIntentionalClose && !this.isConnected && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+                                this.currentUrlIndex = 0;
+                                this.connect();
+                            }
+                        }).catch(() => {});
+                    } catch (_) {}
+                }
+            }, 20000);
+        }
     }
 
     private rotateUrl() {
@@ -245,6 +259,7 @@ export class BinanceWebSocket {
     }
 
     private startFallbackPoller() {
+        if (this.fallbackTimer) return;
         this.fallbackTimer = setInterval(() => {
             if (typeof document !== 'undefined' && document.hidden) return;
 
@@ -299,18 +314,24 @@ export class BinanceWebSocket {
 
     private setupEventListeners() {
         if (typeof window !== 'undefined') {
-            window.addEventListener('online', () => {
-                this.forceReconnect();
-            });
+            if (!this.onlineListener) {
+                this.onlineListener = () => {
+                    this.forceReconnect();
+                };
+                window.addEventListener('online', this.onlineListener);
+            }
 
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    const now = Date.now();
-                    if (now - this.lastMessageTime > 10000) {
-                        this.forceReconnect();
+            if (!this.visibilityListener && typeof document !== 'undefined') {
+                this.visibilityListener = () => {
+                    if (document.visibilityState === 'visible') {
+                        const now = Date.now();
+                        if (now - this.lastMessageTime > 10000) {
+                            this.forceReconnect();
+                        }
                     }
-                }
-            });
+                };
+                document.addEventListener('visibilitychange', this.visibilityListener);
+            }
         }
     }
 
@@ -329,6 +350,8 @@ export class BinanceWebSocket {
 
     public forceReconnect() {
         this.isIntentionalClose = false;
+        this.setupEventListeners();
+        this.startTimers();
         this.rotateUrl();
         this.connect();
         this.fetchRestPrices();
@@ -363,21 +386,26 @@ export class BinanceWebSocket {
 
         if (typeof document !== 'undefined' && document.hidden) {
             // Background fallback: throttle to 100ms so background strategy/safety monitoring keeps running smoothly
-            setTimeout(() => this.flushPendingPrices(), 100);
+            this.flushUsesRaf = false;
+            this.flushHandle = setTimeout(() => this.flushPendingPrices(), 100);
         } else {
             // Foreground: lock frame flush to display vsync (max 60Hz) with requestAnimationFrame
-            const scheduleFrame = typeof requestAnimationFrame !== 'undefined'
-                ? requestAnimationFrame
-                : (cb: () => void) => setTimeout(cb, 16);
-
-            scheduleFrame(() => {
-                this.flushPendingPrices();
-            });
+            if (typeof requestAnimationFrame !== 'undefined') {
+                this.flushUsesRaf = true;
+                this.flushHandle = requestAnimationFrame(() => {
+                    this.flushPendingPrices();
+                });
+            } else {
+                this.flushUsesRaf = false;
+                this.flushHandle = setTimeout(() => this.flushPendingPrices(), 16);
+            }
         }
     }
 
     private flushPendingPrices() {
         this.isFlushScheduled = false;
+        this.flushHandle = null;
+        this.flushUsesRaf = false;
         const batch = this.pendingPriceBuffer;
         this.pendingPriceBuffer = {};
 
@@ -409,9 +437,39 @@ export class BinanceWebSocket {
 
     public disconnect() {
         this.isIntentionalClose = true;
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-        clearInterval(this.fallbackTimer);
-        clearInterval(this.statusCheckTimer);
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.fallbackTimer) {
+            clearInterval(this.fallbackTimer);
+            this.fallbackTimer = null;
+        }
+        if (this.statusCheckTimer) {
+            clearInterval(this.statusCheckTimer);
+            this.statusCheckTimer = null;
+        }
+        if (this.keepAliveTimer) {
+            clearInterval(this.keepAliveTimer);
+            this.keepAliveTimer = null;
+        }
+        if (this.flushHandle !== null) {
+            if (this.flushUsesRaf && typeof cancelAnimationFrame !== 'undefined') {
+                cancelAnimationFrame(this.flushHandle);
+            } else {
+                clearTimeout(this.flushHandle);
+            }
+            this.flushHandle = null;
+            this.flushUsesRaf = false;
+        }
+        if (typeof window !== 'undefined' && this.onlineListener) {
+            window.removeEventListener('online', this.onlineListener);
+            this.onlineListener = null;
+        }
+        if (typeof document !== 'undefined' && this.visibilityListener) {
+            document.removeEventListener('visibilitychange', this.visibilityListener);
+            this.visibilityListener = null;
+        }
         this.pendingPriceBuffer = {};
         this.isFlushScheduled = false;
         

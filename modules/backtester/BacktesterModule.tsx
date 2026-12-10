@@ -1,6 +1,6 @@
 
 import React, { useState } from 'react';
-import { Play, BarChart2, History, Settings, AlertCircle, Loader2, TrendingUp, TrendingDown, Activity, Layers, ArrowLeft } from 'lucide-react';
+import { BarChart2, History, AlertCircle, TrendingUp, Activity, Layers, ArrowLeft } from 'lucide-react';
 import { BacktestService, BacktestResult } from '../../services/backtestService';
 import { AppSettings } from '../../types';
 import { motion, AnimatePresence } from 'motion/react';
@@ -28,7 +28,8 @@ export const BacktesterModule: React.FC<Props> = ({ settings, onClose }) => {
         setLoading(true);
         setError(null);
         try {
-            const klines = await BacktestService.fetchKLines(symbol, interval, limit);
+            const safeLimit = Math.max(10, Math.min(1500, Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500));
+            const klines = await BacktestService.fetchKLines(symbol, interval, safeLimit);
             const res = BacktestService.runSimulation(symbol, klines, settings);
             setResult(res);
         } catch (err: any) {

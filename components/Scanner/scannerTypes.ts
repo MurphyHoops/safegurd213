@@ -1,8 +1,13 @@
 
-import { Position } from '../../types';
 import { AntiChaseFilterConfig } from '../../services/rules/list1_anti_chase';
 
 export type { AntiChaseFilterConfig };
+
+export type TriggerSourceType =
+    | 'ema_cross'
+    | 'candle_range'
+    | 'ant_accumulation'
+    | 'ema_divergence';
 
 export interface List2GroupedResult {
     tf: string;
@@ -38,9 +43,21 @@ export interface List2GroupedResult {
     isCandleCrossed?: boolean; // 新增：是否触发【K线穿越】
     isMaCrossed?: boolean; // 新增：是否触发【均线穿越】
     isFirstMaCross?: boolean; // 新增：是否属于【首发穿越】
-    isPreWaitEma30?: boolean; // ⚡ 新增：是否处于【EMA10穿越EMA30折叠等待蓄势区】
+    isPreWaitEma30?: boolean; // ⚡ 新增：是否处于【均线穿越折叠等待区】
     preWaitElapsedBars?: number; // ⚡ 新增：前置折叠等待区已等待根数
     preWaitTotalBars?: number; // ⚡ 新增：前置折叠等待区最大允许等待根数
+    crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation'; // 来源类型标识
+    initialSignalClose?: number; // 最开始的初始信号/触发观察起点 K 线收盘价（严禁被中间过渡 K 线覆盖）
+    crossBarClose?: number; // 均线穿越当根 K 线的收盘价（与 initialSignalClose 对齐）
+    remainingBars?: number; // 剩余有效观察 K 线根数
+    blockReason?: string; // 当前卡在 9 宫格哪项未达标的简短诊断
+    triggerBarTime?: number; // 触发交叉时的 K 线时间戳，用于同 K 线防抖去重
+    isAntAccumulation?: boolean; // 是否为【蚂蚁建仓】独立规则发现的信号
+    antRSquared?: number; // 蚂蚁建仓：线性回归拟合优度 R²
+    antTakerImbalancePct?: number; // 蚂蚁建仓：主动买卖失衡比例 (%)
+    antSlopePct?: number; // 蚂蚁建仓：窗口累计涨跌幅 (%)
+    antAvgTurnoverPerMinU?: number; // 蚂蚁建仓：窗口平均每分钟成交额 (U/min)
+    triggerSources?: TriggerSourceType[]; // 统一触发来源条件（支持多项命中并列）
 }
 
 export interface List3SignalResult {
@@ -49,6 +66,7 @@ export interface List3SignalResult {
     latched?: boolean; // Added to keep signal alive until List 2 drops
     removalReason?: string;
     lastCandleTime?: number; // Track last candle time to reset intra-candle latching on new candle
+    triggerSources?: TriggerSourceType[]; // 从列表2透传的触发来源条件
     structure: {
         rsi: number;
         bbw: number;
@@ -89,6 +107,7 @@ export interface List3SignalResult {
         resonancePassed?: boolean;
         advFilterPassed?: boolean;
         priorReversePassed?: boolean;
+        triggerSources?: TriggerSourceType[];
     };
 }
 
@@ -166,6 +185,7 @@ export interface ScannerItem {
         ema80Intersections?: number;
         isAdvancedFilterPassed?: boolean;
         isPriorReverseFound?: boolean;
+        triggerSources?: TriggerSourceType[];
     };
     list3Results?: List3SignalResult[]; 
     momentum?: {
@@ -227,7 +247,49 @@ export interface ScannerItem {
     starScore?: number;
     starBadges?: string[];
     isPreWaitEma30?: boolean;
+    triggerSources?: TriggerSourceType[];
 }
+
+export type MarketRegimeMode =
+    | 'auto'
+    | 'bottom_reversal'
+    | 'top_short'
+    | 'range_breakout'
+    | 'intraday_trend';
+
+export type Ema20FilterMode =
+    | 'above_ema20'
+    | 'below_ema20'
+    | 'pullback_ema10'
+    | 'off';
+
+export interface StrictRulesConfig {
+    enabled: boolean;               // 原有：严格过滤总开关
+    regimeMode: MarketRegimeMode;   // 新增：行情场景联动模式（默认 'auto' 自动联动列表1）
+    // 第 1 排：K线形态防伪
+    minAmplitudePct: number;        // 原有：振幅 >= (%)
+    maxAmplitudePct: number;        // 原有：振幅 <= (%)
+    minBodyPct: number;             // 原有：实体 >= (%)
+    // 第 2 排：量能与流动性
+    lookbackBars: number;           // 原有：考察K线 (根)
+    volumeMultiplier: number;       // 原有：放量倍数 (x)
+    minPeriodTurnoverU: number;     // 原有：周期额 >= (U)
+    autoScaleTurnoverByTimeframe?: boolean; // 新增：是否开启按K线周期自适应周期额（默认 true）
+    baseTurnoverPerMinuteU?: number;        // 新增：自适应模式下的每分钟基准成交额（默认 10000，即1分钟1万U）
+    autoScaleAmplitudeByTimeframe?: boolean;// 新增：是否开启振幅上下限随周期自适应（默认 true，以 15m 填值为 1.0x 基准）
+    // 第 3 排：合约资金与均线结构
+    oiChange1hThresholdPct: number; // 新增：1H持仓(OI)变化 (%)
+    fundingRateThresholdPct: number;// 新增：资金费率阈值 (%)
+    ema20FilterMode: Ema20FilterMode; // 新增：短线均线确认
+    // 保留原有龙抬头字段兼容
+    dragonHeadEnabled?: boolean;
+    consecutiveVolBars?: number;
+}
+
+export type MaCrossMode =
+    | 'ema10_cross_ema30'
+    | 'ema10_cross_20_30_40'
+    | 'ema10_cross_ema20'; // 兼容旧版持久化配置，按 ema10_cross_ema30 处理
 
 export interface List2Config {
     timeframes: string[];
@@ -246,7 +308,13 @@ export interface List2Config {
     tfSortOrder?: 'asc' | 'desc';
     requireCrossing: boolean; // 旧版穿越兼容字段
     requireCandleCross?: boolean; // 新增：【K线穿越】实体/影线穿越EMA均线簇
-    requireMaCross?: boolean; // 新增：【均线穿越】EMA10穿越EMA20/30/40
+    requireMaCross?: boolean; // 新增：【均线穿越】EMA10穿越EMA30 或 单K穿10/20/30/40
+    maCrossMode?: MaCrossMode; // 兼容旧版单选字段
+    enableEma10CrossEma30?: boolean; // 独立开关：EMA10 穿 EMA30
+    enableSingleKCross4Ema?: boolean; // 独立开关：单K穿 10/20/30/40
+    crossHoldBars?: number; // 新增：均线穿越折叠等待区有效观察 K 线根数（默认 4，参考 1~8）
+    requireFollowThroughCandleDirection?: boolean; // 新增：顺势 K 线阴阳方向确认（默认 true：做多阳线 / 做空阴线）
+    requireSignalBeyondCrossClose?: boolean; // 新增：顺向越过穿越 K 线收盘价确认（默认 true：做多 C > crossBarClose / 做空 C < crossBarClose）
     requireFirstMaCrossOnly?: boolean; // 新增：【仅限首次穿越】（均线穿越子开关，仅保留初生第一根穿越）
     maCrossLookbackBars?: number;     // 新增：【均线穿越】回溯K线根数（默认15根）
     requireAlignment: boolean; // 【均线发散】
@@ -260,17 +328,33 @@ export interface List2Config {
     strictFiltering: boolean;
     strictVolWindow?: number;             // 新增：严格过滤点火放量考察K线根数（默认3根）
     strictMinQuoteVolume?: number;        // 新增：严格过滤周期成交额门槛USDT（默认100000 U）
+    autoScaleTurnoverByTimeframe?: boolean; // 新增：是否开启按K线周期自适应周期额（默认 true）
+    baseTurnoverPerMinuteU?: number;        // 新增：自适应模式下的每分钟基准成交额（默认 10000）
+    autoScaleAmplitudeByTimeframe?: boolean;// 新增：是否开启振幅上下限随周期自适应（默认 true，以 15m 填值为 1.0x 基准）
     enableConsecutiveVolRise?: boolean;   // 新增：龙抬头双轨制开关（默认true）
     consecutiveVolBars?: number;          // 新增：龙抬头连续放量递增根数（默认2根）
+    regimeMode?: MarketRegimeMode;        // 新增：严格过滤行情场景联动模式
+    oiChange1hThresholdPct?: number;      // 新增：1H持仓(OI)变化阈值 (%)
+    fundingRateThresholdPct?: number;     // 新增：资金费率阈值 (%)
+    ema20FilterMode?: Ema20FilterMode;    // 新增：短线均线确认模式
+    strictRules?: StrictRulesConfig;      // 新增：严格过滤完整结构化配置（向后兼容平铺字段）
     viewMode?: 'ALL' | 'LONG' | 'SHORT';
     syncDirectionFilterToList3?: boolean;
     enableAutoPopup?: boolean;
+    autoPopupMode?: 'on_cross' | 'on_all_filters_passed'; // 新增：自动弹窗触发模式（默认 'on_cross' 穿越即弹）
     autoPopupDurationSeconds?: number;
     enablePriorReverseDivergence?: boolean; // 新增：洗盘/V反倒钩前置反向发散功能开关
     priorReverseLookbackBars?: number;     // 新增：追溯历史N根K线查询是否有反向发散
     priorReverseMode?: 'FILTER' | 'BADGE' | 'BOTH'; // 新增：模式选择 (FILTER强门禁 / BADGE软角标 / BOTH过滤加角标)
     enableEma30PreWait?: boolean;         // ⚡ 新增：EMA10穿越EMA30前置折叠等待区开关 (开启后先入折叠等待区)
     ema30PreWaitBars?: number;            // ⚡ 新增：折叠等待区中有效等待寿命根数 (用户可自定义设置，默认5根)
+    requireAntAccumulation?: boolean;     // 🐜 新增：独立并列【蚂蚁建仓】发现规则开关（跳过9宫格）
+    antLookbackBars?: number;             // 蚂蚁建仓：回溯K线根数 (8~30，默认16)
+    antMinRSquared?: number;              // 蚂蚁建仓：最小线性拟合优度 R² (0.45~0.92，默认0.70)
+    antMinTakerImbalancePct?: number;     // 蚂蚁建仓：主动买/卖占比阈值 % (50~70，默认54)
+    antMinSlopePct?: number;              // 蚂蚁建仓：15m基准最小累计斜率幅度 % (0.5~5.0，默认1.5)
+    antMaxSlopePct?: number;              // 蚂蚁建仓：15m基准最大累计斜率幅度 % (3.0~20.0，默认7.0)
+    antMinAvgTurnoverPerMinU?: number;    // 蚂蚁建仓：最低每分钟平均成交额 U/min (1000~50000，默认5000)
     isStopped?: boolean;
 }
 

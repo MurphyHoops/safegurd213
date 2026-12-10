@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { audioService } from '../../../services/audioService';
 

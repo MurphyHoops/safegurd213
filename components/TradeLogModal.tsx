@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { X, FileText, Activity, Code, Clock, ArrowRight, ArrowLeft, Search, TrendingUp, TrendingDown, AlertCircle, Calculator, Link, Shield, PieChart, BarChart2, History, Filter, RotateCcw, Layers, Banknote, List, LayoutGrid, Trash2, Brain } from 'lucide-react';
+import { X, FileText, Activity, Clock, ArrowRight, ArrowLeft, Search, TrendingUp, TrendingDown, AlertCircle, Link, Shield, PieChart, BarChart2, History, RotateCcw, Layers, Banknote, List, LayoutGrid, Trash2, Brain } from 'lucide-react';
 import { TradeLog, SystemEvent, PositionSide, Position } from '../types';
 import { normalizeSymbol } from '../services/symbolUtils';
 import { getCoinChineseName, resolveSymbolFromInput } from '../services/coinNames';

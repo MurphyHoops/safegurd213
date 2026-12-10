@@ -2,16 +2,16 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-    Download, Play, Database, BarChart2, TrendingUp, History, 
+    Download, Play, Database, BarChart2, History, 
     Activity, AlertCircle, Loader2, Calendar, Settings, Trash2,
-    CheckCircle2, Clock, Layers, HelpCircle, TrendingDown, Eye, BookOpen, ChevronRight, ChevronDown, ArrowLeft
+    CheckCircle2, Clock, Layers, Eye, BookOpen, ChevronRight, ChevronDown, ArrowLeft
 } from 'lucide-react';
 import { 
     AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, 
-    ResponsiveContainer, BarChart, Bar, Cell 
+    ResponsiveContainer 
 } from 'recharts';
-import { AppSettings, PositionSide, KLine } from '../../types';
-import { ScanConfig, ActionConfig, List3Config } from '../../components/Scanner/scannerTypes';
+import { AppSettings, KLine } from '../../types';
+import { ScanConfig } from '../../components/Scanner/scannerTypes';
 import { backtestDownloader } from '../../services/backtest/downloader';
 import { backtestEngine } from '../../services/backtest/engine';
 import { backtestDb } from '../../services/backtest/db';

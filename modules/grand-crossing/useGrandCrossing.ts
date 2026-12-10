@@ -9,9 +9,23 @@ import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { usePersistedState } from "../../hooks/usePersistedState";
 import {
   List2Config,
+  ScanConfig,
   ScannerItem,
 } from "../../components/Scanner/scannerTypes";
 import { analyzeList2Crossing } from "../../services/rules/list2_crossing";
+import {
+  evaluateConsecutiveVolRiseAtIndex,
+  evaluateStrictRules,
+  getEffectiveAmplitudeRange,
+  getEffectiveMinTurnoverU,
+  normalizeStrictRulesConfig,
+  STRICT_RULES_REGIME_LABELS,
+  strictMarketMetricsCache,
+} from "../../services/rules/list2_strict_rules";
+import {
+  validateFinalSignalCandleAlignment,
+  validateList2GroupedResultAlignment,
+} from "../../services/rules/list2_signal_validation";
 import { fetchWithFallback } from "../../services/apiService";
 import { KLineSynthesizer } from "../../services/klineSynthesizer";
 import { KLine } from "../../types";
@@ -28,6 +42,12 @@ import { klineMultiTfStore } from "../../services/klineMultiTfStore";
 import { l234DataStore } from "../../services/l234DataStore";
 import { eventBus } from "../../core/EventBus";
 import { list2FastScanner } from "../../services/list2FastScanner";
+import {
+  resolveEma10x30Enabled,
+  resolveSingleK4EmaEnabled,
+  resolveTriggerSourcesFromGroupedResult,
+  mergeTriggerSources,
+} from "../../services/triggerSourceUtils";
 
 // Helper to calculate aligned EMA array matching each candle index
 const getAlignedEMA = (prices: number[], period: number): (number | null)[] => {
@@ -115,6 +135,7 @@ export const useGrandCrossing = (
     message: string,
   ) => void,
   strategyId?: string,
+  scanConfig?: ScanConfig,
 ) => {
   const suffix = strategyId ? `_${strategyId}` : "";
   const configKey = `SCANNER_LIST2_CONFIG${suffix}`;
@@ -233,6 +254,9 @@ export const useGrandCrossing = (
         low: parseFloat(k.low || k[3]) || 0,
         close: parseFloat(k.close || k[4]) || 0,
         volume: parseFloat(k.volume || k[5]) || 0,
+        quoteVolume: parseFloat(k.quoteVolume ?? k[7]) || undefined,
+        takerBuyBaseVolume: parseFloat(k.takerBuyBaseVolume ?? k[9]) || undefined,
+        takerBuyQuoteVolume: parseFloat(k.takerBuyQuoteVolume ?? k[10]) || undefined,
       }));
       klineMemCacheRef.current.set(cacheKey, { data: klines, time: Date.now() });
       return { klines, latency: 0 };
@@ -249,6 +273,9 @@ export const useGrandCrossing = (
           low: parseFloat(k[3]),
           close: parseFloat(k[4]),
           volume: parseFloat(k[5]),
+          quoteVolume: parseFloat(k[7]) || undefined,
+          takerBuyBaseVolume: parseFloat(k[9]) || undefined,
+          takerBuyQuoteVolume: parseFloat(k[10]) || undefined,
         }));
         klineMemCacheRef.current.set(cacheKey, { data: klines, time: Date.now() });
         return { klines, latency: 0 };
@@ -284,6 +311,9 @@ export const useGrandCrossing = (
                 low: parseFloat(k[3]),
                 close: parseFloat(k[4]),
                 volume: parseFloat(k[5]),
+                quoteVolume: parseFloat(k[7]) || undefined,
+                takerBuyBaseVolume: parseFloat(k[9]) || undefined,
+                takerBuyQuoteVolume: parseFloat(k[10]) || undefined,
               })),
             };
           }
@@ -395,6 +425,20 @@ export const useGrandCrossing = (
   configRef.current = config;
   const candidatesRef = useRef(candidates);
   candidatesRef.current = candidates;
+  const scanConfigRef = useRef<ScanConfig | undefined>(scanConfig);
+  scanConfigRef.current = scanConfig;
+
+  // 后台定时预热合约资金费率缓存（仅在开启严格过滤时执行，静默容错）
+  useEffect(() => {
+    if (!config?.strictFiltering) return;
+    void strictMarketMetricsCache.prefetchFundingRates(directMode);
+    const timer = setInterval(() => {
+      if (configRef.current?.strictFiltering) {
+        void strictMarketMetricsCache.prefetchFundingRates(directMode);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [config?.strictFiltering, directMode]);
 
   // 🔒 [DATA INTEGRITY]: 列表2缓存初始化严格为空Map，完全由列表1（市场初筛）的实时输入来驱动，严禁盲读本地旧缓存
   const cacheRef = useRef<Map<string, ScannerItem>>(new Map());
@@ -471,6 +515,8 @@ export const useGrandCrossing = (
   // 🔒 [突破偏离过大·本轮周期锁]: 记录被下游判定为偏离过大清除的信号时间戳
   // 铁律：同一K线周期在这一轮（EMA10再次穿越203040之前）里不再出现
   const overDeviatedLockRef = useRef<Map<string, number>>(new Map());
+  // 🔒 [EMA10穿EMA30同波次去重锁]: 同一交叉原点(triggerBarTime)在有效期内最多产出1根信号K线
+  const emittedEma10x20WavesRef = useRef<Map<string, number>>(new Map());
 
   // --- CORE: Update Output List (Logic Hub) ---
   const tfCountsRef = useRef<Record<string, number>>({});
@@ -575,42 +621,137 @@ export const useGrandCrossing = (
         }
 
         // --- RE-FILTERING LOGIC (Reactive to Config Changes) ---
-        // If strict filtering is ON, strictly verify all conditions (body ratio, amplitude bounds, volume).
-        if (cfg.strictFiltering && !r.isPreWaitEma30) {
+        // If strict filtering is ON, strictly verify all conditions (body ratio, amplitude bounds, volume); skip for Ant Accumulation & PreWait
+        if (cfg.strictFiltering && !r.isPreWaitEma30 && !r.isAntAccumulation && r.crossType !== 'ant_accumulation') {
           const ratio = r.bodyRatio ?? 0; // Set default to 0 to be strictly compliant and filter out malformed/legacy signals
           if (ratio < (cfg.minBodyRatio || 0)) return false;
 
           // 1. Check body ratio flag if defined
           if (r.bodyValid !== undefined && !r.bodyValid) return false;
 
-          // 2. Check ampValid and volValid if defined
+          // 2. Check ampValid and dynamic volValid (support instant hot-toggle of 双轨开启/仅单根 & consecutiveVolBars)
           if (r.ampValid !== undefined && !r.ampValid) return false;
-          if (r.volValid !== undefined && !r.volValid) return false;
+          const hasLiveVolMetrics = typeof r.maxVolRatio === 'number' && Number.isFinite(r.maxVolRatio);
+          if (!hasLiveVolMetrics && r.volValid !== undefined && !r.volValid) return false;
 
-          // 3. Check amplitude bounds
+          // 3. Check amplitude bounds (with adaptive timeframe scaling)
+          const strictCfgPerform = normalizeStrictRulesConfig(cfg, scanConfigRef.current);
           const squeezeVal = r.squeezeVal ?? 0;
-          if (squeezeVal < (cfg.squeezeThreshold || 0) || squeezeVal > (cfg.maxAmplitude || 50)) return false;
+          const effAmpPerform = getEffectiveAmplitudeRange(strictCfgPerform, r.tf || "15m");
+          if (squeezeVal < effAmpPerform.min || squeezeVal > effAmpPerform.max) return false;
+
+          // If local klines are cached and dragonHead is enabled, re-evaluate isConsecutiveRising against current consecutiveVolBars (2..5)
+          let effectiveIsConsecutiveRising = !!r.isConsecutiveRising;
+          if (strictCfgPerform.dragonHeadEnabled && r.tf) {
+            const cachedKlines =
+              klineStoreRef.current.get(`${normSym}-${r.tf}`) ||
+              klineStoreRef.current.get(`${safeSym}-${r.tf}`);
+            const sigTMatchVol =
+              r.signalTime ||
+              (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+            if (cachedKlines && cachedKlines.length > 0 && sigTMatchVol > 0) {
+              const barIdx = cachedKlines.findIndex((k) => k.time === sigTMatchVol);
+              if (barIdx >= 0) {
+                effectiveIsConsecutiveRising = evaluateConsecutiveVolRiseAtIndex(
+                  cachedKlines.map((k) => k.volume || 0),
+                  barIdx,
+                  strictCfgPerform.lookbackBars,
+                  strictCfgPerform.consecutiveVolBars,
+                );
+              }
+            }
+          }
+
+          // 4. Evaluate Row 3 strict rules (OI / Funding; EMA20 skipped here if no klines available)
+          const strictEv = evaluateStrictRules({
+            symbol: item.symbol,
+            timeframe: r.tf,
+            direction: r.direction,
+            config: cfg,
+            scanConfig: scanConfigRef.current,
+            ampPct: r.squeezeVal,
+            bodyPct: r.bodyRatio,
+            volValid: hasLiveVolMetrics ? undefined : r.volValid,
+            maxVolRatio: r.maxVolRatio,
+            maxQuoteVol: r.maxQuoteVol,
+            isConsecutiveRising: strictCfgPerform.dragonHeadEnabled ? effectiveIsConsecutiveRising : false,
+          });
+          if (!strictEv.passed) return false;
         }
 
-        // 压缩信号过滤 / 触发器过滤（完整覆盖 K线穿越、均线穿越、仅限首次穿越、均线发散 及 AND/OR/WAIT 组合关系）
+        // 全链路正式信号 K 线最终确认组合门禁：做多阳线且高于初始信号收盘价 / 做空阴线且低于初始信号收盘价
+        if (!r.isPreWaitEma30 && !r.isWaitDivergencePending) {
+          if (!validateList2GroupedResultAlignment(r).passed) {
+            return false;
+          }
+          if (r.tf) {
+            const storedKlines =
+              klineStoreRef.current.get(`${normSym}-${r.tf}`) ||
+              klineStoreRef.current.get(`${safeSym}-${r.tf}`);
+            const sigTMatch =
+              r.signalTime ||
+              (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+            const matchedK = storedKlines && sigTMatch > 0
+              ? storedKlines.find((k) => k.time === sigTMatch)
+              : undefined;
+            if (matchedK && (r.direction === 'LONG' || r.direction === 'SHORT')) {
+              const anchorClose = r.initialSignalClose ?? r.crossBarClose;
+              const isSubsequentBar =
+                r.triggerBarTime !== undefined &&
+                r.triggerBarTime > 0 &&
+                sigTMatch > r.triggerBarTime;
+              const kAlign = validateFinalSignalCandleAlignment({
+                direction: r.direction,
+                open: matchedK.open,
+                close: matchedK.close,
+                initialSignalClose: anchorClose,
+                requireDisplacementFromInitial: isSubsequentBar,
+              });
+              if (!kAlign.passed) return false;
+            }
+          }
+        }
+
+        // 压缩信号过滤 / 触发器过滤（完整覆盖 K线穿越、均线穿越、仅限首次穿越、均线发散、蚂蚁建仓 及 AND/OR/WAIT 组合关系）
         const reqCandle = cfg.requireCandleCross !== undefined ? cfg.requireCandleCross : (cfg.requireCrossing ?? true);
-        const reqMa = cfg.requireMaCross ?? false;
+        const enableEma10x30 = resolveEma10x30Enabled(cfg);
+        const enableSingleK4Ema = resolveSingleK4EmaEnabled(cfg);
+        const reqMaRaw = cfg.requireMaCross ?? false;
+        const reqMa = reqMaRaw && (enableEma10x30 || enableSingleK4Ema);
         const reqAlign = cfg.requireAlignment ?? false;
+        const reqAnt = !!cfg.requireAntAccumulation;
         const reqFirstMaOnly = cfg.requireFirstMaCrossOnly ?? false;
         const logicMode = cfg.crossingDivergenceLogic || 'AND';
 
         let satisfiesTrigger = false;
         const candleOk = !!r.isCandleCrossed || (!r.isSqueeze && r.isCandleCrossed === undefined && !r.isMaCrossed);
-        const maOk = !!r.isMaCrossed && (!reqFirstMaOnly || !!r.isFirstMaCross);
+        const maSubOk =
+          r.crossType === 'ema4_candle'
+            ? enableSingleK4Ema
+            : (r.crossType === 'ema10_30' || r.crossType === 'ema10_20')
+              ? enableEma10x30
+              : true;
+        const maOk = !!r.isMaCrossed && maSubOk && (!reqFirstMaOnly || !!r.isFirstMaCross);
         const alignOk = !!r.isAligned;
 
-        if (r.isPreWaitEma30) {
-          satisfiesTrigger = (cfg.enableEma30PreWait ?? true);
+        if (r.isAntAccumulation || r.crossType === 'ant_accumulation') {
+          satisfiesTrigger = reqAnt;
+        } else if (r.isPreWaitEma30) {
+          satisfiesTrigger = (r.crossType === 'ema10_20' || (r.crossType === 'ema10_30' && !!r.isMaCrossed))
+            ? (reqMaRaw && enableEma10x30)
+            : r.crossType === 'ema4_candle'
+              ? (reqMaRaw && enableSingleK4Ema)
+              : r.crossType === 'candle_range'
+                ? reqCandle
+                : (cfg.enableEma30PreWait ?? true);
         } else if (r.isWaitDivergencePending) {
           satisfiesTrigger = logicMode === 'WAIT' && ((reqCandle && candleOk) || (reqMa && maOk));
-        } else if (!reqCandle && !reqMa && !reqAlign) {
-          // 均未勾选时：经典压缩常规模式，直接放行
-          satisfiesTrigger = true;
+        } else if (!reqCandle && !reqMaRaw && !reqAlign) {
+          // 均未勾选时：若开启蚂蚁建仓则拦截旧版通用压缩信号，否则经典压缩常规模式直接放行
+          satisfiesTrigger = !reqAnt;
+        } else if (!reqCandle && !reqMa && !reqAlign && reqMaRaw) {
+          // 勾选了均线穿越但两个子开关均关闭，不放行
+          satisfiesTrigger = false;
         } else {
           if (logicMode === 'OR') {
             if (reqCandle && candleOk) satisfiesTrigger = true;
@@ -666,11 +807,18 @@ export const useGrandCrossing = (
         // Sort by newest lag first
         finalValidSignals.sort((a, b) => (a.lag || 0) - (b.lag || 0));
 
+        // Ensure triggerSources are populated cleanly on each groupedResult and top-level item
+        const normalizedValidSignals = finalValidSignals.map((sig) => ({
+          ...sig,
+          triggerSources: resolveTriggerSourcesFromGroupedResult(sig),
+        }));
+
         // Update item with valid signals and keep it in cache
-        item.groupedResults = finalValidSignals;
-        item.direction = finalValidSignals[0].direction;
-        item.tf = finalValidSignals[0].tf;
-        item.lag = finalValidSignals[0].lag;
+        item.groupedResults = normalizedValidSignals;
+        item.triggerSources = mergeTriggerSources(...normalizedValidSignals.map((sig) => sig.triggerSources));
+        item.direction = normalizedValidSignals[0].direction;
+        item.tf = normalizedValidSignals[0].tf;
+        item.lag = normalizedValidSignals[0].lag;
       }
     });
 
@@ -704,9 +852,13 @@ export const useGrandCrossing = (
             mergedSigMap.set(sigKey, r);
           }
         });
-        const mergedList = Array.from(mergedSigMap.values());
+        const mergedList = Array.from(mergedSigMap.values()).map((sig) => ({
+          ...sig,
+          triggerSources: resolveTriggerSourcesFromGroupedResult(sig),
+        }));
         mergedList.sort((a, b) => (a.lag || 0) - (b.lag || 0));
         existing.groupedResults = mergedList;
+        existing.triggerSources = mergeTriggerSources(...mergedList.map((sig) => sig.triggerSources));
         if (k !== `${norm}-FULL`) {
           redundantKeysToDelete.push(k);
         }
@@ -732,17 +884,21 @@ export const useGrandCrossing = (
             ? Number(regPrice)
             : item.price;
 
-        // 实时K线价格动态校验：当价格不满足阳线(多)/阴线(空)关系时，动态切换为灰色待定态
+        // 实时K线价格动态校验：当实时价不满足阳线(多)/阴线(空)或后续确认位移时，动态切换为灰色待定态
         let updatedGroupedResults = item.groupedResults;
         if (updatedGroupedResults && updatedPrice > 0) {
           updatedGroupedResults = updatedGroupedResults.map((r) => {
-            if (r.lag !== undefined && r.lag < 1.0 && r.kOpen !== undefined && r.kOpen > 0) {
-              let isPendingGray = false;
-              if (r.direction === "LONG") {
-                isPendingGray = !(updatedPrice > r.kOpen);
-              } else if (r.direction === "SHORT") {
-                isPendingGray = !(updatedPrice < r.kOpen);
-              }
+            if (!r.isPreWaitEma30 && !r.isWaitDivergencePending && r.lag !== undefined && r.lag < 1.0 && r.kOpen !== undefined && r.kOpen > 0 && (r.direction === "LONG" || r.direction === "SHORT")) {
+              const sigT = r.signalTime ?? (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+              const isSubsequent = (r.triggerBarTime ?? 0) > 0 && sigT > (r.triggerBarTime ?? 0);
+              const liveAlign = validateFinalSignalCandleAlignment({
+                direction: r.direction,
+                open: r.kOpen,
+                close: updatedPrice,
+                initialSignalClose: r.initialSignalClose ?? r.crossBarClose,
+                requireDisplacementFromInitial: isSubsequent,
+              });
+              const isPendingGray = !liveAlign.passed;
               if (r.isPendingGray !== isPendingGray) {
                 return { ...r, isPendingGray };
               }
@@ -776,13 +932,13 @@ export const useGrandCrossing = (
     const structuralHash = items
       .map(
         (i) =>
-          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}`).join(",")}-${i.lastUpdated}`,
+          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}`,
       )
       .join("|");
     const currentSignalsHash = items
       .map(
         (i) =>
-          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}`).join(",")}-${i.lastUpdated}-${i.price}-${i.change}`,
+          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}-${i.price}-${i.change}`,
       )
       .join("|");
     const hasStructuralDataChange =
@@ -1170,6 +1326,12 @@ export const useGrandCrossing = (
             continue;
           }
 
+          // 折叠等待区信号由高频扫描路径逐K维护，跳过45s二次防抖清理
+          if (r.isPreWaitEma30) {
+            updatedResults.push(r);
+            continue;
+          }
+
           const safeSymbol = formatToBinanceSymbol(item.symbol);
           try {
             const fetchRes = await fetchKlinesForTf(safeSymbol, tf, 300);
@@ -1187,6 +1349,12 @@ export const useGrandCrossing = (
                 klines.map((k) => k.time),
                 configRef.current,
                 configRef.current.newModeRetention ?? 9,
+                scanConfigRef.current,
+                {
+                  quoteVolumes: klines.map((k) => k.quoteVolume ?? 0),
+                  takerBuyBaseVolumes: klines.map((k) => k.takerBuyBaseVolume ?? -1),
+                  takerBuyQuoteVolumes: klines.map((k) => k.takerBuyQuoteVolume ?? -1),
+                },
               );
 
               // Check if any of the fresh signals match duration & direction
@@ -1199,16 +1367,54 @@ export const useGrandCrossing = (
               if (match) {
                 const currentMinBody = configRef.current.minBodyRatio || 0;
                 actualBodyRatio = match.bodyRatio ?? 0;
-                
+                const isAntSignal = Boolean(match.isAntAccumulation || match.crossType === 'ant_accumulation');
+
                 let isStrictValid = true;
-                if (configRef.current.strictFiltering) {
+                if (isAntSignal) {
+                  // 蚂蚁建仓跳过 9 宫格，完全由专属引擎判定放行
+                  isStrictValid = true;
+                } else if (configRef.current.strictFiltering) {
                   if (actualBodyRatio < currentMinBody) isStrictValid = false;
                   if (match.ampValid !== undefined && !match.ampValid) isStrictValid = false;
                   if (match.volValid !== undefined && !match.volValid) isStrictValid = false;
                   if (match.bodyValid !== undefined && !match.bodyValid) isStrictValid = false;
                   const squeezeVal = match.squeezeVal ?? 0;
-                  if (squeezeVal < (configRef.current.squeezeThreshold || 0) || squeezeVal > (configRef.current.maxAmplitude || 50)) {
+                  const effAmpDv = getEffectiveAmplitudeRange(normalizeStrictRulesConfig(configRef.current, scanConfigRef.current), tf);
+                  if (squeezeVal < effAmpDv.min || squeezeVal > effAmpDv.max) {
                     isStrictValid = false;
+                  }
+                  if (
+                    isStrictValid &&
+                    !match.isPreWaitEma30 &&
+                    match.crossType !== 'ema10_20' &&
+                    !(match.crossType === 'ema10_30' && match.isMaCrossed) &&
+                    match.crossType !== 'ema4_candle' &&
+                    match.crossType !== 'candle_range' &&
+                    klines.length > 0
+                  ) {
+                    const dvCloses = klines.map((k) => k.close);
+                    const dvLatestClose = dvCloses[dvCloses.length - 1];
+                    const dvE10 = getLatestEMA(dvCloses, 10);
+                    const dvE20 = getLatestEMA(dvCloses, 20);
+                    const strictEv = evaluateStrictRules({
+                      symbol: item.symbol,
+                      timeframe: r.tf,
+                      direction: r.direction,
+                      config: configRef.current,
+                      scanConfig: scanConfigRef.current,
+                      ampPct: match.squeezeVal,
+                      bodyPct: match.bodyRatio,
+                      volValid: match.volValid,
+                      maxVolRatio: match.maxVolRatio,
+                      maxQuoteVol: match.maxQuoteVol,
+                      isConsecutiveRising: match.isConsecutiveRising,
+                      closePrice: dvLatestClose,
+                      ema10: dvE10,
+                      ema20: dvE20,
+                    });
+                    if (!strictEv.passed) {
+                      isStrictValid = false;
+                    }
                   }
                 } else {
                   if (actualBodyRatio < currentMinBody) isStrictValid = false;
@@ -1225,6 +1431,9 @@ export const useGrandCrossing = (
                     volValid: match.volValid,
                     bodyValid: match.bodyValid,
                     squeezeVal: match.squeezeVal ?? 0,
+                    initialSignalClose: r.initialSignalClose ?? match.initialSignalClose,
+                    crossBarClose: r.crossBarClose ?? match.crossBarClose,
+                    triggerBarTime: r.triggerBarTime ?? match.triggerBarTime,
                   };
                 } else {
                   console.log(`[Double Verify] ${item.symbol} ${tf} ${r.direction} failed strict check (Body: ${actualBodyRatio.toFixed(1)}% vs Min ${currentMinBody}%). Entering buffer...`);
@@ -1447,7 +1656,7 @@ export const useGrandCrossing = (
         ? (configRef.current.newModeRetention ?? 9)
         : (configRef.current.lookbackBars ?? (configRef.current.newModeRetention ?? 9));
 
-      const results = analyzeList2Crossing(
+      const rawResults = analyzeList2Crossing(
         symbol,
         tf,
         closes,
@@ -1458,13 +1667,112 @@ export const useGrandCrossing = (
         times,
         configRef.current,
         effectiveMaxLag,
+        scanConfigRef.current,
+        {
+          quoteVolumes: klines.map((k) => k.quoteVolume ?? 0),
+          takerBuyBaseVolumes: klines.map((k) => k.takerBuyBaseVolume ?? -1),
+          takerBuyQuoteVolumes: klines.map((k) => k.takerBuyQuoteVolume ?? -1),
+        },
       );
+
+      let strictRow3FailReason = '';
+      if (
+        configRef.current.strictFiltering &&
+        rawResults.some((r) => !r.isAntAccumulation && r.crossType !== 'ant_accumulation')
+      ) {
+        void strictMarketMetricsCache.prefetchSymbolOi1h(symbol, directMode);
+      }
+      const strictCheckedResults = configRef.current.strictFiltering
+        ? rawResults.filter((r) => {
+            // 折叠等待区信号、蚂蚁建仓独立通道、以及已在引擎内逐K做过完整9宫格校验的信号直接保留
+            if (
+              r.isPreWaitEma30 ||
+              r.isAntAccumulation ||
+              r.crossType === 'ant_accumulation' ||
+              r.crossType === 'ema10_20' ||
+              (r.crossType === 'ema10_30' && r.isMaCrossed) ||
+              r.crossType === 'ema4_candle' ||
+              r.crossType === 'candle_range'
+            ) {
+              return true;
+            }
+            const strictEv = evaluateStrictRules({
+              symbol,
+              timeframe: tf,
+              direction: r.direction,
+              config: configRef.current,
+              scanConfig: scanConfigRef.current,
+              ampPct: r.squeezeVal,
+              bodyPct: r.bodyRatio,
+              volValid: r.volValid,
+              maxVolRatio: r.maxVolRatio,
+              maxQuoteVol: r.maxQuoteVol,
+              isConsecutiveRising: r.isConsecutiveRising,
+              closePrice: latestClose,
+              ema10: e10,
+              ema20: e20,
+            });
+            if (!strictEv.passed && !strictRow3FailReason && strictEv.failedReasons.length > 0) {
+              strictRow3FailReason = strictEv.failedReasons.join('；');
+            }
+            return strictEv.passed;
+          })
+        : rawResults;
+
+      // 🔒 [同波次去重]: 同一穿越/建仓原点 (triggerBarTime) 仅允许产出 1 根正式信号 K 线，避免指标波动重复入榜或退回等待区
+      const normSymForWave = normalizeSymbol(symbol);
+      const results = strictCheckedResults.filter((r) => {
+        if (
+          (r.crossType !== 'ema10_20' &&
+            !(r.crossType === 'ema10_30' && r.isMaCrossed) &&
+            r.crossType !== 'ema4_candle' &&
+            r.crossType !== 'candle_range' &&
+            r.crossType !== 'ant_accumulation') ||
+          !r.triggerBarTime
+        ) {
+          return true;
+        }
+        const waveKey = `${normSymForWave}-${tf}-${r.direction}-${r.crossType}-${r.triggerBarTime}`;
+        const emittedSigTime = emittedEma10x20WavesRef.current.get(waveKey);
+        if (r.isPreWaitEma30) {
+          return emittedSigTime === undefined;
+        }
+        const sigT = r.signalTime ?? (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+        if (emittedSigTime !== undefined && emittedSigTime !== sigT) {
+          return false;
+        }
+        if (emittedSigTime === undefined && sigT > 0) {
+          if (emittedEma10x20WavesRef.current.size > 5000) {
+            const firstKey = emittedEma10x20WavesRef.current.keys().next().value;
+            if (firstKey !== undefined) emittedEma10x20WavesRef.current.delete(firstKey);
+          }
+          emittedEma10x20WavesRef.current.set(waveKey, sigT);
+        }
+        return true;
+      });
 
       // Audit Rejection Reason for Diagnostics Panel
       let diagReason = '';
       if (results.length > 0) {
         const top = results[0];
-        diagReason = `✅ 成功入榜 [${top.direction === 'LONG' ? '多' : '空'} - 滞后 ${top.lag ?? 0} 根]`;
+        if (
+          top.isPreWaitEma30 &&
+          (top.crossType === 'ema10_20' || (top.crossType === 'ema10_30' && top.isMaCrossed) || top.crossType === 'ema4_candle' || top.crossType === 'candle_range')
+        ) {
+          const tag =
+            top.crossType === 'candle_range'
+              ? 'K线穿越等待'
+              : top.crossType === 'ema4_candle'
+                ? '穿4线等待'
+                : 'EMA10×EMA30折叠等待';
+          diagReason = `⏳ ${tag} [${top.direction === 'LONG' ? '多' : '空'} · ${top.blockReason || '待9宫格达标'} · 剩 ${top.remainingBars ?? 1} 根K线]`;
+        } else if (top.isAntAccumulation || top.crossType === 'ant_accumulation') {
+          diagReason = `✅ 蚂蚁建仓入榜 [${top.direction === 'LONG' ? '多' : '空'} · R² ${(top.antRSquared ?? 0).toFixed(2)} · 主动流 ${(top.antTakerImbalancePct ?? 0).toFixed(0)}%]`;
+        } else {
+          diagReason = `✅ 成功入榜 [${top.direction === 'LONG' ? '多' : '空'} - 滞后 ${top.lag ?? 0} 根]`;
+        }
+      } else if (rawResults.length > 0 && strictRow3FailReason) {
+        diagReason = `严苛过滤拦截 (${strictRow3FailReason})`;
       } else {
         if (!isLongDivergence && !isShortDivergence && !isCrossing) {
           diagReason = '均线未顺序发散 (EMA10/20/30/40 处于缠绕交叉)';
@@ -1702,7 +2010,7 @@ export const useGrandCrossing = (
             );
             try {
               const cleanSym = symbol.replace('USDT', '');
-              const patternName = res.isAligned ? '发散' : '穿越';
+              const patternName = res.isAntAccumulation ? '蚂蚁建仓' : res.isAligned ? '发散' : '穿越';
               const dirText = res.direction === 'LONG' ? '多头' : '空头';
               const speechText = `${cleanSym}出现${dirText}${patternName}结构，请及时关注，祝你把握机会每次交易都多赢喔`;
               audioService.speak(speechText, true);
@@ -1730,28 +2038,75 @@ export const useGrandCrossing = (
         const ema40 = getLatestEMA(closes, 40);
 
         sameTfSignals.forEach((prevSig) => {
+          // ema10_30(isMaCrossed) / ema10_20 / ema4_candle / candle_range 折叠等待区由 analyzeList2Crossing 实时判定，若未返回（说明超时或方向破坏）立即移出等待区，禁止保留或按旧版10穿30待40规则晋升
+          if (
+            prevSig.isPreWaitEma30 &&
+            (prevSig.crossType === 'ema10_20' || (prevSig.crossType === 'ema10_30' && !!prevSig.isMaCrossed) || prevSig.crossType === 'ema4_candle' || prevSig.crossType === 'candle_range')
+          ) {
+            return;
+          }
+
           let currentSig = prevSig;
           // ⚡ 状态自愈与即时晋升：若历史缓存中的上一代信号为 preWait 折叠态 (isPreWaitEma30: true)，
-          // 检查当前实时均线是否已跨越 EMA40：若满足穿三线站位（开启均线发散且非OR时同时核验四线顺序），立即解除折叠态并设为正式信号
-          if (prevSig.isPreWaitEma30) {
+          // 必须同时满足均线站位 + 最新已收盘 K 线通过「同向阴阳 + 高于/低于初始信号收盘价」组合校验，才允许解除折叠态晋升
+          if (prevSig.isPreWaitEma30 && klines.length >= 2 && (prevSig.direction === 'LONG' || prevSig.direction === 'SHORT')) {
             const pCfg = configRef.current;
             const pNeedStrictAlign = (pCfg.requireAlignment ?? false) && ((pCfg.crossingDivergenceLogic || 'AND') !== 'OR' || !(pCfg.requireMaCross ?? false));
-            if (
+            const confirmBar = klines[klines.length - 2];
+            const anchorClose = prevSig.initialSignalClose ?? prevSig.crossBarClose ?? prevSig.kClose;
+            const isSubsequentBar = prevSig.triggerBarTime !== undefined && prevSig.triggerBarTime > 0
+              ? confirmBar.time > prevSig.triggerBarTime
+              : true;
+            const alignRes = validateFinalSignalCandleAlignment({
+              direction: prevSig.direction,
+              open: confirmBar.open,
+              close: confirmBar.close,
+              initialSignalClose: anchorClose,
+              requireDisplacementFromInitial: isSubsequentBar,
+            });
+            const emaReadyLong =
               prevSig.direction === 'LONG' &&
               ema10 !== undefined && ema20 !== undefined && ema30 !== undefined && ema40 !== undefined &&
               !isNaN(ema10) && !isNaN(ema20) && !isNaN(ema30) && !isNaN(ema40) &&
               ema10 > ema20 && ema10 > ema30 && ema10 > ema40 &&
-              (!pNeedStrictAlign || (ema20 > ema30 && ema30 > ema40))
-            ) {
-              currentSig = { ...prevSig, isPreWaitEma30: false, isMaCrossed: true, isClosed: true };
-            } else if (
+              (!pNeedStrictAlign || (ema20 > ema30 && ema30 > ema40));
+            const emaReadyShort =
               prevSig.direction === 'SHORT' &&
               ema10 !== undefined && ema20 !== undefined && ema30 !== undefined && ema40 !== undefined &&
               !isNaN(ema10) && !isNaN(ema20) && !isNaN(ema30) && !isNaN(ema40) &&
               ema10 < ema20 && ema10 < ema30 && ema10 < ema40 &&
-              (!pNeedStrictAlign || (ema20 < ema30 && ema30 < ema40))
-            ) {
-              currentSig = { ...prevSig, isPreWaitEma30: false, isMaCrossed: true, isClosed: true };
+              (!pNeedStrictAlign || (ema20 < ema30 && ema30 < ema40));
+
+            if ((emaReadyLong || emaReadyShort) && alignRes.passed) {
+              const confirmRange = Math.max(0, confirmBar.high - confirmBar.low);
+              const confirmAmp = confirmBar.open > 0 ? (confirmRange / confirmBar.open) * 100 : (prevSig.squeezeVal ?? 0);
+              const confirmBodyRaw = prevSig.direction === 'LONG'
+                ? (confirmBar.close - confirmBar.open)
+                : (confirmBar.open - confirmBar.close);
+              const confirmBodyRatio = confirmRange > 0 ? (Math.max(0, confirmBodyRaw) / confirmRange) * 100 : (prevSig.bodyRatio ?? 0);
+              currentSig = {
+                ...prevSig,
+                isPreWaitEma30: false,
+                isMaCrossed: true,
+                isClosed: true,
+                initialSignalClose: anchorClose,
+                crossBarClose: prevSig.crossBarClose ?? anchorClose,
+                lag: 1,
+                crossingLags: [1],
+                crossingTimes: [confirmBar.time],
+                signalTime: confirmBar.time,
+                kOpen: confirmBar.open,
+                kClose: confirmBar.close,
+                kHigh: confirmBar.high,
+                kLow: confirmBar.low,
+                squeezeVal: confirmAmp,
+                bodyRatio: confirmBodyRatio,
+              };
+            } else if (!alignRes.passed && alignRes.blockReason) {
+              currentSig = {
+                ...prevSig,
+                blockReason: alignRes.blockReason,
+              };
             }
           }
 
@@ -1763,10 +2118,44 @@ export const useGrandCrossing = (
           if (effLag < retention && (currentSig.lag || 0) < retention) {
             let isTrulyDestroyed = false;
             const curCfg = configRef.current;
-            if (currentSig.isPreWaitEma30 && !(curCfg.enableEma30PreWait ?? true)) {
+            const isEma10x30Formal = !currentSig.isPreWaitEma30 && (currentSig.crossType === 'ema10_20' || (currentSig.crossType === 'ema10_30' && !!currentSig.isMaCrossed));
+            const isEma4CandleFormal = !currentSig.isPreWaitEma30 && (currentSig.crossType === 'ema4_candle' || currentSig.crossType === 'candle_range');
+            const isAntFormal = !currentSig.isPreWaitEma30 && (currentSig.isAntAccumulation || currentSig.crossType === 'ant_accumulation');
+            const lastClosedPrice = closes.length >= 2 ? closes[closes.length - 2] : closes[closes.length - 1];
+            const hasAll4Now = ema10 !== undefined && ema20 !== undefined && ema30 !== undefined && ema40 !== undefined &&
+              !isNaN(ema10) && !isNaN(ema20) && !isNaN(ema30) && !isNaN(ema40);
+            if (!currentSig.isPreWaitEma30 && !currentSig.isWaitDivergencePending && !validateList2GroupedResultAlignment(currentSig).passed) {
+              isTrulyDestroyed = true;
+            } else if (currentSig.isPreWaitEma30 && !(curCfg.enableEma30PreWait ?? true)) {
               isTrulyDestroyed = true;
             } else if (currentSig.isWaitDivergencePending && (curCfg.crossingDivergenceLogic || 'AND') !== 'WAIT') {
               isTrulyDestroyed = true;
+            } else if (isAntFormal) {
+              if (!curCfg.requireAntAccumulation) {
+                isTrulyDestroyed = true;
+              } else if (currentSig.direction === 'LONG' && ema10 !== undefined && ema20 !== undefined && !isNaN(ema10) && !isNaN(ema20) && ema10 <= ema20) {
+                isTrulyDestroyed = true;
+              } else if (currentSig.direction === 'SHORT' && ema10 !== undefined && ema20 !== undefined && !isNaN(ema10) && !isNaN(ema20) && ema10 >= ema20) {
+                isTrulyDestroyed = true;
+              }
+            } else if (isEma4CandleFormal) {
+              if (hasAll4Now && lastClosedPrice !== undefined) {
+                const min4 = Math.min(ema10, ema20, ema30, ema40);
+                const max4 = Math.max(ema10, ema20, ema30, ema40);
+                if (currentSig.direction === 'LONG' && lastClosedPrice < min4) isTrulyDestroyed = true;
+                if (currentSig.direction === 'SHORT' && lastClosedPrice > max4) isTrulyDestroyed = true;
+              }
+            } else if (isEma10x30Formal) {
+              // EMA10 穿 EMA30 正式信号仅在 EMA10 反向跌破/升破 EMA30 时破坏，不要求 EMA40
+              if (currentSig.direction === 'LONG') {
+                if (ema10 !== undefined && ema30 !== undefined && !isNaN(ema10) && !isNaN(ema30) && ema10 <= ema30) {
+                  isTrulyDestroyed = true;
+                }
+              } else if (currentSig.direction === 'SHORT') {
+                if (ema10 !== undefined && ema30 !== undefined && !isNaN(ema10) && !isNaN(ema30) && ema10 >= ema30) {
+                  isTrulyDestroyed = true;
+                }
+              }
             } else if (currentSig.direction === 'LONG') {
               // 做多单形态破坏条件：EMA10 下穿 EMA20 或 EMA30；若为正式确认信号，EMA10 亦不可位于 EMA40 下方
               if (
@@ -1816,6 +2205,10 @@ export const useGrandCrossing = (
       });
 
       if (finalResults.length > 0) {
+        finalResults = finalResults.map((sig) => ({
+          ...sig,
+          triggerSources: resolveTriggerSourcesFromGroupedResult(sig),
+        }));
         finalResults.sort((a, b) => (a.lag || 0) - (b.lag || 0));
         const livePrice = priceRegistry.getAllPrices()[normSym];
         // Clean up any non-normalized legacy keys
@@ -1824,6 +2217,7 @@ export const useGrandCrossing = (
         cacheRef.current.set(finalCacheKey, {
           ...item,
           groupedResults: finalResults,
+          triggerSources: mergeTriggerSources(...finalResults.map((sig) => sig.triggerSources)),
           direction: finalResults[0].direction,
           tf: finalResults[0].tf,
           price: livePrice !== undefined && livePrice > 0 ? Number(livePrice) : Number(item.price),
@@ -2479,9 +2873,12 @@ export const useGrandCrossing = (
       const hasExistingSignal = existingItem?.groupedResults?.some((r) => r.tf === tf);
       const effectiveMaxLag = hasExistingSignal ? retentionBars : lookbackBars;
 
+      const strictNorm = normalizeStrictRulesConfig(cfg, scanConfigRef.current);
+      const effMinTurnoverDiag = getEffectiveMinTurnoverU(strictNorm, tf);
+      const effAmpDiag = getEffectiveAmplitudeRange(strictNorm, tf);
       lines.push(`  - 当前生效规则组合: K线穿越=${reqCandle ? "开" : "关"} | 均线穿越=${reqMa ? "开" : "关"} | 均线发散=${reqAlign ? "开" : "关"} | 组合逻辑=${logicMode}`);
       lines.push(`  - 回溯/存续窗口: 初扫回溯=${lookbackBars}根 | 信号存续=${retentionBars}根 | 当前生效上限(effectiveMaxLag)=${effectiveMaxLag}根`);
-      lines.push(`  - 严格过滤(strictFiltering): ${cfg.strictFiltering ? `开启 (要求实体>=${cfg.minBodyRatio ?? 60}%, 振幅=${cfg.squeezeThreshold ?? 0.5}%~${cfg.maxAmplitude ?? 50}%, 放量倍数>=${cfg.volMultiplier ?? 1.0}x, 3根最大成交额>=${cfg.strictMinQuoteVolume ?? 100000}U)` : "关闭"}`);
+      lines.push(`  - 严格过滤(strictFiltering): ${cfg.strictFiltering ? `开启 [场景=${STRICT_RULES_REGIME_LABELS[strictNorm.regimeMode]}] (振幅=${effAmpDiag.min}%~${effAmpDiag.max}%${strictNorm.autoScaleAmplitudeByTimeframe !== false ? '[自适应]' : ''}, 实体>=${strictNorm.minBodyPct}%, 回溯=${strictNorm.lookbackBars}K, 放量>=${strictNorm.volumeMultiplier}x, 周期额>=${effMinTurnoverDiag}U${strictNorm.autoScaleTurnoverByTimeframe !== false ? '[自适应]' : ''}, 1H OI=${strictNorm.oiChange1hThresholdPct}%, 费率=${strictNorm.fundingRateThresholdPct}%, 均线=${strictNorm.ema20FilterMode})` : "关闭"}`);
 
       // 逐根检视最近 lookback 窗口内的已收盘 K 线 (lag = 1 .. Math.min(retentionBars, 8))
       const inspectWindow = Math.min(Math.max(effectiveMaxLag, 5), 10);
@@ -2527,11 +2924,11 @@ export const useGrandCrossing = (
           if (bodyRatio < (cfg.minBodyRatio ?? 60)) {
             strictFails.push(`实体占比不足(${bodyRatio.toFixed(1)}% < ${cfg.minBodyRatio ?? 60}%)`);
           }
-          if (amp < (cfg.squeezeThreshold ?? 0.5) || amp > (cfg.maxAmplitude ?? 50)) {
-            strictFails.push(`振幅超界(${amp.toFixed(2)}% 不在 ${cfg.squeezeThreshold ?? 0.5}%~${cfg.maxAmplitude ?? 50}%)`);
+          if (amp < effAmpDiag.min || amp > effAmpDiag.max) {
+            strictFails.push(`振幅超界(${amp.toFixed(2)}% 不在 ${effAmpDiag.min}%~${effAmpDiag.max}%)`);
           }
-          if (maxQuoteVol3 < (cfg.strictMinQuoteVolume ?? 100000)) {
-            strictFails.push(`近${volWin}根最大成交额不足(${maxQuoteVol3.toFixed(0)}U < ${cfg.strictMinQuoteVolume ?? 100000}U)`);
+          if (effMinTurnoverDiag > 0 && maxQuoteVol3 < effMinTurnoverDiag) {
+            strictFails.push(`近${volWin}根最大成交额不足(${maxQuoteVol3.toFixed(0)}U < ${effMinTurnoverDiag}U)`);
           }
           if (volRatio < (cfg.volMultiplier ?? 1.0)) {
             strictFails.push(`单根量比(${volRatio.toFixed(2)}x < ${cfg.volMultiplier ?? 1.0}x，需依赖连续增量才可放行)`);
@@ -2544,6 +2941,11 @@ export const useGrandCrossing = (
       }
 
       // 调用正式引擎 analyzeList2Crossing 获取真实判定输出
+      const diagExtras = {
+        quoteVolumes: klines.map((k) => k.quoteVolume ?? 0),
+        takerBuyBaseVolumes: klines.map((k) => k.takerBuyBaseVolume ?? -1),
+        takerBuyQuoteVolumes: klines.map((k) => k.takerBuyQuoteVolume ?? -1),
+      };
       const rawEngineResults = analyzeList2Crossing(
         safeSym,
         tf,
@@ -2554,7 +2956,9 @@ export const useGrandCrossing = (
         volumes,
         times,
         cfg,
-        effectiveMaxLag
+        effectiveMaxLag,
+        scanConfigRef.current,
+        diagExtras,
       );
 
       if (rawEngineResults.length > 0) {
@@ -2562,7 +2966,7 @@ export const useGrandCrossing = (
         rawEngineResults.forEach((sig, sIdx) => {
           const sigTime = sig.crossingTimes && sig.crossingTimes.length > 0 ? Math.max(...sig.crossingTimes) : (sig.signalTime ?? 0);
           lines.push(
-            `    #${sIdx + 1}: 方向=${sig.direction} | lag=${sig.lag}根 | 信号时间=${fmtTime(sigTime)} | K线穿越=${!!sig.isCandleCrossed} | 均线穿越=${!!sig.isMaCrossed} | 均线发散=${!!sig.isAligned} | 折叠等待=${!!sig.isPreWaitEma30}`
+            `    #${sIdx + 1}: 方向=${sig.direction} | lag=${sig.lag}根 | 信号时间=${fmtTime(sigTime)} | K线穿越=${!!sig.isCandleCrossed} | 均线穿越=${!!sig.isMaCrossed} | 均线发散=${!!sig.isAligned} | 蚂蚁建仓=${!!sig.isAntAccumulation} | 折叠等待=${!!sig.isPreWaitEma30}`
           );
         });
       } else {
@@ -2578,13 +2982,15 @@ export const useGrandCrossing = (
               volumes,
               times,
               { ...cfg, strictFiltering: false, minBodyRatio: 0 },
-              effectiveMaxLag
+              effectiveMaxLag,
+              scanConfigRef.current,
+              diagExtras,
             )
           : [];
         // 如果放宽 effectiveMaxLag 到 retentionBars 再测一次，精准定位是否被初扫回溯根数拦截
         const widerLagResults =
           effectiveMaxLag < retentionBars
-            ? analyzeList2Crossing(safeSym, tf, closes, highs, lows, opens, volumes, times, cfg, retentionBars)
+            ? analyzeList2Crossing(safeSym, tf, closes, highs, lows, opens, volumes, times, cfg, retentionBars, scanConfigRef.current, diagExtras)
             : [];
 
         if (relaxedResults.length > 0) {
@@ -2601,6 +3007,7 @@ export const useGrandCrossing = (
               reqCandle ? "K线穿越" : "",
               reqMa ? "均线穿越" : "",
               reqAlign ? "均线发散" : "",
+              cfg.requireAntAccumulation ? "蚂蚁建仓" : "",
             ]
               .filter(Boolean)
               .join(` ${logicMode} `)}】规则（注意：当前未收盘的 lag=0 实时 K 线需等收线成为 lag=1 后才参与正式信号确立）。`

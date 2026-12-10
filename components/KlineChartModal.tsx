@@ -4,7 +4,7 @@ import { X, Loader2, Move, ZoomIn, ZoomOut, RefreshCw, AlertTriangle, WifiOff, A
 import { calculateEMA } from '../services/indicators';
 import { fetchWithFallback } from '../services/apiService';
 import { analyzeList2Crossing } from '../services/rules/list2_crossing'; // Import Rule Logic
-import { List2Config } from './Scanner/scannerTypes';
+import { List2Config, TriggerSourceType } from './Scanner/scannerTypes';
 import { useOptionalBacktest } from '../modules/backtester/BacktestContext';
 import { formatPrice, normalizeSymbol, formatToBinanceSymbol } from '../services/symbolUtils';
 import { KLineSynthesizer } from '../services/klineSynthesizer';
@@ -15,6 +15,12 @@ import { positionKlineStore } from '../services/positionKlineStore';
 import { priceRegistry } from '../services/priceRegistry';
 import { BinanceTradingViewChart } from './BinanceTradingViewChart';
 import { LightweightKlineChart } from './LightweightKlineChart';
+import { TriggerSourceBadges } from './TriggerSourceBadges';
+import {
+  mergeTriggerSources,
+  normalizeTriggerSources,
+  resolveTriggerSourcesFromGroupedResult,
+} from '../services/triggerSourceUtils';
 
 interface Signal {
     time: number;
@@ -75,6 +81,7 @@ interface Props {
   disappearedTime?: number; // Time the signal disappeared
   source?: 'list1' | 'list2' | 'list2_prewait' | 'list3' | 'list4' | 'list5' | 'positions' | 'tradelogs' | string;
   isPreWait?: boolean;
+  triggerSources?: TriggerSourceType[];
   viewMode?: 'SIGNAL' | 'TRADE';
   onClose: () => void;
   onTimeframeChange?: (timeframe: string) => void;
@@ -428,6 +435,7 @@ const KlineChartModal: React.FC<Props> = ({
   disappearedTime, 
   source, 
   isPreWait = false,
+  triggerSources: propTriggerSources,
   viewMode, 
   onClose, 
   onTimeframeChange, 
@@ -1075,8 +1083,48 @@ const KlineChartModal: React.FC<Props> = ({
       return -1;
   }, [fullData, signalCandle, isTradeViewMode, symbol, entryTime, getCandleIdxFast]);
 
-  // Analyze whether the current coin/timeframe signal is Crossing (穿越) or Divergence/Spread (发散)
+  // Analyze whether the current coin/timeframe signal is Crossing (穿越) or Divergence/Spread (发散) & exact TriggerSources
+  const computedTriggerSources = useMemo<TriggerSourceType[]>(() => {
+      if (fullData.length === 0 || !list2Config) return [];
+      try {
+          const closes = fullData.map(k => k.close);
+          const highs = fullData.map(k => k.high);
+          const lows = fullData.map(k => k.low);
+          const opens = fullData.map(k => k.open);
+          const volumes = fullData.map(k => k.volume);
+          const timestamps = fullData.map(k => k.time);
+          const scanConfig = { ...list2Config, maxLag: Math.max(list2Config.newModeRetention || 5, 9) };
+          const results = analyzeList2Crossing(symbol, timeframe, closes, highs, lows, opens, volumes, timestamps, scanConfig);
+          if (results && results.length > 0) {
+              const targetDir = (propDirection || propSide || '').toUpperCase();
+              const dirFiltered = (targetDir === 'LONG' || targetDir === 'SHORT')
+                  ? results.filter(r => r.direction === targetDir)
+                  : results;
+              const pool = dirFiltered.length > 0 ? dirFiltered : results;
+              return mergeTriggerSources(...pool.map(r => resolveTriggerSourcesFromGroupedResult(r)));
+          }
+      } catch (e) {
+          // fallback
+      }
+      return [];
+  }, [fullData, serializedConfig, symbol, timeframe, propDirection, propSide]);
+
+  const resolvedTriggerSources = useMemo<TriggerSourceType[]>(() => {
+      const normalizedProp = normalizeTriggerSources(propTriggerSources);
+      const isInitialTarget =
+          normalizeSymbol(symbol) === normalizeSymbol(propSymbol) &&
+          timeframe === sanitizeTf(initialTimeframe);
+      if (isInitialTarget && normalizedProp.length > 0) {
+          return normalizedProp;
+      }
+      if (computedTriggerSources.length > 0) {
+          return computedTriggerSources;
+      }
+      return isInitialTarget ? normalizedProp : [];
+  }, [propTriggerSources, computedTriggerSources, symbol, propSymbol, timeframe, initialTimeframe]);
+
   const signalPattern = useMemo(() => {
+      if (resolvedTriggerSources.length > 0) return null;
       if (fullData.length === 0 || !list2Config) return null;
       try {
           const closes = fullData.map(k => k.close);
@@ -1098,7 +1146,7 @@ const KlineChartModal: React.FC<Props> = ({
           // fallback
       }
       return null;
-  }, [fullData, serializedConfig, symbol, timeframe]);
+  }, [resolvedTriggerSources.length, fullData, serializedConfig, symbol, timeframe]);
 
   // Memoize signal statistics calculation to prevent heavy re-calculation on every mouse move
   const computedSignalsWithStats = useMemo<ComputedSignal[]>(() => {
@@ -3771,7 +3819,12 @@ const KlineChartModal: React.FC<Props> = ({
                         </button>
                     </div>
 
-                    {!isTradeViewMode && signalPattern && (
+                    {!isTradeViewMode && resolvedTriggerSources.length > 0 && (
+                        <div className="flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700/80 bg-slate-900/90 shadow-sm">
+                            <TriggerSourceBadges sources={resolvedTriggerSources} variant="header" prefix="🎯 触发来源:" />
+                        </div>
+                    )}
+                    {!isTradeViewMode && resolvedTriggerSources.length === 0 && signalPattern && (
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded border shadow-sm ${signalPattern === "发散" ? "bg-cyan-500/20 text-cyan-300 border-cyan-500/40" : signalPattern === "穿越" ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" : "bg-indigo-500/20 text-indigo-300 border-indigo-500/40"}`}>
                             🎯 信号源: {signalPattern}
                         </span>

@@ -1,11 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { Play, Pause, RotateCw, Globe, Copy, Check, RefreshCw, Activity, AlertTriangle, ShieldCheck, BarChart2 } from 'lucide-react';
+import { Play, Pause, RotateCw, Globe, Check, RefreshCw, Activity, ShieldCheck, BarChart2, Trash2 } from 'lucide-react';
 import { binanceWs } from '../../../services/binanceWs';
 import { priceRegistry } from '../../../services/priceRegistry';
 import { audioService } from '../../../services/audioService';
 import { NetworkWidget } from '../../../components/NetworkWidget';
 import { AppSettings } from '../../../types';
-import { ScoutLauncherButton, CopySignalModal } from '../../../src/copySignal/CopySignalPanel';
+import { ScoutLauncherButton } from '../../../src/copySignal/CopySignalPanel';
+import { ScoutUnifiedHub } from '../../../components/ScoutUnifiedHub';
+import {
+    getIpWhitelistCount,
+    clearIpWhitelist,
+    MAX_IP_WHITELIST_SIZE,
+    IP_WHITELIST_UPDATED_EVENT
+} from '../../../services/ipWhitelistService';
 
 interface Props {
     networkStatus: 'healthy' | 'delayed' | 'disconnected' | 'unknown';
@@ -25,6 +32,14 @@ export const GlobalActionsPanel: React.FC<Props> = ({
     const [isFetchingIp, setIsFetchingIp] = useState<boolean>(false);
     const [copiedIp, setCopiedIp] = useState<boolean>(false);
     const [scoutModalOpen, setScoutModalOpen] = useState<boolean>(false);
+    const [ipWhitelistCount, setIpWhitelistCount] = useState<number>(() => getIpWhitelistCount());
+
+    useEffect(() => {
+        const refreshCount = () => setIpWhitelistCount(getIpWhitelistCount());
+        refreshCount();
+        window.addEventListener(IP_WHITELIST_UPDATED_EVENT, refreshCount);
+        return () => window.removeEventListener(IP_WHITELIST_UPDATED_EVENT, refreshCount);
+    }, []);
 
     const isNetworkError = !isOnline || networkStatus === 'disconnected';
     const isRealTrading = settings?.system?.realTrading;
@@ -125,10 +140,10 @@ export const GlobalActionsPanel: React.FC<Props> = ({
 
                 {/* Right Side: IP Pill + Network Status */}
                 <div className="flex items-center gap-1 min-w-0">
-                    {/* IP Display Pill with Copy & Refresh */}
+                    {/* IP Display Pill with Copy & Refresh & 35-IP LRU Clear */}
                     <div 
                         onClick={handleCopyIp}
-                        title={copiedIp ? "已复制到剪贴板！" : "点击复制服务器出口 IP（用于币安 API 白名单）"}
+                        title={copiedIp ? "已复制到剪贴板！" : `点击复制服务器出口 IP（已收录 ${ipWhitelistCount}/${MAX_IP_WHITELIST_SIZE} 个历史 IP 白名单）`}
                         className={`flex items-center gap-1 px-1.5 py-0.5 rounded border transition-all cursor-pointer select-none ${
                             copiedIp 
                                 ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300' 
@@ -139,20 +154,41 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                         <span className="text-[8.5px] font-mono font-bold tracking-tight">
                             {isFetchingIp ? 'IP检测中' : copiedIp ? '已复制' : (serverIp ? `IP: ${serverIp}` : 'IP: 加载中')}
                         </span>
+                        <span
+                            className="text-[8px] font-mono text-cyan-400/90 bg-cyan-950/60 border border-cyan-500/30 rounded px-1"
+                            title={`滚动历史 IP 白名单已收录 ${ipWhitelistCount}/${MAX_IP_WHITELIST_SIZE} 个`}
+                        >
+                            {ipWhitelistCount}/{MAX_IP_WHITELIST_SIZE}
+                        </span>
                         {copiedIp ? (
                             <Check size={9} className="text-emerald-400 shrink-0" />
                         ) : (
-                            <button
-                                type="button"
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    fetchServerIp();
-                                }}
-                                title="重新检测并刷新服务器出口 IP"
-                                className="p-0.5 rounded hover:bg-slate-700/60 text-slate-400 hover:text-cyan-300 transition-colors ml-0.5"
-                            >
-                                <RefreshCw size={8} className={isFetchingIp ? "animate-spin text-cyan-400" : ""} />
-                            </button>
+                            <>
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        fetchServerIp();
+                                    }}
+                                    title="重新检测并刷新服务器出口 IP"
+                                    className="p-0.5 rounded hover:bg-slate-700/60 text-slate-400 hover:text-cyan-300 transition-colors"
+                                >
+                                    <RefreshCw size={8} className={isFetchingIp ? "animate-spin text-cyan-400" : ""} />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        clearIpWhitelist();
+                                        setIpWhitelistCount(0);
+                                        audioService.speak('已清空历史 IP 白名单', true);
+                                    }}
+                                    title="清空历史 IP 白名单"
+                                    className="p-0.5 rounded hover:bg-rose-900/60 text-slate-400 hover:text-rose-300 transition-colors"
+                                >
+                                    <Trash2 size={8} />
+                                </button>
+                            </>
                         )}
                     </div>
 
@@ -183,9 +219,11 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                     {/* 右半边：新增侦察兵获取运行按钮 */}
                     <ScoutLauncherButton onClick={() => setScoutModalOpen(true)} />
                 </div>
-                <CopySignalModal
-                    open={scoutModalOpen}
+                <ScoutUnifiedHub
+                    isOpen={scoutModalOpen}
                     onClose={() => setScoutModalOpen(false)}
+                    defaultTab="mapping"
+                    allowMinimize={true}
                     getMarkPrice={(symbol) => priceRegistry.getPrice(symbol)}
                     systemSettings={settings?.system}
                     onUpdateSystemSetting={(key, value) => onUpdateSettings?.('system', key, value)}

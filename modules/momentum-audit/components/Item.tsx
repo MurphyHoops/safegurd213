@@ -11,6 +11,8 @@ import { getCoinChineseName } from '../../../services/coinNames';
 import { RealtimePriceSpan } from '../../../components/RealtimePriceSpan';
 import { eventBus } from '../../../core/EventBus';
 import { klineMultiTfStore } from '../../../services/klineMultiTfStore';
+import { TriggerSourceBadges } from '../../../components/TriggerSourceBadges';
+import { resolveTriggerSourcesFromItem } from '../../../services/triggerSourceUtils';
 
 interface Props {
     item: ScannerItem;
@@ -488,6 +490,7 @@ const List4ItemComponent: React.FC<Props> = ({ item, executeTradeSafe, setChartD
             amplitude: item.structure.signalLow ? (item.structure.signalHigh - item.structure.signalLow) / item.structure.signalLow : 0,
             time: item.structure.signalTime
         } : undefined;
+        const itemTriggerSources = resolveTriggerSourcesFromItem(item, tf, item.direction);
         setChartData({ 
             symbol: item.symbol, 
             tf: tf, 
@@ -502,7 +505,8 @@ const List4ItemComponent: React.FC<Props> = ({ item, executeTradeSafe, setChartD
             showAuditLines: false,
             list4Config: config,
             source: 'list4',
-            viewMode: 'SIGNAL'
+            viewMode: 'SIGNAL',
+            triggerSources: itemTriggerSources,
         });
     };
 
@@ -560,7 +564,7 @@ const List4ItemComponent: React.FC<Props> = ({ item, executeTradeSafe, setChartD
                     onClick={handleOpenChart}
                     title="点击查看 K 线图 (含触发线)"
                 >
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                         {idx !== undefined && (
                             <span className="text-[10px] text-slate-500 font-mono font-bold">{idx + 1}.</span>
                         )}
@@ -587,7 +591,10 @@ const List4ItemComponent: React.FC<Props> = ({ item, executeTradeSafe, setChartD
                             </span>
                         )}
                     </div>
-                    <span className="text-[8px] text-slate-400 font-bold uppercase flex items-center gap-1">现价: <RealtimePriceSpan symbol={item.symbol} fallbackPrice={item.price} className="text-white" /></span>
+                    <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                        <span className="text-[8px] text-slate-400 font-bold uppercase flex items-center gap-1">现价: <RealtimePriceSpan symbol={item.symbol} fallbackPrice={item.price} className="text-white" /></span>
+                        <TriggerSourceBadges sources={resolveTriggerSourcesFromItem(item, tf, item.direction)} variant="xs" />
+                    </div>
                 </div>
 
                 <button 
@@ -928,6 +935,8 @@ export const List4Item = React.memo(List4ItemComponent, (prev, next) => {
     if (prev.item.isTraded !== next.item.isTraded) return false;
     if (prev.item.fuseEnteredAt !== next.item.fuseEnteredAt) return false;
     if (prev.item.tradedAt !== next.item.tradedAt) return false;
+    if ((prev.item.triggerSources || []).join('+') !== (next.item.triggerSources || []).join('+')) return false;
+    if ((prev.item.structure?.triggerSources || []).join('+') !== (next.item.structure?.triggerSources || []).join('+')) return false;
     if (prev.executeTradeSafe !== next.executeTradeSafe) return false;
     
     const priceDiff = Math.abs(prev.item.price - next.item.price);

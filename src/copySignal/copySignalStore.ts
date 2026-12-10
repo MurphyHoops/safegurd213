@@ -14,24 +14,64 @@ const MAX_PROCESSED_IDS = 3000;
 
 type Listener = (state: CopySignalPersistedState) => void;
 
-const normalizeScoutRecord = (raw: Partial<ScoutAccountConfig>): ScoutAccountConfig => ({
-  id: String(raw.id || `SCOUT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
-  name: String(raw.name || '未命名侦察兵'),
-  exchange:
-    raw.exchange === 'OKX'
-      ? 'OKX'
-      : raw.exchange === 'BINANCE_LEAD'
-      ? 'BINANCE_LEAD'
-      : 'BINANCE',
-  targetExchange:
-    raw.targetExchange === 'OKX' || raw.targetExchange === 'BINANCE'
-      ? raw.targetExchange
-      : 'ACTIVE',
-  apiKey: String(raw.apiKey || ''),
-  apiSecret: String(raw.apiSecret || ''),
-  passphrase: raw.passphrase !== undefined ? String(raw.passphrase) : '',
-  leadPortfolioId: raw.leadPortfolioId !== undefined ? String(raw.leadPortfolioId) : '',
-  enabled: Boolean(raw.enabled),
+export function getNextDefaultScoutName(existingScouts: Array<{ name?: string }>): string {
+  const used = new Set(existingScouts.map((s) => String(s.name || '').trim()));
+  let idx = 1;
+  while (used.has(`侦察兵${idx}`)) {
+    idx += 1;
+  }
+  return `侦察兵${idx}`;
+}
+
+const isLegacyDefaultScoutName = (name: string): boolean =>
+  !name ||
+  name === '未命名侦察兵' ||
+  name === '稳健带单员1号' ||
+  /^带单侦察兵\d+号$/.test(name) ||
+  /^侦察兵\d+号\s*-\s*带单员\d+$/.test(name);
+
+const normalizeScoutRecord = (
+  raw: Partial<ScoutAccountConfig>,
+  fallbackIndex = 0
+): ScoutAccountConfig => {
+  const rawName = String(raw.name || '').trim();
+  const normalizedName = isLegacyDefaultScoutName(rawName)
+    ? `侦察兵${fallbackIndex + 1}`
+    : rawName;
+  const resolvedTraderId =
+    raw.leadTraderId !== undefined && String(raw.leadTraderId).trim()
+      ? String(raw.leadTraderId).trim()
+      : raw.leadPortfolioId !== undefined
+        ? String(raw.leadPortfolioId).trim()
+        : '';
+  const resolvedTraderName =
+    raw.leadTraderName !== undefined && String(raw.leadTraderName).trim()
+      ? String(raw.leadTraderName).trim()
+      : raw.leadInfo?.nickname
+        ? String(raw.leadInfo.nickname).trim()
+        : '';
+
+  return {
+    id: String(raw.id || `SCOUT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+    name: normalizedName,
+    exchange:
+      raw.exchange === 'OKX'
+        ? 'OKX'
+        : raw.exchange === 'BINANCE_LEAD'
+        ? 'BINANCE_LEAD'
+        : 'BINANCE',
+    targetExchange:
+      raw.targetExchange === 'OKX' || raw.targetExchange === 'BINANCE'
+        ? raw.targetExchange
+        : 'ACTIVE',
+    apiKey: String(raw.apiKey || ''),
+    apiSecret: String(raw.apiSecret || ''),
+    passphrase: raw.passphrase !== undefined ? String(raw.passphrase) : '',
+    leadPortfolioId: raw.leadPortfolioId !== undefined ? String(raw.leadPortfolioId) : resolvedTraderId,
+    leadTraderId: resolvedTraderId,
+    leadTraderName: resolvedTraderName,
+    enabled: Boolean(raw.enabled),
+    remark: raw.remark !== undefined ? String(raw.remark).trim() : '',
   sizingMode:
     raw.sizingMode === 'MIRROR_1_TO_1' || raw.sizingMode === 'PROPORTIONAL'
       ? raw.sizingMode
@@ -66,10 +106,12 @@ const normalizeScoutRecord = (raw: Partial<ScoutAccountConfig>): ScoutAccountCon
       ? raw.rescueTriggerLossPct
       : -8.0,
   // 重启时所有侦察兵 WS 状态重置为 DISCONNECTED，等待引擎重新做冷启动快照后连接
-  wsStatus: 'DISCONNECTED',
-  lastHeartbeat: raw.lastHeartbeat,
-  errorMsg: undefined,
-});
+    wsStatus: 'DISCONNECTED',
+    lastHeartbeat: raw.lastHeartbeat,
+    leadInfo: raw.leadInfo,
+    errorMsg: undefined,
+  };
+};
 
 class CopySignalStore {
   private state: CopySignalPersistedState;
@@ -89,7 +131,9 @@ class CopySignalStore {
         : Array.isArray(parsed?.scouts)
         ? parsed.scouts
         : [];
-      return list.filter(Boolean).map((s: Partial<ScoutAccountConfig>) => normalizeScoutRecord(s));
+      return list
+        .filter(Boolean)
+        .map((s: Partial<ScoutAccountConfig>, idx: number) => normalizeScoutRecord(s, idx));
     } catch (err) {
       console.error('[CopySignalStore] 读取独立侦察兵备份键失败:', err);
       return [];
@@ -103,7 +147,7 @@ class CopySignalStore {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<CopySignalPersistedState>;
         const ledgerScouts = Array.isArray(parsed.scouts)
-          ? parsed.scouts.filter(Boolean).map((s) => normalizeScoutRecord(s))
+          ? parsed.scouts.filter(Boolean).map((s, idx) => normalizeScoutRecord(s, idx))
           : [];
         const scouts = ledgerScouts.length > 0 ? ledgerScouts : dedicatedScouts;
         return {
@@ -139,6 +183,8 @@ class CopySignalStore {
         apiSecret: s.apiSecret || '',
         passphrase: s.passphrase || '',
         leadPortfolioId: s.leadPortfolioId || '',
+        leadTraderId: s.leadTraderId || s.leadPortfolioId || '',
+        leadTraderName: s.leadTraderName || s.leadInfo?.nickname || '',
         enabled: Boolean(s.enabled),
         sizingMode: s.sizingMode || 'FIXED_NOTIONAL',
         sizeRatio: typeof s.sizeRatio === 'number' && Number.isFinite(s.sizeRatio) ? s.sizeRatio : 1.0,
@@ -258,8 +304,8 @@ class CopySignalStore {
 
     const validEntries = rawList
       .filter((item: any) => item && typeof item === 'object' && (item.id || item.name || item.apiKey))
-      .map((item: Partial<ScoutAccountConfig>) => ({
-        ...normalizeScoutRecord(item),
+      .map((item: Partial<ScoutAccountConfig>, idx: number) => ({
+        ...normalizeScoutRecord(item, idx),
         enabled: false,
       }));
 

@@ -57,6 +57,7 @@ export interface FoldedBatchModalItem {
 
 interface FoldedBatchKlineModalProps {
     isOpen: boolean;
+    scopeId?: string;
     scopeLabel: string;
     items: FoldedBatchModalItem[];
     onClose: () => void;
@@ -331,6 +332,7 @@ const MiniKlineCanvas: React.FC<MiniChartProps> = ({
 
 export const FoldedBatchKlineModal: React.FC<FoldedBatchKlineModalProps> = ({
     isOpen,
+    scopeId,
     scopeLabel,
     items,
     onClose,
@@ -368,7 +370,7 @@ export const FoldedBatchKlineModal: React.FC<FoldedBatchKlineModalProps> = ({
     );
     const [isAutoFlipPaused, setIsAutoFlipPaused] = useState(false);
 
-    const scopeKey = isOpen ? scopeLabel : '__closed__';
+    const scopeKey = isOpen ? (scopeId || scopeLabel) : '__closed__';
     const [pagerState, setPagerState] = useState<{
         scopeKey: string;
         page: number;
@@ -694,6 +696,22 @@ export const FoldedBatchKlineModal: React.FC<FoldedBatchKlineModalProps> = ({
                             <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px] font-mono tabular-nums text-cyan-300 whitespace-nowrap">
                                 共 {items.length} 个 · 本页展示 {visibleItems.length} 个
                             </span>
+                            {totalPages > 1 && (
+                                <span
+                                    className="px-2 py-0.5 rounded bg-amber-950/50 border border-amber-500/35 text-[10.5px] font-bold text-amber-200 whitespace-nowrap"
+                                    title={`共 ${items.length} 个币种，当前按每页 ${pageSize} 个分批加载，避免同时拉取过多 K 线引发卡顿或限频`}
+                                >
+                                    超出 {pageSize} 个已分页防限频
+                                </span>
+                            )}
+                            {pageSize > 12 && (
+                                <span
+                                    className="px-1.5 py-0.5 rounded bg-rose-950/50 border border-rose-500/35 text-[10px] text-rose-300 whitespace-nowrap"
+                                    title="单页超过 12 个会增加瞬时 K 线请求量，建议保持 6~12 个"
+                                >
+                                    建议 ≤12 防限频
+                                </span>
+                            )}
 
                             {/* 每页显示个数设置 */}
                             <label

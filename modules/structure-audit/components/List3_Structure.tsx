@@ -27,6 +27,7 @@ import { ScannerVisualizerModal } from "../../../components/ScannerVisualizerMod
 import { ScannerHistoryModal, useAutoHistoryLogger } from "../../momentum-audit/components/ScannerHistoryModal";
 import { checkList3SignalPasses } from "../../../services/rules/list3_structure";
 import { normalizeSymbol } from "../../../services/symbolUtils";
+import { resolveTriggerSourcesFromItem, resolveTriggerSourcesFromList3Result } from "../../../services/triggerSourceUtils";
 
 interface Props {
   config: List3Config;
@@ -301,6 +302,8 @@ const List3_Structure: React.FC<Props> = ({
               return [{
                 symbol: i.symbol,
                 timeframe: i.tf || '15m',
+                direction: i.direction,
+                triggerSources: resolveTriggerSourcesFromItem(i, i.tf || '15m', i.direction),
                 source: 'list3',
                 isPreWait: false,
                 showAuditLines: true
@@ -325,6 +328,7 @@ const List3_Structure: React.FC<Props> = ({
                 symbol: i.symbol,
                 timeframe: res.tf || i.tf || '15m',
                 direction: dir,
+                triggerSources: resolveTriggerSourcesFromList3Result(res, i),
                 source: 'list3',
                 isPreWait: false,
                 showAuditLines: true,

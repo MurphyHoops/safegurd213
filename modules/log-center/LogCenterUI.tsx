@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { LogCenterProps } from './types';
-import { Terminal, ExternalLink, Search, Clock, RotateCcw, X, Trash2, HardDrive, Sparkles, CheckCircle2, ShieldCheck, HelpCircle, RefreshCw, AlertTriangle, Download, Filter, Zap, Activity, DollarSign, ShieldAlert, Cpu } from 'lucide-react';
+import { Terminal, ExternalLink, Search, RotateCcw, X, Trash2, HardDrive, Sparkles, CheckCircle2, ShieldCheck, HelpCircle, RefreshCw, AlertTriangle, Download, Zap, Activity, DollarSign, ShieldAlert, Cpu } from 'lucide-react';
 import { cacheManager, StorageEstimateInfo } from '../../services/cacheManager';
 import { getCoinChineseName, resolveSymbolFromInput } from '../../services/coinNames';
 import { LogCategory } from '../../types';

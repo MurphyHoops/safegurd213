@@ -55,14 +55,17 @@ export interface ScoutRuntimeState {
 
 export interface ScoutAccountConfig extends ScoutRuntimeState {
   id: string;
-  name: string;                 // 侦察兵备注名，如：侦察兵1号 - 稳健波段王
+  name: string;                 // 侦察兵槽位名称，如：侦察兵1
   exchange?: ScoutExchangeType; // 信号源交易所：'BINANCE'（默认） | 'OKX' | 'BINANCE_LEAD'
   targetExchange?: 'ACTIVE' | 'BINANCE' | 'OKX'; // 跟随开仓目标交易所：默认跟随主平台
   apiKey: string;               // 只读 API Key
   apiSecret: string;            // 只读 Secret Key
   passphrase?: string;          // 欧易（OKX）API 必填密码（Passphrase）
-  leadPortfolioId?: string;     // 币安公域带单员 ID (portfolioId) 或详情页链接
+  leadPortfolioId?: string;     // 币安/欧易公域带单员 ID (portfolioId / uniqueCode)
+  leadTraderId?: string;        // 已绑定带单员 ID（与侦察兵槽位名解耦）
+  leadTraderName?: string;      // 已绑定带单员名称（与侦察兵槽位名解耦）
   enabled: boolean;             // 单路启停开关
+  remark?: string;              // 自定义备注名称，如：张三
   sizingMode?: ScoutSizingMode;               // 定仓模式：固定名义价值(默认) | 1:1等量镜像 | 按比例缩放
   sizeRatio?: number;                         // 按比例缩放倍数（如 0.5 表示跟一半，2.0 表示 2 倍）
   maxNotionalUsdt?: number;                   // 1:1 / 按比例模式下的单笔最大名义价值封顶（USDT，默认 500，防带单员重仓梭哈）

@@ -12,10 +12,45 @@ import { AlertManager } from './src/main/alerts/AlertManager';
 import { binanceAxios } from './src/main/api/binanceAxios';
 import { binanceRateLimiter } from './services/binanceRateLimiter';
 import { logForensicMetric, startForensicServerCollector } from './services/forensicLogger';
+import { rotateLogFileIfNeededSync, rotateLogFileIfNeededAsync } from './services/logRotation';
+import { getScoutLicenseStatus, activateScoutLicense, getMachineId } from './services/scoutEntitlements';
+import {
+  searchLeadTraders,
+  getLeadTraderPositions,
+  fetchBinancePublicLeadPositionsDirect,
+  fetchBinanceLeadPortfolioDetailDirect,
+  checkCommercialRelayHealth,
+  LeadTraderSearchParams,
+} from './services/leadTraderSearchService';
+import { sendScoutActivationRequestEmail } from './services/scoutActivationMailer';
+import { scoutSignalMonitor, ScoutMonitorTaskConfig } from './services/scoutSignalMonitor';
+import { scoutSimulationEngine } from './services/scoutSimulationEngine';
+import { scoutLiveBridge } from './services/scoutLiveBridge';
+import { getReferralConfig, updateReferralConfig } from './services/scoutReferralConfig';
 
 // 🛡️ [进程第一前沿防护]: 在任何路由、网络与模块加载前挂载全局异常与信号拦截，确保单个路由或异步错误绝不导致 Node 退出
+const _recentPersistKeys = new Map<string, number>();
+const PERSIST_DEDUPE_WINDOW_MS = 3000;
+
+function isThrottledPersist(key: string): boolean {
+  const now = Date.now();
+  const prev = _recentPersistKeys.get(key) || 0;
+  if (now - prev < PERSIST_DEDUPE_WINDOW_MS) {
+    return true;
+  }
+  _recentPersistKeys.set(key, now);
+  if (_recentPersistKeys.size > 100) {
+    const oldest = _recentPersistKeys.keys().next().value;
+    if (oldest) _recentPersistKeys.delete(oldest);
+  }
+  return false;
+}
+
 function persistFatalCrash(moduleName: string, message: string, stack?: string) {
   try {
+    const dedupeKey = `${moduleName}:${String(message || '').slice(0, 120)}`;
+    if (isThrottledPersist(`crash:${dedupeKey}`)) return;
+
     const timestamp = Date.now();
     const timeStr = new Date(timestamp).toLocaleString();
     const entry = {
@@ -29,6 +64,7 @@ function persistFatalCrash(moduleName: string, message: string, stack?: string) 
     };
 
     const targetPath = path.join(process.cwd(), 'crash_reports.json');
+    rotateLogFileIfNeededSync(targetPath);
     let reports: any[] = [];
     if (fs.existsSync(targetPath)) {
       try {
@@ -41,6 +77,7 @@ function persistFatalCrash(moduleName: string, message: string, stack?: string) 
     }
     reports.unshift(entry);
     if (reports.length > 50) reports.length = 50;
+    rotateLogFileIfNeededSync(targetPath);
     fs.writeFileSync(targetPath, JSON.stringify(reports, null, 2), 'utf-8');
   } catch (_) {}
 }
@@ -49,12 +86,16 @@ const PROCESS_EXIT_LOG = path.join(process.cwd(), 'process_exit.log');
 
 function recordPhysicalServerExit(eventName: string, details: any) {
   try {
+    const detailsStr = typeof details === 'object' ? JSON.stringify(details) : String(details);
+    if (eventName === 'uncaughtException' || eventName === 'unhandledRejection') {
+      if (isThrottledPersist(`exit:${eventName}:${detailsStr.slice(0, 120)}`)) return;
+    }
     const now = new Date();
     const timeStr = now.toISOString().replace('T', ' ').replace('Z', '');
     const mem = process.memoryUsage ? process.memoryUsage() : { rss: 0, heapUsed: 0, heapTotal: 0 };
     const memSummary = `RSS: ${Math.round((mem.rss || 0) / 1024 / 1024)}MB, Heap: ${Math.round((mem.heapUsed || 0) / 1024 / 1024)}MB/${Math.round((mem.heapTotal || 0) / 1024 / 1024)}MB`;
-    const detailsStr = typeof details === 'object' ? JSON.stringify(details) : String(details);
     const line = `[${timeStr}] [SERVER_TS] [PID:${process.pid}|PPID:${process.ppid}] [EVENT:${eventName}] ${detailsStr} | Uptime: ${Math.round(process.uptime())}s | Memory: ${memSummary}\n`;
+    rotateLogFileIfNeededSync(PROCESS_EXIT_LOG);
     fs.appendFileSync(PROCESS_EXIT_LOG, line, 'utf-8');
   } catch (_) {}
 }
@@ -62,9 +103,14 @@ function recordPhysicalServerExit(eventName: string, details: any) {
 // 🚀 记录服务启动 / 重启时刻元数据至 process_exit.log
 recordPhysicalServerExit('SERVER_BOOT', { note: 'Node.js server daemon initialized' });
 
+const RECOVERABLE_SOCKET_CODES = new Set(['EPIPE', 'ECONNRESET', 'ERR_STREAM_DESTROYED']);
 
 // 🛡️ [顶级未捕获异常降级锁]: 拦截所有同步与异步未处理错误，避免 Exit Code 1 杀进程
-process.on('uncaughtException', (err) => {
+process.on('uncaughtException', (err: any) => {
+  if (err && err.code && RECOVERABLE_SOCKET_CODES.has(String(err.code))) {
+    console.warn(`🛡️ [Process Guard] 捕获可恢复流/套接字瞬断 (${err.code})，守护进程继续运行`);
+    return;
+  }
   console.error('🔥 CRITICAL ERROR: Uncaught Exception caught by savior guard (Process Kept Alive):', err);
   persistFatalCrash('SERVER_UNCAUGHT_EXCEPTION', err ? err.message : 'Uncaught Exception', err ? err.stack : '');
   recordPhysicalServerExit('uncaughtException', { message: err ? err.message : 'Uncaught Exception', stack: err ? err.stack : '' });
@@ -73,6 +119,10 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (reason: any, promise) => {
   if (reason?.isHandledIpError) {
     console.warn('🛡️ [Process Guard] 已拦截受控 IP 漂移异常，后台守护进程保持常驻运行');
+    return;
+  }
+  if (reason && reason.code && RECOVERABLE_SOCKET_CODES.has(String(reason.code))) {
+    console.warn(`🛡️ [Process Guard] 捕获异步套接字瞬断 (${reason.code})，守护进程继续运行`);
     return;
   }
   console.error('🔥 CRITICAL ERROR: Unhandled Promise Rejection at:', promise, 'reason (Process Kept Alive):', reason);
@@ -100,6 +150,11 @@ const signalExitCodes: Record<string, number> = {
 ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => {
   process.on(sig as NodeJS.Signals, () => {
     console.log(`【物理退出】收到系统强杀信号: ${sig}`);
+    try {
+      scoutSignalMonitor.stopAllTasks();
+      scoutSimulationEngine.dispose();
+      scoutLiveBridge.dispose();
+    } catch (_) {}
     const exitCode = signalExitCodes[sig] || 1;
     recordPhysicalServerExit(sig, { signal: sig, exitCode });
     // 必须在同步追加落盘后显式退出进程，严禁拦截 SIGTERM 导致容器超时死锁并被内核 SIGKILL 抹掉现场
@@ -107,28 +162,59 @@ const signalExitCodes: Record<string, number> = {
   });
 });
 
-// 📊 [内存泄漏与堆空间探针 + RSS 警戒线主动保护机制]: 每隔 30 秒打印内存，多级驱动 GC 释放堆外内存，900MB 极高安全上限防护
+// 📊 [内存泄漏与堆空间探针 + RSS 水位渐进式修剪机制]: 每隔 30 秒巡检内存，渐进清理非核心缓存并触发 GC
+function pruneGlobalCachesByWatermark(heapUsedMB: number, rssMB: number) {
+  try {
+    const now = Date.now();
+    // 始终清理非 OPEN 状态僵尸价格订阅句柄
+    for (const client of priceSubscribers) {
+      if (client.readyState !== WebSocket.OPEN && client.readyState !== WebSocket.CONNECTING) {
+        priceSubscribers.delete(client);
+      }
+    }
+
+    const isModerate = heapUsedMB >= 250 || rssMB >= 420;
+    const isHigh = heapUsedMB >= 380 || rssMB >= 620;
+    if (!isModerate) return;
+
+    const tickerTtl = isHigh ? 120000 : 300000;
+    for (const [sym, ts] of latestTickerTimestamps.entries()) {
+      if (now - ts > tickerTtl) {
+        latestTickerTimestamps.delete(sym);
+        latestTickerPrices.delete(sym);
+      }
+    }
+
+    const reqTtl = isHigh ? 60000 : 180000;
+    for (const [k, ts] of lastRequestTime.entries()) {
+      if (now - ts > reqTtl) {
+        lastRequestTime.delete(k);
+      }
+    }
+
+    if (isHigh) {
+      console.warn(`[MemoryGuard] 水位偏高 (Heap ${heapUsedMB}MB / RSS ${rssMB}MB)，已完成全局非核心缓存渐进式修剪`);
+    }
+  } catch (_) {}
+}
+
 setInterval(() => {
   try {
     const mem = process.memoryUsage();
+    const heapUsedMBNum = Math.round(mem.heapUsed / 1024 / 1024);
     const heapMB = (mem.heapUsed / 1024 / 1024).toFixed(2);
     const rssMB = (mem.rss / 1024 / 1024).toFixed(2);
     const currentRssMBNum = Math.round(mem.rss / 1024 / 1024);
     console.log(`[内存监控] 当前 Node.js 内存: Heap ${heapMB} MB | RSS ${rssMB} MB | 运行时间: ${Math.round(process.uptime())}s`);
 
+    pruneGlobalCachesByWatermark(heapUsedMBNum, currentRssMBNum);
+
     // 🛡️ 物理内存梯度平滑释放机制：超过 280MB/400MB/600MB 时多级主动驱动 GC 垃圾回收，杜绝杀进程
     if (typeof (global as any).gc === 'function') {
-      if (currentRssMBNum >= 600) {
+      if (currentRssMBNum >= 600 || heapUsedMBNum >= 380) {
         try { (global as any).gc(); (global as any).gc(); } catch (_) {}
-      } else if (currentRssMBNum >= 280) {
+      } else if (currentRssMBNum >= 280 || heapUsedMBNum >= 250) {
         try { (global as any).gc(); } catch (_) {}
-      }
-    }
-
-    // 守护巡检：当物理内存偏高时，主动修剪无用图表和日志缓存，绝不强制杀进程自退
-    if (currentRssMBNum >= 650) {
-      if (priceSubscribers && priceSubscribers.size > 200) {
-        console.warn(`[MemoryGuard] RSS达到 ${currentRssMBNum}MB，主动触发堆内存深层清理`);
       }
     }
   } catch (_) {}
@@ -172,24 +258,29 @@ function startBinanceWSBridge() {
   let currentIndex = 0;
   let bws: WebSocket | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
+  let batchTimer: NodeJS.Timeout | null = null;
+  let batchedUpdates: Record<string, any> = {};
+  let reconnectAttempt = 0;
   let lastMessageTime = Date.now();
 
   const connectToBinance = () => {
+    reconnectTimer = null;
     const url = binanceUrls[currentIndex];
     console.log(`📡 [Server WS Bridge] Connecting to Binance Stream: ${url}`);
     
     try {
-      bws = new WebSocket(url);
+      const socket = new WebSocket(url);
+      bws = socket;
       
-      bws.on('open', () => {
+      socket.on('open', () => {
+        if (bws !== socket) return;
         console.log(`📡 [Server WS Bridge] Successfully established push stream with ${url}`);
+        reconnectAttempt = 0;
         lastMessageTime = Date.now();
       });
 
-      let batchedUpdates: Record<string, any> = {};
-      let batchTimer: NodeJS.Timeout | null = null;
-
-      bws.on('message', (rawData) => {
+      socket.on('message', (rawData) => {
+        if (bws !== socket) return;
         lastMessageTime = Date.now();
         let payloadStr = '';
         if (typeof rawData === 'string') {
@@ -241,14 +332,16 @@ function startBinanceWSBridge() {
         }
       });
 
-      bws.on('close', () => {
+      socket.on('close', () => {
+        if (bws !== socket) return;
         console.log(`📡 [Server WS Bridge] Binance connection closed. Rotating stream nodes and reconnecting...`);
         rotateAndSchedule();
       });
 
-      bws.on('error', (err: any) => {
+      socket.on('error', (err: any) => {
+        if (bws !== socket) return;
         console.error(`📡 [Server WS Bridge] Binance connection error:`, err.message || err);
-        bws?.close();
+        try { socket.close(); } catch (_) {}
       });
     } catch (e: any) {
       console.error(`📡 [Server WS Bridge] Failed to instantiate socket client:`, e.message || e);
@@ -258,6 +351,11 @@ function startBinanceWSBridge() {
 
   const rotateAndSchedule = () => {
     currentIndex = (currentIndex + 1) % binanceUrls.length;
+    if (batchTimer) {
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
+    batchedUpdates = {};
     if (bws) {
       try {
         bws.removeAllListeners();
@@ -266,11 +364,15 @@ function startBinanceWSBridge() {
       bws = null;
     }
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectToBinance, 3000);
+    const baseDelay = Math.min(1000 * Math.pow(2, Math.min(reconnectAttempt, 5)), 30000);
+    const jitter = Math.floor(Math.random() * 1000);
+    reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
+    reconnectTimer = setTimeout(connectToBinance, baseDelay + jitter);
   };
 
   // Watchdog check: rotate and reconnect if no messages received from Binance for 10 seconds
   setInterval(() => {
+    if (reconnectTimer) return;
     const silentDuration = Date.now() - lastMessageTime;
     if (silentDuration > 10000) {
       console.warn(`⚠️ [Server WS Bridge] Connection went silent for ${Math.round(silentDuration / 1000)}s. Rotating and reconnecting...`);
@@ -315,6 +417,34 @@ async function startServer() {
   // 1. 获取健康状态
   app.get('/api/system/health', (req, res) => {
     res.json(systemHealthGuard.getIncidentState());
+  });
+
+  // 🛡️ 滚动 35 个历史 IP 白名单池 (LRU) 同步与清空接口
+  app.get('/api/ip-whitelist', (req, res) => {
+    res.json({
+      success: true,
+      pool: systemHealthGuard.getIpWhitelist(),
+      realTradingBinanceActive: systemHealthGuard.isRealTradingBinanceActive(),
+      maxSize: 35
+    });
+  });
+
+  app.post('/api/ip-whitelist/sync', (req, res) => {
+    try {
+      const { pool, realTradingBinanceActive } = req.body || {};
+      const updated = systemHealthGuard.syncIpWhitelistFromClient(
+        Array.isArray(pool) ? pool : [],
+        typeof realTradingBinanceActive === 'boolean' ? realTradingBinanceActive : undefined
+      );
+      res.json({ success: true, pool: updated, count: updated.length });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'sync failed' });
+    }
+  });
+
+  app.delete('/api/ip-whitelist', (req, res) => {
+    systemHealthGuard.clearIpWhitelist();
+    res.json({ success: true, pool: [], count: 0 });
   });
 
   // 🔍 物理级进程退出日志与在线调阅 API (无需打开本地命令行即可在浏览器端实时调阅)
@@ -570,6 +700,7 @@ async function startServer() {
   const saveCrashDumpSync = (entry: any) => {
     try {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      rotateLogFileIfNeededSync(CRASH_DUMP_FILE);
       let dumps: any[] = [];
       if (fs.existsSync(CRASH_DUMP_FILE)) {
         try {
@@ -584,8 +715,10 @@ async function startServer() {
         dumps.unshift(entry);
       }
       if (dumps.length > 50) dumps.length = 50;
+      rotateLogFileIfNeededSync(CRASH_DUMP_FILE);
       fs.writeFileSync(CRASH_DUMP_FILE, JSON.stringify(dumps, null, 2), 'utf-8');
       try {
+        rotateLogFileIfNeededSync(CRASH_LOG_FILE);
         fs.writeFileSync(CRASH_LOG_FILE, JSON.stringify(dumps.slice(0, 50), null, 2), 'utf-8');
       } catch (_) {}
     } catch (e) {
@@ -618,8 +751,10 @@ async function startServer() {
         }
       });
       if (modified) {
+        rotateLogFileIfNeededSync(CRASH_DUMP_FILE);
         fs.writeFileSync(CRASH_DUMP_FILE, JSON.stringify(dumps, null, 2), 'utf-8');
         try {
+          rotateLogFileIfNeededSync(CRASH_LOG_FILE);
           fs.writeFileSync(CRASH_LOG_FILE, JSON.stringify(dumps.slice(0, 50), null, 2), 'utf-8');
         } catch (_) {}
       }
@@ -687,6 +822,7 @@ async function startServer() {
           flightBufferServer.push(lastAction);
           if (flightBufferServer.length > 50) flightBufferServer = flightBufferServer.slice(-50);
           try {
+            rotateLogFileIfNeededSync(FLIGHT_RECORDER_FILE);
             fs.writeFileSync(FLIGHT_RECORDER_FILE, JSON.stringify(flightBufferServer, null, 2), 'utf-8');
           } catch (_) {}
         }
@@ -711,6 +847,7 @@ async function startServer() {
           flightBufferServer.push(entry);
           if (flightBufferServer.length > 50) flightBufferServer = flightBufferServer.slice(-50);
           try {
+            rotateLogFileIfNeededSync(FLIGHT_RECORDER_FILE);
             fs.writeFileSync(FLIGHT_RECORDER_FILE, JSON.stringify(flightBufferServer, null, 2), 'utf-8');
           } catch (_) {}
         }
@@ -812,6 +949,7 @@ async function startServer() {
             });
             if (modified) {
               try {
+                rotateLogFileIfNeededSync(CRASH_DUMP_FILE);
                 fs.writeFileSync(CRASH_DUMP_FILE, JSON.stringify(dumps, null, 2), 'utf-8');
               } catch (_) {}
             }
@@ -840,8 +978,10 @@ async function startServer() {
                 d.unacknowledged = false;
               }
             });
+            rotateLogFileIfNeededSync(CRASH_DUMP_FILE);
             fs.writeFileSync(CRASH_DUMP_FILE, JSON.stringify(dumps, null, 2), 'utf-8');
             try {
+              rotateLogFileIfNeededSync(CRASH_LOG_FILE);
               fs.writeFileSync(CRASH_LOG_FILE, JSON.stringify(dumps.slice(0, 50), null, 2), 'utf-8');
             } catch (_) {}
           }
@@ -915,6 +1055,7 @@ async function startServer() {
         }
         if (serverCrashReports.length > 50) serverCrashReports.length = 50;
         try {
+          rotateLogFileIfNeededSync(CRASH_LOG_FILE);
           fs.writeFileSync(CRASH_LOG_FILE, JSON.stringify(serverCrashReports.slice(0, 50), null, 2));
         } catch (_) {}
         // Also save to crash_dump.json
@@ -954,19 +1095,23 @@ async function startServer() {
   const auditLogBuffer: string[] = [];
   let isFlushingAuditLog = false;
 
-  const flushAuditLog = () => {
+  const flushAuditLog = async () => {
     if (auditLogBuffer.length === 0 || isFlushingAuditLog) return;
     isFlushingAuditLog = true;
     const chunk = auditLogBuffer.splice(0, 100).join('\n') + '\n';
-    
-    // 双重落盘：根目录 trading_audit.log 与按日归档 logs/audit-YYYY-MM-DD.log
-    fs.appendFile(AUDIT_LOG_FILE, chunk, 'utf-8', () => {
-      try {
-        fs.appendFile(getDailyAuditLogPath(), chunk, 'utf-8', () => {});
-      } catch (_) {}
+
+    try {
+      // 双重落盘（带 5MB 滚动归档保护）：根目录 trading_audit.log 与按日归档 logs/audit-YYYY-MM-DD.log
+      const dailyAuditPath = getDailyAuditLogPath();
+      await rotateLogFileIfNeededAsync(AUDIT_LOG_FILE);
+      await fs.promises.appendFile(AUDIT_LOG_FILE, chunk, 'utf-8').catch(() => {});
+      await rotateLogFileIfNeededAsync(dailyAuditPath);
+      await fs.promises.appendFile(dailyAuditPath, chunk, 'utf-8').catch(() => {});
+    } catch (_) {
+    } finally {
       isFlushingAuditLog = false;
       if (auditLogBuffer.length > 0) setTimeout(flushAuditLog, 200);
-    });
+    }
   };
 
   app.post("/api/logger/stream", (req, res) => {
@@ -1121,6 +1266,32 @@ async function startServer() {
 
   const activeUserStreams = new Map<string, UserStreamInstance>();
   const userStreamInFlight = new Map<string, Promise<void>>();
+  const userStreamRetryAttempts = new Map<string, number>();
+  const userStreamReconnectTimers = new Map<string, NodeJS.Timeout>();
+  const userStreamHasOpenedOnce = new Set<string>();
+
+  function scheduleUserStreamReconnect(cleanKey: string, minDelayMs?: number) {
+    const existingTimer = userStreamReconnectTimers.get(cleanKey);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const attempt = userStreamRetryAttempts.get(cleanKey) || 0;
+    const expDelay = Math.min(1000 * Math.pow(2, Math.min(attempt, 5)), 30000);
+    const jitter = Math.floor(Math.random() * 1000);
+    let delay = Math.max(expDelay + jitter, minDelayMs || 0);
+
+    const curLimiterStatus = binanceRateLimiter.getStatus();
+    if (binanceBannedUntilTimestamp > Date.now() || curLimiterStatus.isFrozen) {
+      const frozenUntil = Math.max(binanceBannedUntilTimestamp, curLimiterStatus.frozenUntil);
+      delay = Math.max(delay, frozenUntil - Date.now() + 2000);
+    }
+
+    userStreamRetryAttempts.set(cleanKey, Math.min(attempt + 1, 10));
+    const timer = setTimeout(() => {
+      userStreamReconnectTimers.delete(cleanKey);
+      ensureUserDataStream(cleanKey);
+    }, Math.min(delay, 120000));
+    userStreamReconnectTimers.set(cleanKey, timer);
+  }
 
   async function ensureUserDataStream(apiKey: string): Promise<void> {
     if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length < 10) return;
@@ -1150,7 +1321,7 @@ async function startServer() {
         const frozenUntil = Math.max(binanceBannedUntilTimestamp, limiterStatus.frozenUntil);
         const waitMs = Math.max(frozenUntil - Date.now(), 0) + 2000;
         console.warn(`[Binance UserData Stream] Circuit breaker active until ${new Date(frozenUntil).toLocaleTimeString()}. Scheduling listenKey acquisition in ${Math.round(waitMs / 1000)}s`);
-        setTimeout(() => ensureUserDataStream(cleanKey), Math.min(waitMs, 120000));
+        scheduleUserStreamReconnect(cleanKey, waitMs);
         return;
       }
 
@@ -1196,7 +1367,7 @@ async function startServer() {
       }
 
       if (!listenKey) {
-        let retryDelay = isAuthError ? 60000 : 5000;
+        let retryDelay = isAuthError ? 30000 : 1000;
         const curLimiterStatus = binanceRateLimiter.getStatus();
         if (binanceBannedUntilTimestamp > Date.now() || curLimiterStatus.isFrozen) {
           const frozenUntil = Math.max(binanceBannedUntilTimestamp, curLimiterStatus.frozenUntil);
@@ -1204,8 +1375,8 @@ async function startServer() {
         } else if (curLimiterStatus.isHighWeight) {
           retryDelay = 15000;
         }
-        console.warn(`[Binance UserData Stream] Could not acquire listenKey for API Key: ${cleanKey.slice(0, 8)}... Next retry in ${Math.round(retryDelay / 1000)}s`);
-        setTimeout(() => ensureUserDataStream(cleanKey), retryDelay);
+        console.warn(`[Binance UserData Stream] Could not acquire listenKey for API Key: ${cleanKey.slice(0, 8)}... Scheduling exponential backoff retry`);
+        scheduleUserStreamReconnect(cleanKey, retryDelay);
         return;
       }
 
@@ -1244,9 +1415,12 @@ async function startServer() {
             if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
             if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
             activeUserStreams.delete(cleanKey);
-            try { uws.terminate(); } catch (e) {}
+            try {
+              uws.removeAllListeners();
+              uws.terminate();
+            } catch (e) {}
             wsIndex++;
-            setTimeout(() => ensureUserDataStream(cleanKey), 500);
+            scheduleUserStreamReconnect(cleanKey);
             return;
           }
 
@@ -1256,16 +1430,30 @@ async function startServer() {
               uws.ping();
             } catch (e) {
               instance.isAlive = false;
-              try { uws.terminate(); } catch (err) {}
+              try {
+                uws.removeAllListeners();
+                uws.terminate();
+              } catch (err) {}
             }
           }
         }, 12000);
 
         uws.on('open', () => {
           console.log(`🟢 [Binance UserData Stream] Successfully connected to ${targetWsUrl}`);
+          userStreamRetryAttempts.set(cleanKey, 0);
           instance.lastConnected = Date.now();
           lastActivity = Date.now();
           instance.isAlive = true;
+
+          if (userStreamHasOpenedOnce.has(cleanKey)) {
+            console.log(`🔄 [Binance UserData Stream] Reconnected after disconnect, notifying clients for snapshot alignment.`);
+            broadcastToGeneralSubscribers({
+              type: "BINANCE_USER_STREAM_RECOVERED",
+              timestamp: Date.now()
+            });
+          } else {
+            userStreamHasOpenedOnce.add(cleanKey);
+          }
 
           if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
           instance.keepAliveTimer = setInterval(async () => {
@@ -1285,9 +1473,12 @@ async function startServer() {
                 console.warn(`⚠️ [Binance UserData Stream] keepalive PUT failed (HTTP ${res.status}). Invalidation detected, acquiring new listenKey...`);
                 if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
                 if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
-                try { uws.close(); } catch(e) {}
+                try {
+                  uws.removeAllListeners();
+                  uws.close();
+                } catch(e) {}
                 activeUserStreams.delete(cleanKey);
-                setTimeout(() => ensureUserDataStream(cleanKey), 5000);
+                scheduleUserStreamReconnect(cleanKey, 3000);
               }
             } catch (e: any) {
               const errMsg = e.message || String(e);
@@ -1398,28 +1589,40 @@ async function startServer() {
                 data: msg.a
               });
             } else if (msg.e === 'listenKeyExpired') {
-              console.warn(`⚠️ [Binance UserData Stream] listenKey expired notification received from Binance. Reconnecting immediately...`);
+              console.warn(`⚠️ [Binance UserData Stream] listenKey expired notification received from Binance. Reconnecting with backoff...`);
               if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
               if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
               activeUserStreams.delete(cleanKey);
-              try { uws.close(); } catch (e) {}
-              setTimeout(() => ensureUserDataStream(cleanKey), 500);
+              try {
+                uws.removeAllListeners();
+                uws.close();
+              } catch (e) {}
+              scheduleUserStreamReconnect(cleanKey);
             }
           } catch (err) {}
         });
 
         uws.on('close', () => {
-          console.log(`🔴 [Binance UserData Stream] Connection closed for ${cleanKey.slice(0, 8)}... Auto-reconnecting in 1s`);
+          console.log(`🔴 [Binance UserData Stream] Connection closed for ${cleanKey.slice(0, 8)}... Scheduling exponential backoff reconnect`);
           if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
           if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
           activeUserStreams.delete(cleanKey);
+          try { uws.removeAllListeners(); } catch (_) {}
           wsIndex++;
-          setTimeout(() => ensureUserDataStream(cleanKey), 1000);
+          scheduleUserStreamReconnect(cleanKey);
         });
 
         uws.on('error', (err: any) => {
           console.warn(`⚠️ [Binance UserData Stream] Error:`, err.message || err);
-          try { uws.close(); } catch (e) {}
+          if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+          if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+          activeUserStreams.delete(cleanKey);
+          try {
+            uws.removeAllListeners();
+            uws.terminate();
+          } catch (e) {}
+          wsIndex++;
+          scheduleUserStreamReconnect(cleanKey);
         });
 
         activeUserStreams.set(cleanKey, instance);
@@ -1429,7 +1632,7 @@ async function startServer() {
 
     } catch (err: any) {
       console.warn(`[Binance UserData Stream] Initialization error:`, err.message || err);
-      setTimeout(() => ensureUserDataStream(cleanKey), 3000);
+      scheduleUserStreamReconnect(cleanKey);
     }
     })();
 
@@ -1723,6 +1926,7 @@ async function startServer() {
       private pendingRequests = new Map<string, { resolve: (res: any) => void; reject: (err: any) => void; timer: any }>();
       private reconnectTimer: any = null;
       private heartbeatTimer: any = null;
+      private reconnectAttempts = 0;
 
       public start() {
         if (this.started) return;
@@ -1738,19 +1942,49 @@ async function startServer() {
         }
       }
 
+      private scheduleReconnect(minDelayMs: number = 0) {
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        const expDelay = Math.min(1000 * Math.pow(2, Math.min(this.reconnectAttempts, 5)), 30000);
+        const jitter = Math.floor(Math.random() * 1000);
+        this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 10);
+        let delay = Math.max(expDelay + jitter, minDelayMs);
+        const curLimiterStatus = binanceRateLimiter.getStatus();
+        if (binanceBannedUntilTimestamp > Date.now() || curLimiterStatus.isFrozen) {
+          const frozenUntil = Math.max(binanceBannedUntilTimestamp, curLimiterStatus.frozenUntil);
+          delay = Math.max(delay, frozenUntil - Date.now() + 2000);
+        }
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connect();
+        }, Math.min(delay, 120000));
+      }
+
       private connect() {
         if (binanceBannedUntilTimestamp > Date.now()) {
-          if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = setTimeout(() => this.connect(), 10000);
+          this.scheduleReconnect(10000);
           return;
+        }
+        if (this.ws) {
+          try {
+            this.ws.removeAllListeners();
+            this.ws.terminate();
+          } catch (_) {}
+          this.ws = null;
+        }
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
         }
         try {
           const url = "wss://ws-fapi.binance.com/ws-fapi/v1";
-          this.ws = new WebSocket(url);
+          const socket = new WebSocket(url);
+          this.ws = socket;
 
-          this.ws.on("open", () => {
+          socket.on("open", () => {
+            if (this.ws !== socket) return;
             console.log("⚡ [Binance WS Trading Engine] Successfully connected to wss://ws-fapi.binance.com/ws-fapi/v1");
             this.isConnected = true;
+            this.reconnectAttempts = 0;
             if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = setInterval(() => {
               if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1759,7 +1993,7 @@ async function startServer() {
             }, 20000);
           });
 
-          this.ws.on("message", (data) => {
+          socket.on("message", (data) => {
             try {
               const json = JSON.parse(data.toString());
               if (json && json.id && this.pendingRequests.has(json.id)) {
@@ -1776,26 +2010,35 @@ async function startServer() {
             } catch (_) {}
           });
 
-          this.ws.on("close", () => {
+          socket.on("close", () => {
+            if (this.ws !== socket) return;
             this.isConnected = false;
             if (this.heartbeatTimer) {
               clearInterval(this.heartbeatTimer);
               this.heartbeatTimer = null;
             }
             this.rejectAllPending("WS_TRADING_CLOSED");
-            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = setTimeout(() => this.connect(), 2000);
+            this.scheduleReconnect();
           });
 
-          this.ws.on("error", () => {
+          socket.on("error", () => {
+            if (this.ws !== socket) return;
             this.isConnected = false;
+            if (this.heartbeatTimer) {
+              clearInterval(this.heartbeatTimer);
+              this.heartbeatTimer = null;
+            }
             this.rejectAllPending("WS_TRADING_ERROR");
-            try { this.ws?.close(); } catch (_) {}
+            try {
+              socket.removeAllListeners();
+              socket.terminate();
+            } catch (_) {}
+            this.ws = null;
+            this.scheduleReconnect();
           });
         } catch (e) {
           this.isConnected = false;
-          if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = setTimeout(() => this.connect(), 3000);
+          this.scheduleReconnect();
         }
       }
 
@@ -1939,6 +2182,40 @@ async function startServer() {
     // 杜绝任何毫秒级并发、多周期同时突破、网络重试导致的同一币种重复下达币安市价开仓单
     const serverOpeningPositionsInFlight = new Map<string, number>(); // 正在向币安下单在途中的锁 (最长保护15秒)
     const serverRecentOpenedPositions = new Map<string, number>();   // 10秒内成功开仓完成的记录
+
+    // 🛡️ [7x24 水位渐进式局部缓存修剪守护]: 堆/RSS 超过警戒水位时自动修剪非核心缓存并回收死连接
+    setInterval(() => {
+      try {
+        const mem = process.memoryUsage();
+        const heapUsedMB = Math.round(mem.heapUsed / 1024 / 1024);
+        const rssMB = Math.round(mem.rss / 1024 / 1024);
+        for (const client of generalSubscribers) {
+          if (client.readyState !== WebSocket.OPEN && client.readyState !== WebSocket.CONNECTING) {
+            generalSubscribers.delete(client);
+          }
+        }
+        if (heapUsedMB < 260 && rssMB < 450) return;
+
+        const now = Date.now();
+        const isHigh = heapUsedMB >= 380 || rssMB >= 620;
+        const shortTtl = isHigh ? 120000 : 300000;
+
+        for (const [k, item] of accountStateCache.entries()) {
+          if (now - item.timestamp > shortTtl) accountStateCache.delete(k);
+        }
+        for (const [k, item] of userTradesCache.entries()) {
+          if (now - item.timestamp > shortTtl) userTradesCache.delete(k);
+        }
+        for (const [k, ts] of serverRecentOpenedPositions.entries()) {
+          if (now - ts > 60000) serverRecentOpenedPositions.delete(k);
+        }
+        if (isHigh) {
+          for (const [k, item] of symbolMaxLeverageCache.entries()) {
+            if (now - item.timestamp > 3600000) symbolMaxLeverageCache.delete(k);
+          }
+        }
+      } catch (_) {}
+    }, 60000);
 
     // 🔒 [币安出站订单限频队列与速率限制保护]
     // 币安规限：10秒内新订单不得超过 20 笔 (-1015)。
@@ -3354,7 +3631,7 @@ async function startServer() {
         }
     });
 
-    // 🌐 [币安公域带单员直读代理]: 仅需 portfolioId（免 API 密钥），走独立原生 fetch 不消耗 fapi 交易限频权重
+    // 🌐 [币安公域带单员直读代理]: 仅需 portfolioId（免 API 密钥），复用 leadTraderSearchService 统一公开持仓接口
     app.post("/api/binance/lead-positions", async (req, res) => {
         const rawInput = String(req.body?.portfolioId || "").trim();
         const match15 = rawInput.match(/(\d{15,25})/);
@@ -3368,162 +3645,44 @@ async function startServer() {
             });
         }
 
-        const bapiHeaders: Record<string, string> = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Referer": "https://www.binance.com/",
-            "Origin": "https://www.binance.com",
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "clienttype": "web",
-        };
-
-        const fetchBinancePublicJson = async (url: string, timeoutMs = 8000): Promise<{ ok: boolean; status: number; data: any }> => {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), timeoutMs);
-            try {
-                const resp = await fetch(url, {
-                    method: "GET",
-                    headers: bapiHeaders,
-                    signal: controller.signal,
-                });
-                const text = await resp.text().catch(() => "");
-                let data: any = null;
-                try {
-                    data = JSON.parse(text);
-                } catch {}
-                return { ok: resp.ok, status: resp.status, data };
-            } finally {
-                clearTimeout(timer);
-            }
-        };
-
         try {
-            const posUrl = `https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-list?portfolioId=${encodeURIComponent(cleanId)}`;
-            const detailUrl = `https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail?portfolioId=${encodeURIComponent(cleanId)}`;
-
-            const [posSettled, detailSettled] = await Promise.allSettled([
-                fetchBinancePublicJson(posUrl, 8000),
-                fetchBinancePublicJson(detailUrl, 6000),
+            const [posResult, detailResult] = await Promise.all([
+                fetchBinancePublicLeadPositionsDirect(cleanId, {
+                    throttle: false,
+                    mergeBySide: true,
+                    timeoutMs: 8000,
+                }),
+                fetchBinanceLeadPortfolioDetailDirect(cleanId, {
+                    timeoutMs: 6000,
+                }),
             ]);
 
-            if (posSettled.status === "rejected") {
-                const isAbort = posSettled.reason?.name === "AbortError";
+            const nickname = detailResult.success ? detailResult.nickname : undefined;
+            const positionShow = detailResult.success ? detailResult.positionShow : undefined;
+
+            if (!posResult.success) {
+                const hiddenHint =
+                    detailResult.success && positionShow === false
+                        ? `（提示：带单员${nickname ? ` [${nickname}]` : ""} 在币安设置为隐藏公开持仓 positionShow=false）`
+                        : "";
                 return res.status(200).json({
                     success: false,
-                    error: isAbort
-                        ? "请求币安公域带单接口超时 (8秒)，请检查网络代理后重试"
-                        : posSettled.reason?.message || "请求币安公域带单接口异常",
+                    code: String(posResult.code || posResult.status || "ERR"),
+                    error: `${posResult.error || `HTTP ${posResult.status || "ERR"}（阶段：拉取公开持仓）：币安公域带单查询失败`}${hiddenHint}`,
                 });
             }
 
-            const posRes = posSettled.value;
-            if (posRes.status === 429) {
-                return res.status(200).json({
-                    success: false,
-                    code: "429",
-                    error: "HTTP 429: 币安公域带单接口触发频控，将在 5 秒后自动退避重连",
-                });
-            }
+            const normalizedPositions = posResult.positions.map((item) => ({
+                symbol: item.symbol,
+                positionSide: item.positionSide,
+                positionAmt: item.positionAmt,
+                entryPrice: item.entryPrice,
+                markPrice: item.markPrice,
+                unRealizedProfit: item.unRealizedProfit,
+                updateTime: item.updateTime,
+                source: "公域带单直读",
+            }));
 
-            const posJson = posRes.data;
-            if (!posRes.ok || !posJson || (posJson.code !== "000000" && posJson.success !== true)) {
-                return res.status(200).json({
-                    success: false,
-                    code: String(posJson?.code || posRes.status || "ERR"),
-                    error: posJson?.message || posJson?.msg || `币安公域带单查询失败 (HTTP ${posRes.status})，请核对带单 ID [${cleanId}] 是否有效`,
-                });
-            }
-
-            // 静默读取带单员昵称与持仓可见性
-            let nickname: string | undefined;
-            let positionShow: boolean | undefined;
-            if (detailSettled.status === "fulfilled") {
-                const dJson = detailSettled.value.data;
-                const dObj = dJson?.data;
-                if (dObj && typeof dObj === "object") {
-                    if (typeof dObj.nickname === "string" && dObj.nickname.trim()) {
-                        nickname = dObj.nickname.trim();
-                    }
-                    if (dObj.positionShow !== undefined && dObj.positionShow !== null) {
-                        positionShow = dObj.positionShow === true || dObj.positionShow === 1 || dObj.positionShow === "true";
-                    }
-                }
-            }
-
-            const rawRows: any[] = Array.isArray(posJson.data)
-                ? posJson.data
-                : Array.isArray(posJson.data?.list)
-                ? posJson.data.list
-                : [];
-
-            const mergedMap = new Map<string, {
-                symbol: string;
-                positionSide: "LONG" | "SHORT";
-                positionAmt: number;
-                entryPrice: number;
-                markPrice: number;
-                unRealizedProfit: number;
-                updateTime: number;
-                source: string;
-            }>();
-
-            for (const item of rawRows) {
-                if (!item || typeof item !== "object") continue;
-                const symbol = String(item.symbol || item.pair || "").trim().toUpperCase();
-                if (!symbol) continue;
-
-                const rawAmt = parseFloat(item.positionAmount ?? item.positionAmt ?? item.amount ?? item.qty ?? "0");
-                if (!Number.isFinite(rawAmt) || Math.abs(rawAmt) <= 0) continue;
-
-                const rawSide = String(item.positionSide || item.side || "BOTH").toUpperCase();
-                const positionSide: "LONG" | "SHORT" =
-                    rawSide === "LONG" || rawSide === "BUY"
-                        ? "LONG"
-                        : rawSide === "SHORT" || rawSide === "SELL"
-                        ? "SHORT"
-                        : rawAmt > 0
-                        ? "LONG"
-                        : "SHORT";
-
-                const entryPrice = parseFloat(item.entryPrice ?? item.avgCost ?? "0") || 0;
-                const markPrice = parseFloat(item.markPrice ?? item.entryPrice ?? "0") || entryPrice;
-                const unRealizedProfit = parseFloat(item.unrealizedProfit ?? item.unRealizedProfit ?? item.pnl ?? "0") || 0;
-                const updateTime = Number(item.updateTime ?? item.time ?? Date.now()) || Date.now();
-                const coinQty = Math.abs(rawAmt);
-                const mergeKey = `${symbol}_${positionSide}`;
-
-                const prev = mergedMap.get(mergeKey);
-                if (!prev) {
-                    mergedMap.set(mergeKey, {
-                        symbol,
-                        positionSide,
-                        positionAmt: coinQty,
-                        entryPrice,
-                        markPrice,
-                        unRealizedProfit,
-                        updateTime,
-                        source: "公域带单直读",
-                    });
-                } else {
-                    const nextAmt = prev.positionAmt + coinQty;
-                    const weightedEntry =
-                        nextAmt > 0
-                            ? (prev.entryPrice * prev.positionAmt + entryPrice * coinQty) / nextAmt
-                            : entryPrice;
-                    mergedMap.set(mergeKey, {
-                        symbol,
-                        positionSide,
-                        positionAmt: nextAmt,
-                        entryPrice: weightedEntry,
-                        markPrice: markPrice || prev.markPrice,
-                        unRealizedProfit: prev.unRealizedProfit + unRealizedProfit,
-                        updateTime: Math.max(prev.updateTime, updateTime),
-                        source: "公域带单直读",
-                    });
-                }
-            }
-
-            const normalizedPositions = Array.from(mergedMap.values());
             const positionHidden = positionShow === false && normalizedPositions.length === 0;
             const warning = positionHidden
                 ? `带单员 [${nickname || cleanId}] 已在币安关闭公开持仓展示 (positionShow=false)，公域接口无法读取其仓位，请更换公开持仓的带单员或改用只读 API 通道`
@@ -3544,9 +3703,14 @@ async function startServer() {
                 timestamp: Date.now(),
             });
         } catch (err: any) {
+            const rawErr = String(err?.message || "").trim();
+            const safeErr =
+                rawErr && !/^no message available$/i.test(rawErr)
+                    ? rawErr
+                    : "查询币安公域带单员持仓异常（阶段：拉取公开持仓），请检查网络连接后重试";
             return res.status(200).json({
                 success: false,
-                error: err?.message || "查询币安公域带单员持仓异常",
+                error: safeErr,
             });
         }
     });
@@ -5811,6 +5975,24 @@ async function startServer() {
           return res.status(400).json({ error: "Invalid target URL" });
       }
 
+      const ALLOWED_PROXY_HOSTS = new Set([
+          "fapi.binance.com",
+          "api.binance.com",
+          "fstream.binance.com",
+          "data-api.binance.vision",
+          "api.binance.me",
+          "fapi.binance.me",
+      ]);
+      const proxyHostname = parsedTarget.hostname.toLowerCase();
+      const isAllowedBinanceHost =
+          ALLOWED_PROXY_HOSTS.has(proxyHostname) ||
+          proxyHostname === "binance.com" || proxyHostname.endsWith(".binance.com") ||
+          proxyHostname === "binance.vision" || proxyHostname.endsWith(".binance.vision") ||
+          proxyHostname === "binance.me" || proxyHostname.endsWith(".binance.me");
+      if (!["http:", "https:"].includes(parsedTarget.protocol) || !isAllowedBinanceHost) {
+          return res.status(403).json({ error: `Forbidden proxy target host: ${parsedTarget.hostname}` });
+      }
+
       const isFuturesReq = targetUrl.includes("/fapi/") || targetUrl.includes("fapi.binance");
       let rawSymbol = parsedTarget.searchParams.get("symbol") || "";
       const isKlineReq = targetUrl.includes("/klines");
@@ -6232,6 +6414,572 @@ async function startServer() {
     next();
   });
 
+  // 🛰️ [Scout Discovery, Entitlements & QQ SMTP Activation Routes] (Phase 1 Independent Routes)
+  app.get('/api/scout/traders/search', async (req, res) => {
+    try {
+      const q = req.query || {};
+      const rawExchange = String(q.exchange || 'ALL').trim().toUpperCase();
+      const rawPeriod = String(q.period || '30D').trim().toUpperCase();
+      const rawSortBy = String(q.sortBy || 'scoutScore').trim();
+      const allowedSorts = new Set([
+        'scoutScore',
+        'periodRoi',
+        'roi7d',
+        'roi30d',
+        'winRate',
+        'aum',
+        'maxDrawdown',
+        'leadDays',
+        'sharpeRatio',
+        'calmarRatio',
+        'copyTraderPnl',
+      ]);
+
+      const parsePositiveNum = (val: unknown): number | undefined => {
+        if (val === undefined || val === null || val === '') return undefined;
+        const n = Number(val);
+        return Number.isFinite(n) && n > 0 ? n : undefined;
+      };
+      const parseOptionalNum = (val: unknown): number | undefined => {
+        if (val === undefined || val === null || val === '') return undefined;
+        const n = Number(val);
+        return Number.isFinite(n) ? n : undefined;
+      };
+
+      const rawVis = String(q.positionVisibility || '').trim().toLowerCase();
+      const positionVisibility: LeadTraderSearchParams['positionVisibility'] =
+        rawVis === 'public' || rawVis === 'hidden' || rawVis === 'all'
+          ? rawVis
+          : q.onlyPublicPosition === 'true' || q.onlyPublicPosition === '1'
+            ? 'public'
+            : 'all';
+
+      const params: LeadTraderSearchParams = {
+        exchange: rawExchange === 'OKX' || rawExchange === 'BINANCE' ? rawExchange : 'ALL',
+        keyword: String(q.keyword || '').trim(),
+        period:
+          rawPeriod === '7D' || rawPeriod === '90D' || rawPeriod === '180D'
+            ? rawPeriod
+            : '30D',
+        sortBy: allowedSorts.has(rawSortBy) ? (rawSortBy as LeadTraderSearchParams['sortBy']) : 'scoutScore',
+        positionVisibility,
+        onlyPublicPosition: positionVisibility === 'public',
+        onlyNotFull: q.onlyNotFull === 'true' || q.onlyNotFull === '1',
+        forceRefresh: q.forceRefresh === 'true' || q.forceRefresh === '1',
+        smartAiFilter: q.smartAiFilter === 'true' || q.smartAiFilter === '1',
+        minLeadDays: parsePositiveNum(q.minLeadDays),
+        maxDrawdownLimit: parsePositiveNum(q.maxDrawdownLimit),
+        minAum: parsePositiveNum(q.minAum),
+        onlyCopyTraderProfitable:
+          q.onlyCopyTraderProfitable === 'true' || q.onlyCopyTraderProfitable === '1',
+        minSharpe: parseOptionalNum(q.minSharpe),
+        excludeSuspectedMartingale:
+          q.excludeSuspectedMartingale === 'true' || q.excludeSuspectedMartingale === '1',
+        relayConfig:
+          String(q.relayMode || '').trim().toUpperCase() === 'CLOUD_RELAY' &&
+          String(q.relayUrl || '').trim()
+            ? {
+                mode: 'CLOUD_RELAY',
+                relayUrl: String(q.relayUrl || '').trim(),
+                accessToken: String(
+                  req.headers['x-relay-token'] || q.relayToken || ''
+                ).trim(),
+              }
+            : { mode: 'LOCAL_DIRECT' },
+      };
+
+      const result = await searchLeadTraders(params);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        traders: [],
+        total: 0,
+        error: err?.message || '带单员搜索服务异常',
+      });
+    }
+  });
+
+  // 🌐 测试商业化云端榜单中转加速服务器连通性 (/health)
+  app.post('/api/scout/relay/health', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const relayUrl = String(body.relayUrl || '').trim();
+      const accessToken = String(
+        body.accessToken ?? req.headers['x-relay-token'] ?? ''
+      ).trim();
+      const health = await checkCommercialRelayHealth(relayUrl, accessToken);
+      return res.status(health.ok ? 200 : 200).json({
+        success: health.ok,
+        ...health,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        ok: false,
+        latencyMs: 0,
+        message: err?.message || '中转连通性检测异常',
+        error: err?.message || '中转连通性检测异常',
+      });
+    }
+  });
+
+  // 📊 按需查询指定带单员的实时公开持仓（内置 15 秒短缓存，绝不批量并发）
+  app.get('/api/scout/traders/:exchange/:traderId/positions', async (req, res) => {
+    try {
+      const rawExchange = String(req.params.exchange || '').trim().toLowerCase();
+      if (rawExchange !== 'okx' && rawExchange !== 'binance') {
+        return res.status(400).json({
+          success: false,
+          exchange: rawExchange.toUpperCase(),
+          traderId: String(req.params.traderId || ''),
+          positions: [],
+          fromCache: false,
+          fetchedAt: Date.now(),
+          error: '不支持的交易所类型，仅支持 okx 或 binance',
+        });
+      }
+      const traderId = String(req.params.traderId || '').trim();
+      if (!traderId) {
+        return res.status(400).json({
+          success: false,
+          exchange: rawExchange.toUpperCase(),
+          traderId: '',
+          positions: [],
+          fromCache: false,
+          fetchedAt: Date.now(),
+          error: '带单员 ID 不能为空',
+        });
+      }
+      const forceRefresh =
+        req.query?.forceRefresh === 'true' || req.query?.forceRefresh === '1';
+      const result = await getLeadTraderPositions(rawExchange, traderId, forceRefresh);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        positions: [],
+        fromCache: false,
+        fetchedAt: Date.now(),
+        error: err?.message || '带单员实时持仓查询异常',
+      });
+    }
+  });
+
+  app.get('/api/scout/license/status', (_req, res) => {
+    try {
+      const status = getScoutLicenseStatus();
+      return res.json({ success: true, ...status });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取授权状态失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/license/request-email', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await sendScoutActivationRequestEmail({
+        customerEmail: String(body.customerEmail || ''),
+        targetTier: String(body.targetTier || 'BASIC'),
+        antiLiqAddon: Boolean(body.antiLiqAddon),
+        rebateUid: body.rebateUid ? String(body.rebateUid) : '',
+        rebateExchange: body.rebateExchange ? String(body.rebateExchange) : '',
+        machineId: getMachineId(),
+      });
+      return res.status(result.success ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '发送授权申请邮件异常',
+      });
+    }
+  });
+
+  app.post('/api/scout/license/activate', (req, res) => {
+    try {
+      const body = req.body || {};
+      const rawCode = String(body.licenseCode || body.token || body.code || '').trim();
+      const result = activateScoutLicense(rawCode);
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '离线授权码激活异常',
+      });
+    }
+  });
+
+  app.get('/api/scout/referral/config', (_req, res) => {
+    try {
+      return res.json({ success: true, ...getReferralConfig() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '读取返佣配置失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/referral/config', (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updated = updateReferralConfig({
+        okx: body.okx,
+        binance: body.binance,
+      });
+      return res.json({ success: true, ...updated });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '更新返佣配置失败',
+      });
+    }
+  });
+
+  // 🧪 [Phase 3: Dual-Mode Scout Signal Monitor & High-Fidelity Simulation Sandbox Routes]
+  const lookupServerTickerPrice = (symbol: string): number | undefined => {
+    const clean = String(symbol || '').trim().toUpperCase();
+    return latestTickerPrices.get(clean);
+  };
+
+  scoutSignalMonitor.setPriceLookup(lookupServerTickerPrice);
+  scoutSignalMonitor.onSignal((signal, config) => {
+    // 严格隔离：模拟沙盒仅处理 SIMULATION 信号，实盘桥接仅处理 LIVE 信号
+    if (signal.runMode === 'SIMULATION' && config.runMode === 'SIMULATION') {
+      scoutSimulationEngine.handleSignal(signal, config);
+    } else if (signal.runMode === 'LIVE' && config.runMode === 'LIVE') {
+      scoutLiveBridge.handleLiveSignal(signal, config);
+    }
+  });
+
+  const simTickInterval = setInterval(() => {
+    try {
+      scoutSimulationEngine.onPriceTick(lookupServerTickerPrice);
+      scoutLiveBridge.runExpiryAndRiskTick(lookupServerTickerPrice);
+    } catch (_) {}
+  }, 2000);
+  simTickInterval.unref?.();
+
+  const sanitizeScoutTaskConfig = (
+    item: any,
+    defaultRunMode: 'SIMULATION' | 'LIVE',
+    globalBlacklist: string[]
+  ): ScoutMonitorTaskConfig => {
+    const itemRunMode =
+      item.runMode === 'LIVE'
+        ? 'LIVE'
+        : item.runMode === 'SIMULATION'
+          ? 'SIMULATION'
+          : defaultRunMode;
+    const itemExchange = item.exchange === 'BINANCE' ? 'BINANCE' : 'OKX';
+    const connMode = item.connectionMode === 'HIDDEN_API' ? 'HIDDEN_API' : 'PUBLIC_DIRECT';
+    const allowList = Array.isArray(item.symbolAllowlist)
+      ? item.symbolAllowlist.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+      : [];
+    const mergedBlacklist = Array.from(
+      new Set([
+        ...globalBlacklist,
+        ...(Array.isArray(item.symbolBlacklist)
+          ? item.symbolBlacklist.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+          : []),
+      ])
+    );
+
+    return {
+      scoutId: String(item.scoutId).trim(),
+      scoutName: String(item.scoutName || '未命名侦察兵').trim().slice(0, 60),
+      enabled: Boolean(item.enabled),
+      runMode: itemRunMode,
+      exchange: itemExchange,
+      connectionMode: connMode,
+      leadPortfolioId: item.leadPortfolioId ? String(item.leadPortfolioId).trim() : '',
+      boundTraderNickname: item.boundTraderNickname ? String(item.boundTraderNickname).trim() : undefined,
+      apiKey: item.apiKey ? String(item.apiKey).trim() : '',
+      apiSecret: item.apiSecret ? String(item.apiSecret).trim() : '',
+      passphrase: item.passphrase ? String(item.passphrase).trim() : '',
+      followOpen: item.followOpen !== false,
+      followAdd: Boolean(item.followAdd),
+      followClose: item.followClose !== false,
+      onlyFirstEntryPerSymbol: item.onlyFirstEntryPerSymbol !== false,
+      ignoreHistoricalPositions: item.ignoreHistoricalPositions !== false,
+      debounceSeconds: Math.max(0, Math.min(60, Number(item.debounceSeconds) || 0)),
+      maxSlippagePct: Math.max(0.05, Math.min(20, Number(item.maxSlippagePct) || 0.5)),
+      directionFilter:
+        item.directionFilter === 'LONG' || item.directionFilter === 'SHORT'
+          ? item.directionFilter
+          : 'BOTH',
+      symbolAllowlist: allowList,
+      symbolBlacklist: mergedBlacklist,
+      sizingMode:
+        item.sizingMode === 'MIRROR_1_TO_1' || item.sizingMode === 'PROPORTIONAL'
+          ? item.sizingMode
+          : 'FIXED_NOTIONAL',
+      sizeRatio: Math.max(0.05, Math.min(20, Number(item.sizeRatio) || 1)),
+      notionalUsdt: Math.max(5, Math.min(100000, Number(item.notionalUsdt) || 20)),
+      maxNotionalUsdt: Math.max(10, Math.min(500000, Number(item.maxNotionalUsdt ?? item.maxTotalCapitalUsdt) || 300)),
+      maxTotalCapitalUsdt: Math.max(10, Math.min(500000, Number(item.maxTotalCapitalUsdt ?? item.maxNotionalUsdt) || 300)),
+      leverageMode: item.leverageMode === 'FOLLOW_TRADER' ? 'FOLLOW_TRADER' : 'FIXED',
+      leverage: Math.min(125, Math.max(1, Number(item.leverage) || 10)),
+      maxConcurrentPositions: Math.max(1, Math.min(50, Number(item.maxConcurrentPositions) || 3)),
+      virtualCapitalUsdt: Math.max(100, Math.min(1000000, Number(item.virtualCapitalUsdt) || 10000)),
+      simSlippagePct: Math.max(0, Math.min(5, Number(item.simSlippagePct) ?? 0.15)),
+      simFeePct: Math.max(0, Math.min(1, Number(item.simFeePct) ?? 0.05)),
+      dualTrackCompareEnabled: item.dualTrackCompareEnabled !== false,
+      exitStrategy:
+        item.exitStrategy === 'STRICT_FOLLOW' || item.exitStrategy === 'RESCUE_ONLY'
+          ? item.exitStrategy
+          : 'ASYMMETRIC_RESCUE',
+      antiLiqTakeoverEnabled: Boolean(item.antiLiqTakeoverEnabled),
+      rescueTriggerLossPct: Math.min(-1, Math.max(-50, Number(item.rescueTriggerLossPct) || -8)),
+      disconnectFuseSeconds: Math.max(10, Math.min(300, Number(item.disconnectFuseSeconds) || 30)),
+      abnormalDrawdownFusePct: Math.max(3, Math.min(80, Number(item.abnormalDrawdownFusePct) || 15)),
+    };
+  };
+
+  app.post('/api/scout/monitor/sync', (req, res) => {
+    try {
+      const body = req.body || {};
+      const rawRunMode = body.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
+      const rawScouts = Array.isArray(body.scouts) ? body.scouts : [];
+      const globalBlacklist = Array.isArray(body.globalBlacklist)
+        ? body.globalBlacklist.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : [];
+
+      if (body.mainControl && typeof body.mainControl === 'object') {
+        scoutSignalMonitor.setMainControl(body.mainControl);
+        scoutLiveBridge.setMainControl(body.mainControl);
+      }
+
+      const sanitizedConfigs: ScoutMonitorTaskConfig[] = rawScouts
+        .filter((item: any) => item && typeof item === 'object' && item.scoutId)
+        .map((item: any) => {
+          const cfg = sanitizeScoutTaskConfig(item, rawRunMode, globalBlacklist);
+          if (cfg.runMode === 'SIMULATION') {
+            scoutSimulationEngine.registerOrUpdateScout(cfg);
+          }
+          return cfg;
+        });
+
+      const monitor = scoutSignalMonitor.syncScoutTasks(sanitizedConfigs);
+      const activeScoutId = body.activeScoutId ? String(body.activeScoutId) : undefined;
+      const simulation = scoutSimulationEngine.getReport(activeScoutId);
+      return res.json({ success: true, monitor, simulation });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '同步侦察兵采集任务失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/monitor/stop', (req, res) => {
+    try {
+      const scoutId = req.body?.scoutId ? String(req.body.scoutId).trim() : '';
+      if (scoutId) {
+        scoutSignalMonitor.stopScoutTask(scoutId);
+      } else {
+        scoutSignalMonitor.stopAllTasks();
+      }
+      return res.json({ success: true, monitor: scoutSignalMonitor.getMonitorState() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '停止侦察兵监听任务失败',
+      });
+    }
+  });
+
+  app.get('/api/scout/monitor/state', (_req, res) => {
+    try {
+      return res.json({ success: true, ...scoutSignalMonitor.getMonitorState() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取采集器状态失败',
+      });
+    }
+  });
+
+  app.get('/api/scout/simulation/report', (req, res) => {
+    try {
+      const scoutId = req.query?.scoutId ? String(req.query.scoutId).trim() : undefined;
+      return res.json({ success: true, ...scoutSimulationEngine.getReport(scoutId) });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取模拟沙盒战报失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/simulation/reset', (req, res) => {
+    try {
+      const scoutId = req.body?.scoutId ? String(req.body.scoutId).trim() : undefined;
+      scoutSimulationEngine.resetScoutLedger(scoutId || undefined);
+      return res.json({ success: true, ...scoutSimulationEngine.getReport(scoutId || undefined) });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '重置模拟沙盒账本失败',
+      });
+    }
+  });
+
+  // 🛡️ [Phase 4: Scout Live Safe Bridge & Expiry Fallback Routes]
+  app.post('/api/scout/live/graduate', (req, res) => {
+    try {
+      const body = req.body || {};
+      const rawCfg = body.config || body.scout;
+      if (!rawCfg || typeof rawCfg !== 'object' || !rawCfg.scoutId) {
+        return res.status(400).json({ success: false, error: '缺少侦察兵完整配置参数 (config.scoutId)' });
+      }
+      if (body.mainControl && typeof body.mainControl === 'object') {
+        scoutSignalMonitor.setMainControl(body.mainControl);
+        scoutLiveBridge.setMainControl(body.mainControl);
+      }
+      const globalBlacklist = Array.isArray(body.globalBlacklist)
+        ? body.globalBlacklist.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : [];
+      const sanitized = sanitizeScoutTaskConfig({ ...rawCfg, runMode: 'LIVE' }, 'LIVE', globalBlacklist);
+      const simNetRoiPct =
+        typeof body.simNetRoiPct === 'number' && Number.isFinite(body.simNetRoiPct)
+          ? body.simNetRoiPct
+          : undefined;
+      const startMonitorNow = Boolean(body.startMonitorNow);
+
+      const result = scoutLiveBridge.graduateScoutToLive(sanitized, {
+        simNetRoiPct,
+        startMonitorNow,
+      });
+
+      if (!result.success) {
+        return res.status(403).json({
+          ...result,
+          state: scoutLiveBridge.getLiveBridgeState(),
+        });
+      }
+
+      return res.json({
+        ...result,
+        state: scoutLiveBridge.getLiveBridgeState(),
+        monitor: scoutSignalMonitor.getMonitorState(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '毕业转实盘处理失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/live/demote', (req, res) => {
+    try {
+      const scoutId = req.body?.scoutId ? String(req.body.scoutId).trim() : '';
+      if (!scoutId) {
+        return res.status(400).json({ success: false, error: '缺少 scoutId' });
+      }
+      scoutLiveBridge.demoteLiveScout(scoutId);
+      return res.json({ success: true, state: scoutLiveBridge.getLiveBridgeState() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '切回模拟模式失败',
+      });
+    }
+  });
+
+  app.get('/api/scout/live/state', (_req, res) => {
+    try {
+      return res.json({ success: true, ...scoutLiveBridge.getLiveBridgeState() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取实盘安全桥接状态失败',
+      });
+    }
+  });
+
+  app.get('/api/scout/live/dispatch-queue', (_req, res) => {
+    try {
+      const state = scoutLiveBridge.getLiveBridgeState();
+      return res.json({
+        success: true,
+        mainControl: scoutLiveBridge.getMainControl(),
+        commands: scoutLiveBridge.getPendingDispatchCommands(),
+        activeSlots: state.activeSlots.map((s) => ({
+          symbol: s.symbol,
+          positionSide: s.positionSide,
+          exchange: s.exchange,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取实盘待执行队列失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/live/dispatch-ack', (req, res) => {
+    try {
+      const body = req.body || {};
+      const commandId = String(body.commandId || '').trim();
+      if (!commandId) {
+        return res.status(400).json({ success: false, error: '缺少 commandId' });
+      }
+      scoutLiveBridge.ackDispatchCommand(commandId, {
+        success: Boolean(body.success),
+        filledQty: typeof body.filledQty === 'number' ? body.filledQty : undefined,
+        avgPrice: typeof body.avgPrice === 'number' ? body.avgPrice : undefined,
+        errorMsg: body.errorMsg ? String(body.errorMsg) : undefined,
+      });
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '提交实盘执行回执失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/live/reconcile', (req, res) => {
+    try {
+      const actualPositions = Array.isArray(req.body?.actualPositions) ? req.body.actualPositions : [];
+      if (req.body?.marginStatus && typeof req.body.marginStatus === 'object') {
+        scoutLiveBridge.updateMainMarginSnapshot(req.body.marginStatus);
+      }
+      scoutLiveBridge.reconcileExternalPositions(actualPositions);
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '实盘持仓核销失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/live/emergency-close-all', (_req, res) => {
+    try {
+      const result = scoutLiveBridge.emergencyCloseAllLiveSlots();
+      return res.json({
+        success: true,
+        ...result,
+        state: scoutLiveBridge.getLiveBridgeState(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '紧急全平实盘仓位失败',
+      });
+    }
+  });
+
   // 🛡️ API 404 & Error Guard: 严禁任何 /api/* 请求穿透至下方 Vite SPA 中间件返回 index.html
   app.use('/api', (req, res) => {
     res.status(404).json({ success: false, error: `API endpoint '${req.originalUrl || req.url}' not found` });
@@ -6327,7 +7075,7 @@ if (process.stderr && typeof process.stderr.on === 'function') {
   });
 }
 
-// 🛡️ [24/7 SERVER MEMORY HEALTH MONITOR & GC]: Periodically monitor RSS/Heap and trigger GC to eliminate OOM crashes
+// 🛡️ [24/7 SERVER MEMORY HEALTH MONITOR & GC]: Periodically monitor RSS/Heap, prune caches by watermark, and trigger GC
 setInterval(() => {
   try {
     const mem = process.memoryUsage();
@@ -6336,10 +7084,12 @@ setInterval(() => {
     const rssMB = Math.round(mem.rss / 1024 / 1024);
     const uptimeH = Math.round((process.uptime() / 3600) * 10) / 10;
     console.log(`📊 [Trading Engine Daemon] 运行: ${uptimeH}h | 堆内存: ${heapUsedMB}MB/${heapTotalMB}MB | 物理内存: ${rssMB}MB | 行情订阅: ${priceSubscribers.size}`);
-    
-    // 如果开启了 --expose-gc 且堆内存超过 350MB，主动执行 V8 垃圾回收
-    if (typeof (global as any).gc === 'function' && heapUsedMB > 350) {
-      console.log('🧹 [Trading Engine Daemon] 堆内存达到 350MB，触发 V8 主动垃圾回收...');
+
+    pruneGlobalCachesByWatermark(heapUsedMB, rssMB);
+
+    // 如果开启了 --expose-gc 且堆内存超过 320MB 或 RSS 超过 550MB，主动执行 V8 垃圾回收
+    if (typeof (global as any).gc === 'function' && (heapUsedMB >= 320 || rssMB >= 550)) {
+      console.log(`🧹 [Trading Engine Daemon] 内存水位触发 (${heapUsedMB}MB / RSS ${rssMB}MB)，执行 V8 主动垃圾回收...`);
       (global as any).gc();
     }
   } catch (_) {}

@@ -7,7 +7,23 @@
  */
 
 import { calculateEMA } from '../indicators';
-import { List2Config, List2GroupedResult } from '../../components/Scanner/scannerTypes';
+import { List2Config, List2GroupedResult, ScanConfig, TriggerSourceType } from '../../components/Scanner/scannerTypes';
+import {
+    evaluateStrictRules,
+    formatStrictBlockReason,
+    getEffectiveAmplitudeRange,
+    getEffectiveMinTurnoverU,
+    normalizeStrictRulesConfig,
+} from './list2_strict_rules';
+import { evaluateAntAccumulation } from './list2_ant';
+import { validateFinalSignalCandleAlignment } from './list2_signal_validation';
+import {
+    mergeTriggerSources,
+    normalizeTriggerSources,
+    resolveEma10x30Enabled,
+    resolveSingleK4EmaEnabled,
+    resolveTriggerSourcesFromGroupedResult,
+} from '../triggerSourceUtils';
 
 /**
  * 🔒 [收盘确立时刻计算]：计算已收盘信号K线的真实收盘时间（而非开盘时间），
@@ -17,6 +33,12 @@ export function getCandleCloseTime(targetIdx: number, timestamps: number[], tf?:
     if (!timestamps || timestamps.length === 0 || targetIdx < 0) return Date.now();
     // 🔒 确立信号K线起始时间戳，确保在全系统各列表及K线图弹窗中100%严丝合缝对齐到该K线（杜绝后移一根）
     return timestamps[targetIdx] || Date.now();
+}
+
+export interface List2KlineExtras {
+    quoteVolumes?: number[];
+    takerBuyBaseVolumes?: number[];
+    takerBuyQuoteVolumes?: number[];
 }
 
 export function analyzeList2Crossing(
@@ -29,18 +51,22 @@ export function analyzeList2Crossing(
     volumes: number[],
     timestamps: number[],
     config: List2Config,
-    maxNewLag: number = 1 // Added for backtest catchup
+    maxNewLag: number = 1, // Added for backtest catchup
+    scanConfig?: Partial<ScanConfig> | null,
+    klineExtras?: List2KlineExtras
 ): List2GroupedResult[] {
     
     const idx = closes.length - 1;
     const volMultiplier = config.volMultiplier !== undefined ? config.volMultiplier : 1.0;
-    const squeezeThreshold = config.squeezeThreshold !== undefined ? config.squeezeThreshold : 0.5;
-    const maxAmplitude = config.maxAmplitude !== undefined ? config.maxAmplitude : 50;
+    const normalizedStrictRules = normalizeStrictRulesConfig(config, scanConfig);
+    const effectiveAmpRange = getEffectiveAmplitudeRange(normalizedStrictRules, tf);
+    const squeezeThreshold = effectiveAmpRange.min;
+    const maxAmplitude = effectiveAmpRange.max;
     const minBodyRatio = config.minBodyRatio !== undefined ? config.minBodyRatio : 60;
     const strictVolWindow = (config.strictVolWindow !== undefined && !Number.isNaN(config.strictVolWindow)) ? Math.max(1, config.strictVolWindow) : 3;
-    const strictMinQuoteVolume = (config.strictMinQuoteVolume !== undefined && !Number.isNaN(config.strictMinQuoteVolume)) ? Math.max(0, config.strictMinQuoteVolume) : 0;
+    const strictMinQuoteVolume = getEffectiveMinTurnoverU(normalizedStrictRules, tf);
     const enableConsecutiveVolRise = config.enableConsecutiveVolRise !== undefined ? !!config.enableConsecutiveVolRise : true;
-    const consecutiveVolBars = (config.consecutiveVolBars !== undefined && !Number.isNaN(config.consecutiveVolBars)) ? Math.max(2, config.consecutiveVolBars) : 2;
+    const consecutiveVolBars = (config.consecutiveVolBars !== undefined && !Number.isNaN(config.consecutiveVolBars)) ? Math.min(5, Math.max(2, Math.round(config.consecutiveVolBars))) : 2;
     const checkEma80Conflict = !!config.checkEma80Conflict;
     const enableFlatFilter = !!config.enableFlatFilter;
     const flatLookback = config.flatLookback !== undefined ? config.flatLookback : 50;
@@ -131,6 +157,120 @@ export function analyzeList2Crossing(
         return (offset >= 0 && offset < arr.length) ? arr[offset] : null;
     };
 
+    const reqCandleEntry = config.requireCandleCross !== undefined ? config.requireCandleCross : (config.requireCrossing ?? true);
+    const reqMaEntry = config.requireMaCross ?? false;
+    const reqAlignEntry = config.requireAlignment ?? false;
+    const reqAntEntry = !!config.requireAntAccumulation;
+    const enableEma10x30Entry = resolveEma10x30Enabled(config);
+    const enableSingleK4EmaEntry = resolveSingleK4EmaEnabled(config);
+    const reqMaEffectiveEntry = reqMaEntry && (enableEma10x30Entry || enableSingleK4EmaEntry);
+    const logicModeEntry = config.crossingDivergenceLogic || 'AND';
+    const reqFollowThroughCandleDir = config.requireFollowThroughCandleDirection !== undefined
+        ? !!config.requireFollowThroughCandleDirection
+        : true;
+    const reqSignalBeyondCrossClose = config.requireSignalBeyondCrossClose !== undefined
+        ? !!config.requireSignalBeyondCrossClose
+        : true;
+
+    // 若仅开启【蚂蚁建仓】独立通道（未开启另外三项规则），直接走蚂蚁建仓专属发现引擎并跳过 9 宫格
+    if (reqAntEntry && !reqCandleEntry && !reqMaEffectiveEntry && !reqAlignEntry) {
+        return evaluateAntAccumulation({
+            symbol,
+            tf,
+            closes,
+            highs,
+            lows,
+            opens,
+            volumes,
+            timestamps,
+            config,
+            scanConfig,
+            maxNewLag,
+            quoteVolumes: klineExtras?.quoteVolumes,
+            takerBuyBaseVolumes: klineExtras?.takerBuyBaseVolumes,
+            takerBuyQuoteVolumes: klineExtras?.takerBuyQuoteVolumes,
+        });
+    }
+
+    // 【K线穿越】独立+折叠等待区流程：4 根均线全位于已收盘 K 线 [low, high] 区间内
+    const isCandleRangeStandaloneFlow =
+        reqCandleEntry &&
+        (!reqAlignEntry || logicModeEntry === 'OR') &&
+        (!reqMaEffectiveEntry || logicModeEntry === 'OR');
+
+    // 【均线穿越 -> 单K穿 10/20/30/40】独立+折叠等待区流程：同一根已收盘 K 线收盘同时穿越四条 EMA
+    const isEma4CandleStandaloneFlow =
+        reqMaEntry &&
+        enableSingleK4EmaEntry &&
+        (!reqAlignEntry || logicModeEntry === 'OR') &&
+        (!reqCandleEntry || logicModeEntry === 'OR');
+
+    /**
+     * 【K线穿越】准确定义（不影响均线穿越与均线发散）：
+     * 在已收盘 K 线 (barIdx < idx) 收盘时，4 根均线（EMA10/20/30/40）全部位于该根 K 线的 [low, high] 之间：
+     * low <= min(EMA10..40) 且 max(EMA10..40) <= high，并配合对应方向的已收盘阳线/阴线。
+     */
+    const checkRangeCandleCross4Ema = (barIdx: number, dir: 'LONG' | 'SHORT'): boolean => {
+        if (barIdx <= 0 || barIdx >= idx) return false;
+        const bE10 = getEmaVal(ema10, barIdx, 10);
+        const bE20 = getEmaVal(ema20, barIdx, 20);
+        const bE30 = getEmaVal(ema30, barIdx, 30);
+        const bE40 = getEmaVal(ema40, barIdx, 40);
+        if (bE10 === null || bE20 === null || bE30 === null || bE40 === null) return false;
+
+        const bMinEma = Math.min(bE10, bE20, bE30, bE40);
+        const bMaxEma = Math.max(bE10, bE20, bE30, bE40);
+        const inRange = lows[barIdx] <= bMinEma && bMaxEma <= highs[barIdx];
+        if (!inRange) return false;
+
+        return dir === 'LONG' ? closes[barIdx] > opens[barIdx] : closes[barIdx] < opens[barIdx];
+    };
+
+    /**
+     * 严格判定“同一根已收盘 K 线同时穿越 EMA10、EMA20、EMA30、EMA40”：
+     * - 做多：前一根收盘或本根开盘/最低价在四条 EMA 之下，且本根已收盘阳线 close 同时高于 EMA10/20/30/40
+     * - 做空：前一根收盘或本根开盘/最高价在四条 EMA 之上，且本根已收盘阴线 close 同时低于 EMA10/20/30/40
+     */
+    const checkStrictCandleCross4Ema = (barIdx: number, dir: 'LONG' | 'SHORT'): boolean => {
+        if (barIdx <= 0 || barIdx >= idx) return false; // 必须是已收盘 K 线
+        const bE10 = getEmaVal(ema10, barIdx, 10);
+        const bE20 = getEmaVal(ema20, barIdx, 20);
+        const bE30 = getEmaVal(ema30, barIdx, 30);
+        const bE40 = getEmaVal(ema40, barIdx, 40);
+        if (bE10 === null || bE20 === null || bE30 === null || bE40 === null) return false;
+
+        const bMaxEma = Math.max(bE10, bE20, bE30, bE40);
+        const bMinEma = Math.min(bE10, bE20, bE30, bE40);
+
+        const pE10 = getEmaVal(ema10, barIdx - 1, 10);
+        const pE20 = getEmaVal(ema20, barIdx - 1, 20);
+        const pE30 = getEmaVal(ema30, barIdx - 1, 30);
+        const pE40 = getEmaVal(ema40, barIdx - 1, 40);
+        const hasPrevEmas = pE10 !== null && pE20 !== null && pE30 !== null && pE40 !== null;
+        const pMinEma = hasPrevEmas ? Math.min(pE10, pE20, pE30, pE40) : null;
+        const pMaxEma = hasPrevEmas ? Math.max(pE10, pE20, pE30, pE40) : null;
+
+        const bOpen = opens[barIdx];
+        const bClose = closes[barIdx];
+        const bHigh = highs[barIdx];
+        const bLow = lows[barIdx];
+        const prevClose = closes[barIdx - 1];
+
+        if (dir === 'LONG') {
+            const startedBelowAll4 =
+                (pMinEma !== null && prevClose < pMinEma) ||
+                bOpen < bMinEma ||
+                bLow < bMinEma;
+            return startedBelowAll4 && bClose > bOpen && bClose > bMaxEma;
+        }
+
+        const startedAboveAll4 =
+            (pMaxEma !== null && prevClose > pMaxEma) ||
+            bOpen > bMaxEma ||
+            bHigh > bMaxEma;
+        return startedAboveAll4 && bClose < bOpen && bClose < bMinEma;
+    };
+
     const longSignals: { 
         lag: number; 
         direction: 'LONG'; 
@@ -154,6 +294,11 @@ export function analyzeList2Crossing(
         waitTotalBars?: number;
         isPriorReverseFound?: boolean;
         priorReverseType?: 'V_REVERSAL_LONG' | 'V_REVERSAL_SHORT';
+        initialSignalClose?: number;
+        crossBarClose?: number;
+        triggerBarTime?: number;
+        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation';
+        triggerSources?: TriggerSourceType[];
         kHigh: number;
         kLow: number;
         kClose: number;
@@ -182,6 +327,11 @@ export function analyzeList2Crossing(
         waitTotalBars?: number;
         isPriorReverseFound?: boolean;
         priorReverseType?: 'V_REVERSAL_LONG' | 'V_REVERSAL_SHORT';
+        initialSignalClose?: number;
+        crossBarClose?: number;
+        triggerBarTime?: number;
+        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation';
+        triggerSources?: TriggerSourceType[];
         kHigh: number;
         kLow: number;
         kClose: number;
@@ -260,6 +410,8 @@ export function analyzeList2Crossing(
             let divergenceValidL = false;
             let divConfirmedLagL = lag;
             let divConfirmedIdxL = checkIdx;
+            let divOriginIdxL = checkIdx;
+            let divInitialCloseL: number | undefined = undefined;
             let divIsPendingGrayL = false;
             let isPriorReverseFoundL = false;
             let priorReverseTypeL: 'V_REVERSAL_LONG' | undefined = undefined;
@@ -403,7 +555,14 @@ export function analyzeList2Crossing(
                                 break;
                             }
 
-                            if (closes[fIdx] > opens[fIdx]) {
+                            const divAlignL = validateFinalSignalCandleAlignment({
+                                direction: 'LONG',
+                                open: opens[fIdx],
+                                close: closes[fIdx],
+                                initialSignalClose: closes[genesisIdxL],
+                                requireDisplacementFromInitial: fIdx > genesisIdxL,
+                            });
+                            if (divAlignL.passed) {
                                 const isStillBullish = fE30 !== null ? (fE10 > fE20 && fE20 > fE30) : (fE10 > fE20);
                                 const sigLagL = idx - fIdx;
                                 if (isStillBullish && sigLagL <= retentionThreshold && sigLagL > 0) {
@@ -415,6 +574,8 @@ export function analyzeList2Crossing(
                                     }
                                     divergenceValidL = true;
                                     divConfirmedIdxL = fIdx;
+                                    divOriginIdxL = genesisIdxL;
+                                    divInitialCloseL = closes[genesisIdxL];
                                     divConfirmedLagL = sigLagL;
                                     divIsPendingGrayL = false;
                                     foundBullish = true;
@@ -433,6 +594,8 @@ export function analyzeList2Crossing(
             let divergenceValidS = false;
             let divConfirmedLagS = lag;
             let divConfirmedIdxS = checkIdx;
+            let divOriginIdxS = checkIdx;
+            let divInitialCloseS: number | undefined = undefined;
             let divIsPendingGrayS = false;
             let isPriorReverseFoundS = false;
             let priorReverseTypeS: 'V_REVERSAL_SHORT' | undefined = undefined;
@@ -576,7 +739,14 @@ export function analyzeList2Crossing(
                                 break;
                             }
 
-                            if (closes[fIdx] < opens[fIdx]) {
+                            const divAlignS = validateFinalSignalCandleAlignment({
+                                direction: 'SHORT',
+                                open: opens[fIdx],
+                                close: closes[fIdx],
+                                initialSignalClose: closes[genesisIdxS],
+                                requireDisplacementFromInitial: fIdx > genesisIdxS,
+                            });
+                            if (divAlignS.passed) {
                                 const isStillBearish = fE30 !== null ? (fE10 < fE20 && fE20 < fE30) : (fE10 < fE20);
                                 const sigLagS = idx - fIdx;
                                 if (isStillBearish && sigLagS <= retentionThreshold && sigLagS > 0) {
@@ -588,6 +758,8 @@ export function analyzeList2Crossing(
                                     }
                                     divergenceValidS = true;
                                     divConfirmedIdxS = fIdx;
+                                    divOriginIdxS = genesisIdxS;
+                                    divInitialCloseS = closes[genesisIdxS];
                                     divConfirmedLagS = sigLagS;
                                     divIsPendingGrayS = false;
                                     foundBearish = true;
@@ -603,8 +775,10 @@ export function analyzeList2Crossing(
                 }
             }
 
-            // The Grand Crossing Rule: High touches Max EMA, Low touches Min EMA (Physical Intersection)
-            const isCrossing = kHigh >= maxEma && kLow <= minEma;
+            // 【K线穿越】：已收盘 K 线的 [low, high] 区间完整覆盖 EMA10/20/30/40（做多收阳，做空收阴）
+            const isCandleCrossLong = checkRangeCandleCross4Ema(checkIdx, 'LONG');
+            const isCandleCrossShort = checkRangeCandleCross4Ema(checkIdx, 'SHORT');
+            const isCrossing = isCandleCrossLong || isCandleCrossShort;
             
             // 🔒 [USER MANDATORY RULE - 收盘确认] 做多信号K线必须是已收盘阳线 (Close > Open 且 lag > 0)；做空信号K线必须是已收盘阴线 (Close < Open 且 lag > 0)
             const crossingIsBullish = closes[checkIdx] > opens[checkIdx] && lag > 0;
@@ -618,166 +792,162 @@ export function analyzeList2Crossing(
             const prevE30 = getEmaVal(ema30, checkIdx - 1, 30);
             const prevE40 = getEmaVal(ema40, checkIdx - 1, 40);
 
-            let isMaCrossLong = false;
-            let isMaCrossShort = false;
-            let isFirstMaCrossLong = false;
-            let isFirstMaCrossShort = false;
-            let maCrossConfirmedIdxL: number | null = null;
-            let maCrossConfirmedIdxS: number | null = null;
+            let isMaCross10x30Long = false;
+            let isMaCross10x30Short = false;
+            let isFirstMaCross10x30Long = false;
+            let isFirstMaCross10x30Short = false;
+            let maCrossConfirmedIdx10x30L: number | null = null;
+            let maCrossConfirmedIdx10x30S: number | null = null;
+            let maCrossBarCloseL: number | undefined = undefined;
+            let maCrossBarCloseS: number | undefined = undefined;
+
+            let isMaCross4CandleLong = false;
+            let isMaCross4CandleShort = false;
+            let isFirstMaCross4CandleLong = false;
+            let isFirstMaCross4CandleShort = false;
+            let maCrossConfirmedIdx4CandleL: number | null = null;
+            let maCrossConfirmedIdx4CandleS: number | null = null;
 
             const maLookbackLimit = (config.maCrossLookbackBars !== undefined && !Number.isNaN(config.maCrossLookbackBars))
                 ? Math.max(1, config.maCrossLookbackBars)
                 : 15;
 
-            if (e10 !== null && prevE10 !== null && e40 !== null && prevE40 !== null) {
-                // 1. 金叉 (Long): 当根 K 线 (checkIdx) 必须完成 EMA10 向上金叉穿越 EMA40
-                const c40L = prevE10 <= prevE40 && e10 > e40;
-                if (c40L) {
-                    // 2. 追溯在过去 N 根 K 线内 (checkIdx - maLookbackLimit 到 checkIdx)，EMA10 是否顺次完成对 EMA20 与 EMA30 的金叉穿越
-                    let cross20IdxL: number | null = null;
-                    let cross30IdxL: number | null = null;
-                    const searchMinIdxL = Math.max(minHistoryNeeded, checkIdx - maLookbackLimit);
-
-                    for (let b = checkIdx; b >= searchMinIdxL; b--) {
-                        const bE10 = getEmaVal(ema10, b, 10);
-                        const pbE10 = getEmaVal(ema10, b - 1, 10);
-                        if (bE10 === null || pbE10 === null) continue;
-
-                        if (cross20IdxL === null) {
-                            const bE20 = getEmaVal(ema20, b, 20);
-                            const pbE20 = getEmaVal(ema20, b - 1, 20);
-                            if (bE20 !== null && pbE20 !== null && pbE10 <= pbE20 && bE10 > bE20) {
-                                cross20IdxL = b;
-                            }
+            if (enableEma10x30Entry && e10 !== null && prevE10 !== null && e30 !== null && prevE30 !== null) {
+                // EMA10 x EMA30 mode when combined with AND/WAIT (standalone/OR mode handled by dedicated 9-grid fast flow below)
+                const c30L = (prevE10 <= prevE30 && e10 > e30) || (prevE10 < prevE30 && e10 >= e30);
+                if (c30L) {
+                    const crossCloseL = closes[checkIdx];
+                    maCrossBarCloseL = crossCloseL;
+                    const maxForwardL = Math.min(idx - 1, checkIdx + retentionThreshold);
+                    for (let f = checkIdx; f <= maxForwardL; f++) {
+                        const fE10 = getEmaVal(ema10, f, 10);
+                        const fE30 = getEmaVal(ema30, f, 30);
+                        if (fE10 === null || fE30 === null) break;
+                        if (f > checkIdx && fE10 <= fE30) break;
+                        const alignMainL = validateFinalSignalCandleAlignment({
+                            direction: 'LONG',
+                            open: opens[f],
+                            close: closes[f],
+                            initialSignalClose: crossCloseL,
+                            requireDisplacementFromInitial: f > checkIdx,
+                        });
+                        if (alignMainL.passed) {
+                            maCrossConfirmedIdx10x30L = f;
+                            break;
                         }
-
-                        if (cross30IdxL === null) {
-                            const bE30 = getEmaVal(ema30, b, 30);
-                            const pbE30 = getEmaVal(ema30, b - 1, 30);
-                            if (bE30 !== null && pbE30 !== null && pbE10 <= pbE30 && bE10 > bE30) {
-                                cross30IdxL = b;
-                            }
-                        }
-
-                        if (cross20IdxL !== null && cross30IdxL !== null) break;
                     }
-
-                    // 必须在过去 N 根 K 线内完成对 EMA20、EMA30 与 EMA40 的金叉穿越 (cross20 <= checkIdx 且 cross30 <= checkIdx)
-                    if (cross20IdxL !== null && cross30IdxL !== null && cross20IdxL <= checkIdx && cross30IdxL <= checkIdx) {
-                        // 🔒【严格同向阳线收盘 + EMA10 立于三线最外侧确认铁律】：
-                        // 不强制要求 EMA20 > EMA30 > EMA40 排好队，但要求 EMA10 严格站稳 EMA20/30/40 三线之上，且收出已收盘阳线 (Close > Open)！
-                        const maxForwardL = Math.min(idx - 1, checkIdx + retentionThreshold);
-                        for (let f = checkIdx; f <= maxForwardL; f++) {
-                            const fE10 = getEmaVal(ema10, f, 10);
-                            const fE20 = getEmaVal(ema20, f, 20);
-                            const fE30 = getEmaVal(ema30, f, 30);
-                            const fE40 = getEmaVal(ema40, f, 40);
-                            if (fE10 === null || fE20 === null || fE30 === null || fE40 === null) break;
-                            // 若等待期间 EMA10 跌破任一均线破坏多头站位，立即终止本轮等待
-                            if (fE10 <= fE20 || fE10 <= fE30 || fE10 <= fE40) break;
-                            if (closes[f] > opens[f]) {
-                                maCrossConfirmedIdxL = f;
+                    if (maCrossConfirmedIdx10x30L !== null) {
+                        isMaCross10x30Long = true;
+                        let wasBelow = true;
+                        const checkBackLimit = Math.max(0, checkIdx - 8);
+                        for (let b = checkIdx - 2; b >= checkBackLimit; b--) {
+                            const b10 = getEmaVal(ema10, b, 10);
+                            const b30 = getEmaVal(ema30, b, 30);
+                            if (b10 !== null && b30 !== null && b10 > b30) {
+                                wasBelow = false;
                                 break;
                             }
                         }
-
-                        if (maCrossConfirmedIdxL !== null) {
-                            isMaCrossLong = true;
-
-                            // 校验【仅限首次穿越】：追溯前 N 根 K 线，要求 EMA10 在金叉前未处于 EMA40 上方
-                            let wasBelow = true;
-                            const checkBackLimit = Math.max(0, checkIdx - 8);
-                            for (let b = checkIdx - 2; b >= checkBackLimit; b--) {
-                                const b10 = getEmaVal(ema10, b, 10);
-                                const b40 = getEmaVal(ema40, b, 40);
-                                if (b10 !== null && b40 !== null && b10 > b40) {
-                                    wasBelow = false;
-                                    break;
-                                }
-                            }
-                            isFirstMaCrossLong = wasBelow;
-                        }
+                        isFirstMaCross10x30Long = wasBelow;
                     }
                 }
 
-                // 1. 死叉 (Short): 当根 K 线 (checkIdx) 必须完成 EMA10 向下死叉穿越 EMA40
-                const c40S = prevE10 >= prevE40 && e10 < e40;
-                if (c40S) {
-                    // 2. 追溯在过去 N 根 K 线内 (checkIdx - maLookbackLimit 到 checkIdx)，EMA10 是否顺次完成对 EMA20 与 EMA30 的死叉穿越
-                    let cross20IdxS: number | null = null;
-                    let cross30IdxS: number | null = null;
-                    const searchMinIdxS = Math.max(minHistoryNeeded, checkIdx - maLookbackLimit);
-
-                    for (let b = checkIdx; b >= searchMinIdxS; b--) {
-                        const bE10 = getEmaVal(ema10, b, 10);
-                        const pbE10 = getEmaVal(ema10, b - 1, 10);
-                        if (bE10 === null || pbE10 === null) continue;
-
-                        if (cross20IdxS === null) {
-                            const bE20 = getEmaVal(ema20, b, 20);
-                            const pbE20 = getEmaVal(ema20, b - 1, 20);
-                            if (bE20 !== null && pbE20 !== null && pbE10 >= pbE20 && bE10 < bE20) {
-                                cross20IdxS = b;
-                            }
+                const c30S = (prevE10 >= prevE30 && e10 < e30) || (prevE10 > prevE30 && e10 <= e30);
+                if (c30S) {
+                    const crossCloseS = closes[checkIdx];
+                    maCrossBarCloseS = crossCloseS;
+                    const maxForwardS = Math.min(idx - 1, checkIdx + retentionThreshold);
+                    for (let f = checkIdx; f <= maxForwardS; f++) {
+                        const fE10 = getEmaVal(ema10, f, 10);
+                        const fE30 = getEmaVal(ema30, f, 30);
+                        if (fE10 === null || fE30 === null) break;
+                        if (f > checkIdx && fE10 >= fE30) break;
+                        const alignMainS = validateFinalSignalCandleAlignment({
+                            direction: 'SHORT',
+                            open: opens[f],
+                            close: closes[f],
+                            initialSignalClose: crossCloseS,
+                            requireDisplacementFromInitial: f > checkIdx,
+                        });
+                        if (alignMainS.passed) {
+                            maCrossConfirmedIdx10x30S = f;
+                            break;
                         }
-
-                        if (cross30IdxS === null) {
-                            const bE30 = getEmaVal(ema30, b, 30);
-                            const pbE30 = getEmaVal(ema30, b - 1, 30);
-                            if (bE30 !== null && pbE30 !== null && pbE10 >= pbE30 && bE10 < pbE30) {
-                                cross30IdxS = b;
-                            }
-                        }
-
-                        if (cross20IdxS !== null && cross30IdxS !== null) break;
                     }
-
-                    // 必须在过去 N 根 K 线内完成对 EMA20、EMA30 与 EMA40 的死叉穿越 (cross20 <= checkIdx 且 cross30 <= checkIdx)
-                    if (cross20IdxS !== null && cross30IdxS !== null && cross20IdxS <= checkIdx && cross30IdxS <= checkIdx) {
-                        // 🔒【严格同向阴线收盘 + EMA10 立于三线最外侧确认铁律】：
-                        // 不强制要求 EMA20 < EMA30 < EMA40 排好队，但要求 EMA10 严格处于 EMA20/30/40 三线之下，且收出已收盘阴线 (Close < Open)！
-                        const maxForwardS = Math.min(idx - 1, checkIdx + retentionThreshold);
-                        for (let f = checkIdx; f <= maxForwardS; f++) {
-                            const fE10 = getEmaVal(ema10, f, 10);
-                            const fE20 = getEmaVal(ema20, f, 20);
-                            const fE30 = getEmaVal(ema30, f, 30);
-                            const fE40 = getEmaVal(ema40, f, 40);
-                            if (fE10 === null || fE20 === null || fE30 === null || fE40 === null) break;
-                            // 若等待期间 EMA10 升破任一均线破坏空头站位，立即终止本轮等待
-                            if (fE10 >= fE20 || fE10 >= fE30 || fE10 >= fE40) break;
-                            if (closes[f] < opens[f]) {
-                                maCrossConfirmedIdxS = f;
+                    if (maCrossConfirmedIdx10x30S !== null) {
+                        isMaCross10x30Short = true;
+                        let wasAbove = true;
+                        const checkBackLimit = Math.max(0, checkIdx - 8);
+                        for (let b = checkIdx - 2; b >= checkBackLimit; b--) {
+                            const b10 = getEmaVal(ema10, b, 10);
+                            const b30 = getEmaVal(ema30, b, 30);
+                            if (b10 !== null && b30 !== null && b10 < b30) {
+                                wasAbove = false;
                                 break;
                             }
                         }
-
-                        if (maCrossConfirmedIdxS !== null) {
-                            isMaCrossShort = true;
-
-                            // 校验【仅限首次穿越】：追溯前 N 根 K 线，要求 EMA10 在死叉前未处于 EMA40 下方
-                            let wasAbove = true;
-                            const checkBackLimit = Math.max(0, checkIdx - 8);
-                            for (let b = checkIdx - 2; b >= checkBackLimit; b--) {
-                                const b10 = getEmaVal(ema10, b, 10);
-                                const b40 = getEmaVal(ema40, b, 40);
-                                if (b10 !== null && b40 !== null && b10 < b40) {
-                                    wasAbove = false;
-                                    break;
-                                }
-                            }
-                            isFirstMaCrossShort = wasAbove;
-                        }
+                        isFirstMaCross10x30Short = wasAbove;
                     }
                 }
             }
 
+            if (enableSingleK4EmaEntry) {
+                // 严格判定“同一根已收盘 K 线同时穿越 EMA10/20/30/40”（可与 EMA10×EMA30 同时独立开启）
+                if (checkStrictCandleCross4Ema(checkIdx, 'LONG')) {
+                    isMaCross4CandleLong = true;
+                    maCrossConfirmedIdx4CandleL = checkIdx;
+                    let isFreshL = true;
+                    if (prevE10 !== null && prevE20 !== null && prevE30 !== null && prevE40 !== null) {
+                        const prevMax4 = Math.max(prevE10, prevE20, prevE30, prevE40);
+                        if (closes[checkIdx - 1] > prevMax4) isFreshL = false;
+                    }
+                    if (isFreshL) {
+                        const checkBackLimit = Math.max(1, checkIdx - 8);
+                        for (let b = checkIdx - 1; b >= checkBackLimit; b--) {
+                            if (checkStrictCandleCross4Ema(b, 'LONG')) {
+                                isFreshL = false;
+                                break;
+                            }
+                        }
+                    }
+                    isFirstMaCross4CandleLong = isFreshL;
+                }
+
+                if (checkStrictCandleCross4Ema(checkIdx, 'SHORT')) {
+                    isMaCross4CandleShort = true;
+                    maCrossConfirmedIdx4CandleS = checkIdx;
+                    let isFreshS = true;
+                    if (prevE10 !== null && prevE20 !== null && prevE30 !== null && prevE40 !== null) {
+                        const prevMin4 = Math.min(prevE10, prevE20, prevE30, prevE40);
+                        if (closes[checkIdx - 1] < prevMin4) isFreshS = false;
+                    }
+                    if (isFreshS) {
+                        const checkBackLimit = Math.max(1, checkIdx - 8);
+                        for (let b = checkIdx - 1; b >= checkBackLimit; b--) {
+                            if (checkStrictCandleCross4Ema(b, 'SHORT')) {
+                                isFreshS = false;
+                                break;
+                            }
+                        }
+                    }
+                    isFirstMaCross4CandleShort = isFreshS;
+                }
+            }
+
+            const isMaCrossLong = isMaCross10x30Long || isMaCross4CandleLong;
+            const isMaCrossShort = isMaCross10x30Short || isMaCross4CandleShort;
+            const isFirstMaCrossLong = isFirstMaCross10x30Long || isFirstMaCross4CandleLong;
+            const isFirstMaCrossShort = isFirstMaCross10x30Short || isFirstMaCross4CandleShort;
+            const maCrossConfirmedIdxL = maCrossConfirmedIdx10x30L ?? maCrossConfirmedIdx4CandleL;
+            const maCrossConfirmedIdxS = maCrossConfirmedIdx10x30S ?? maCrossConfirmedIdx4CandleS;
+
             // 锁定做多与做空的目标确认K线索引 (当开启【均线穿越】时，优先定位为穿越时或穿越后第一根同向确立K线)
             let targetIdxL = checkIdx;
-            if (reqMa && isMaCrossLong && maCrossConfirmedIdxL !== null) {
+            if (reqMaEffectiveEntry && isMaCrossLong && maCrossConfirmedIdxL !== null) {
                 targetIdxL = maCrossConfirmedIdxL;
-            } else if (config.requireAlignment && !config.requireCrossing && !reqMa) {
+            } else if (config.requireAlignment && !config.requireCrossing && !reqMaEffectiveEntry) {
                 targetIdxL = divConfirmedIdxL;
-            } else if (divergenceValidL && !(isCrossing && closes[checkIdx] > opens[checkIdx]) && !reqMa) {
+            } else if (divergenceValidL && !(isCrossing && closes[checkIdx] > opens[checkIdx]) && !reqMaEffectiveEntry) {
                 targetIdxL = divConfirmedIdxL;
             } else {
                 targetIdxL = checkIdx;
@@ -947,12 +1117,20 @@ export function analyzeList2Crossing(
             const strictOkL = !strictFiltering || (ampValidL && volValidL && bodyValidL);
             const strictOkS = !strictFiltering || (ampValidS && volValidS && bodyValidS);
 
-            // 各条件独立有效性计算
-            const crossingValidL = isCrossing && !conflictL && strictOkL && directionGuardL && crossingIsBullish;
-            const crossingValidS = isCrossing && !conflictS && strictOkS && directionGuardS && crossingIsBearish;
+            const maCrossValid10x30L = isMaCross10x30Long && (!reqFirstMaOnly || isFirstMaCross10x30Long) && !conflictL && strictOkL && directionGuardL && (maCrossConfirmedIdx10x30L !== null);
+            const maCrossValid4CandleL = isMaCross4CandleLong && (!reqFirstMaOnly || isFirstMaCross4CandleLong) && !conflictL && strictOkL && (maCrossConfirmedIdx4CandleL !== null);
+            const maCrossValidL = maCrossValid10x30L || maCrossValid4CandleL;
 
-            const maCrossValidL = isMaCrossLong && (!reqFirstMaOnly || isFirstMaCrossLong) && !conflictL && strictOkL && directionGuardL && (maCrossConfirmedIdxL !== null);
-            const maCrossValidS = isMaCrossShort && (!reqFirstMaOnly || isFirstMaCrossShort) && !conflictS && strictOkS && directionGuardS && (maCrossConfirmedIdxS !== null);
+            const maCrossValid10x30S = isMaCross10x30Short && (!reqFirstMaOnly || isFirstMaCross10x30Short) && !conflictS && strictOkS && directionGuardS && (maCrossConfirmedIdx10x30S !== null);
+            const maCrossValid4CandleS = isMaCross4CandleShort && (!reqFirstMaOnly || isFirstMaCross4CandleShort) && !conflictS && strictOkS && (maCrossConfirmedIdx4CandleS !== null);
+            const maCrossValidS = maCrossValid10x30S || maCrossValid4CandleS;
+
+            const isMa4CandleOnlyHitL = maCrossValid4CandleL && !maCrossValid10x30L;
+            const isMa4CandleOnlyHitS = maCrossValid4CandleS && !maCrossValid10x30S;
+
+            // 各条件独立有效性计算（单根 K 线收盘同时穿越 4 根 EMA 自身已具备方向确认，不额外被 EMA10>20/30 阻断）
+            const crossingValidL = isCandleCrossLong && !conflictL && strictOkL;
+            const crossingValidS = isCandleCrossShort && !conflictS && strictOkS;
 
             const divergenceStrictValidL = divergenceValidL && strictOkL;
             const divergenceStrictValidS = divergenceValidS && strictOkS && isAlignedShort;
@@ -973,8 +1151,8 @@ export function analyzeList2Crossing(
             if (logicMode === 'WAIT') {
                 const waitBars = Math.max(1, config.waitDivergenceBars ?? 5);
 
-                const hasCrossL = (reqCandle && isCrossing) || (reqMa && isMaCrossLong);
-                const hasCrossS = (reqCandle && isCrossing) || (reqMa && isMaCrossShort);
+                const hasCrossL = (reqCandle && isCandleCrossLong) || (reqMa && isMaCrossLong);
+                const hasCrossS = (reqCandle && isCandleCrossShort) || (reqMa && isMaCrossShort);
 
                 // 做多：当前发生穿越且已收盘收阳，向后等待发散
                 if (hasCrossL && crossingIsBullish && !conflictL && strictOkL && directionGuardL) {
@@ -998,7 +1176,14 @@ export function analyzeList2Crossing(
                                 (fE30 === null || fE20 > fE30) &&
                                 (fE40 === null || (fE30 !== null && fE30 > fE40));
 
-                            if (isBulldiv && closes[fIdx] > opens[fIdx] && (idx - fIdx > 0)) {
+                            const waitAlignL = validateFinalSignalCandleAlignment({
+                                direction: 'LONG',
+                                open: opens[fIdx],
+                                close: closes[fIdx],
+                                initialSignalClose: closes[checkIdx],
+                                requireDisplacementFromInitial: fIdx > checkIdx,
+                            });
+                            if (isBulldiv && waitAlignL.passed && (idx - fIdx > 0)) {
                                 const fRangeL = highs[fIdx] - lows[fIdx];
                                 const fBodyRatioL = fRangeL > 0 ? (closes[fIdx] - opens[fIdx]) / fRangeL * 100 : 0;
                                 if (strictFiltering && fBodyRatioL < minBodyRatio) {
@@ -1059,7 +1244,14 @@ export function analyzeList2Crossing(
                                 (fE30 === null || fE20 < fE30) &&
                                 (fE40 === null || (fE30 !== null && fE30 < fE40));
 
-                            if (isBearDiv && closes[fIdx] < opens[fIdx] && (idx - fIdx > 0)) {
+                            const waitAlignS = validateFinalSignalCandleAlignment({
+                                direction: 'SHORT',
+                                open: opens[fIdx],
+                                close: closes[fIdx],
+                                initialSignalClose: closes[checkIdx],
+                                requireDisplacementFromInitial: fIdx > checkIdx,
+                            });
+                            if (isBearDiv && waitAlignS.passed && (idx - fIdx > 0)) {
                                 const fRangeS = highs[fIdx] - lows[fIdx];
                                 const fBodyRatioS = fRangeS > 0 ? (opens[fIdx] - closes[fIdx]) / fRangeS * 100 : 0;
                                 if (strictFiltering && fBodyRatioS < minBodyRatio) {
@@ -1100,10 +1292,14 @@ export function analyzeList2Crossing(
             } else if (logicMode === 'OR') {
                 let matchL = false;
                 let matchS = false;
-                if (reqCandle) { matchL = matchL || crossingValidL; matchS = matchS || crossingValidS; }
-                if (reqMa) { matchL = matchL || maCrossValidL; matchS = matchS || maCrossValidS; }
+                // 由独立 9 宫格+折叠等待区接管的分支由下方专属模块评估，此处保留传统主循环分支（均线发散等）
+                if (reqCandle && !isCandleRangeStandaloneFlow) { matchL = matchL || crossingValidL; matchS = matchS || crossingValidS; }
+                if (reqMaEffectiveEntry && !isEma4CandleStandaloneFlow && enableSingleK4EmaEntry && !enableEma10x30Entry) {
+                    matchL = matchL || maCrossValid4CandleL;
+                    matchS = matchS || maCrossValid4CandleS;
+                }
                 if (reqAlign) { matchL = matchL || divergenceStrictValidL; matchS = matchS || divergenceStrictValidS; }
-                if (!reqCandle && !reqMa && !reqAlign) {
+                if (!reqCandle && !reqMaEffectiveEntry && !reqAlign) {
                     matchL = strictOkL && !conflictL && isAlignedLong && crossingIsBullish;
                     matchS = strictOkS && !conflictS && isAlignedShort && crossingIsBearish;
                 }
@@ -1115,9 +1311,13 @@ export function analyzeList2Crossing(
                 let matchS = true;
                 let countActive = 0;
                 if (reqCandle) { matchL = matchL && crossingValidL; matchS = matchS && crossingValidS; countActive++; }
-                if (reqMa) { matchL = matchL && maCrossValidL; matchS = matchS && maCrossValidS; countActive++; }
+                if (reqMaEffectiveEntry) { matchL = matchL && maCrossValidL; matchS = matchS && maCrossValidS; countActive++; }
                 if (reqAlign) { matchL = matchL && divergenceStrictValidL; matchS = matchS && divergenceStrictValidS; countActive++; }
-                if (countActive === 0) {
+                if ((isCandleRangeStandaloneFlow || (isEma4CandleStandaloneFlow && !enableEma10x30Entry)) && !reqAlign && !(reqCandle && reqMaEffectiveEntry)) {
+                    // 单项独立模式（未勾选均线发散且非多条件AND）统一交由下方专属 9 宫格+折叠等待区评估
+                    matchL = false;
+                    matchS = false;
+                } else if (countActive === 0) {
                     matchL = strictOkL && !conflictL && isAlignedLong && crossingIsBullish;
                     matchS = strictOkS && !conflictS && isAlignedShort && crossingIsBearish;
                 }
@@ -1125,15 +1325,28 @@ export function analyzeList2Crossing(
                 patternMatchedS = matchS;
             }
 
-            // (折叠等待区已完全收口至下方 enableEma30PreWait 专属区块，带 isPreWaitEma30: true 标记隔离，绝不混入正式主池)
+            // (折叠等待区已完全收口至下方专属区块，带 isPreWaitEma30: true 标记隔离，绝不混入正式主池)
 
-            // 🔒 [USER MANDATORY RULE] 做多与做空方向守卫：若要求均线发散必须严格满足四线发散，否则必须满足同向守卫
-            patternMatchedL = patternMatchedL && (reqAlign ? isAlignedLong : directionGuardL);
-            patternMatchedS = patternMatchedS && (reqAlign ? isAlignedShort : directionGuardS);
+            // 🔒 [USER MANDATORY RULE] 做多与做空方向守卫：若要求均线发散必须严格满足四线发散，否则单K穿4线由收盘穿4线确认，其余满足同向守卫
+            const isFourEmaCandleHitL = (reqCandle && crossingValidL) || (reqMaEffectiveEntry && maCrossValid4CandleL);
+            const isFourEmaCandleHitS = (reqCandle && crossingValidS) || (reqMaEffectiveEntry && maCrossValid4CandleS);
+            const alignOkOrOverrideL = reqAlign
+                ? (logicMode === 'OR' ? (isAlignedLong || isFourEmaCandleHitL || (reqMaEffectiveEntry && maCrossValidL)) : isAlignedLong)
+                : (isFourEmaCandleHitL || directionGuardL);
+            const alignOkOrOverrideS = reqAlign
+                ? (logicMode === 'OR' ? (isAlignedShort || isFourEmaCandleHitS || (reqMaEffectiveEntry && maCrossValidS)) : isAlignedShort)
+                : (isFourEmaCandleHitS || directionGuardS);
+            patternMatchedL = patternMatchedL && alignOkOrOverrideL;
+            patternMatchedS = patternMatchedS && alignOkOrOverrideS;
 
             // 🔒 [USER MANDATORY RULE] 若开启“发散回溯穿越”开关，所有信号必须严格经过方向性穿越校验过滤
-            if (enableDivergenceCrossCheck && config.requireAlignment) {
+            if (enableDivergenceCrossCheck && config.requireAlignment && logicMode !== 'OR') {
                 patternMatchedL = patternMatchedL && crossedAllL;
+                patternMatchedS = patternMatchedS && crossedAllS;
+            } else if (enableDivergenceCrossCheck && config.requireAlignment && logicMode === 'OR' && !isFourEmaCandleHitL && !(reqMaEffectiveEntry && maCrossValidL)) {
+                patternMatchedL = patternMatchedL && crossedAllL;
+            }
+            if (enableDivergenceCrossCheck && config.requireAlignment && logicMode === 'OR' && !isFourEmaCandleHitS && !(reqMaEffectiveEntry && maCrossValidS)) {
                 patternMatchedS = patternMatchedS && crossedAllS;
             }
 
@@ -1172,18 +1385,34 @@ export function analyzeList2Crossing(
                 }
             }
 
-            const needStrictAlignL = reqAlign ? (logicMode !== 'OR' || !(reqMa && maCrossValidL)) : (!reqCandle && !reqMa);
-            // 判定是否为纯“K线穿越”命中（未要求均线穿越/发散，或在 OR 模式下由 K 线穿越独立触发且当前尚未满足均线穿越/发散）
-            const isPureCandleCrossL = reqCandle && crossingValidL && (
-                (!reqMa && !reqAlign) ||
-                (logicMode === 'OR' && !(reqMa && maCrossValidL) && !(reqAlign && divergenceStrictValidL))
-            );
+            const needStrictAlignL = reqAlign ? (logicMode !== 'OR' || !(reqMaEffectiveEntry && maCrossValidL)) : (!reqCandle && !reqMaEffectiveEntry);
+            // 判定是否为纯“K线穿越 / 单K穿4线”命中（不强制当根 EMA10 已站上 EMA20/30/40）
+            const isPureCandleCrossL =
+                (reqCandle && crossingValidL && ((!reqMaEffectiveEntry && !reqAlign) || (logicMode === 'OR' && !(reqMaEffectiveEntry && maCrossValid10x30L) && !(reqAlign && divergenceStrictValidL)))) ||
+                (reqMaEffectiveEntry && isMa4CandleOnlyHitL && (!reqAlign || (logicMode === 'OR' && !divergenceStrictValidL)));
+            const originIdxL =
+                reqMaEffectiveEntry && isMaCrossLong && maCrossConfirmedIdxL !== null
+                    ? checkIdx
+                    : divergenceValidL && targetIdxL === divConfirmedIdxL && !isWaitPendingL
+                        ? divOriginIdxL
+                        : checkIdx;
+            const initialSignalCloseL =
+                reqMaEffectiveEntry && isMaCrossLong && maCrossConfirmedIdxL !== null
+                    ? (maCrossBarCloseL ?? closes[checkIdx])
+                    : divergenceValidL && targetIdxL === divConfirmedIdxL && !isWaitPendingL
+                        ? (divInitialCloseL ?? closes[divOriginIdxL])
+                        : closes[checkIdx];
+            const triggerBarTimeL = getCandleCloseTime(originIdxL, timestamps, tf);
+
             if (isValidL) {
                 if (!isWaitPendingL) {
-                    // 🔒 [USER MANDATORY RULE - 均线穿越与发散解耦防线]：
-                    // 1. 仅对“均线穿越 / 均线发散”要求确认K线的 EMA10 严格立于 EMA20/30/40 三线最外侧；纯“K线穿越”不强制要求当根K线 EMA10 已经跃居最外侧；
-                    // 2. 仅当要求【均线发散】时，额外强制 EMA20 > EMA30 > EMA40 顺序发散；
-                    // 3. 存续期防破位仅校验已收盘K线 (targetIdxL + 1 .. idx - 1)，避免当前未收盘K线 (idx) 盘中瞬时插针误杀已确立信号！
+                    const finalAlignL = validateFinalSignalCandleAlignment({
+                        direction: 'LONG',
+                        open: opens[targetIdxL],
+                        close: closes[targetIdxL],
+                        initialSignalClose: initialSignalCloseL,
+                        requireDisplacementFromInitial: targetIdxL > originIdxL,
+                    });
                     const targetE10L = getEmaVal(ema10, targetIdxL, 10);
                     const targetE20L = getEmaVal(ema20, targetIdxL, 20);
                     const targetE30L = getEmaVal(ema30, targetIdxL, 30);
@@ -1193,7 +1422,7 @@ export function analyzeList2Crossing(
                         (targetE10L !== null && targetE20L !== null && targetE30L !== null && targetE40L !== null &&
                         targetE10L > targetE20L && targetE10L > targetE30L && targetE10L > targetE40L);
                     const isSeqAlignL = isPureCandleCrossL || !needStrictAlignL || (targetE20L !== null && targetE30L !== null && targetE40L !== null && targetE20L > targetE30L && targetE30L > targetE40L);
-                    if (!isOutermostL || !isSeqAlignL || !(closes[targetIdxL] > opens[targetIdxL])) {
+                    if (!isOutermostL || !isSeqAlignL || !finalAlignL.passed) {
                         isValidL = false;
                     }
                 }
@@ -1211,20 +1440,50 @@ export function analyzeList2Crossing(
                             break;
                         }
                     }
+                } else if (isValidL && isPureCandleCrossL) {
+                    for (let f = targetIdxL + 1; f <= idx - 1; f++) {
+                        const fE10 = getEmaVal(ema10, f, 10);
+                        const fE20 = getEmaVal(ema20, f, 20);
+                        const fE30 = getEmaVal(ema30, f, 30);
+                        const fE40 = getEmaVal(ema40, f, 40);
+                        if (fE10 !== null && fE20 !== null && fE30 !== null && fE40 !== null) {
+                            const oppCross = reqCandle ? checkRangeCandleCross4Ema(f, 'SHORT') : checkStrictCandleCross4Ema(f, 'SHORT');
+                            if (closes[f] < Math.min(fE10, fE20, fE30, fE40) || oppCross) {
+                                isValidL = false;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
-            const needStrictAlignS = reqAlign ? (logicMode !== 'OR' || !(reqMa && maCrossValidS)) : (!reqCandle && !reqMa);
-            const isPureCandleCrossS = reqCandle && crossingValidS && (
-                (!reqMa && !reqAlign) ||
-                (logicMode === 'OR' && !(reqMa && maCrossValidS) && !(reqAlign && divergenceStrictValidS))
-            );
+            const needStrictAlignS = reqAlign ? (logicMode !== 'OR' || !(reqMaEffectiveEntry && maCrossValidS)) : (!reqCandle && !reqMaEffectiveEntry);
+            const isPureCandleCrossS =
+                (reqCandle && crossingValidS && ((!reqMaEffectiveEntry && !reqAlign) || (logicMode === 'OR' && !(reqMaEffectiveEntry && maCrossValid10x30S) && !(reqAlign && divergenceStrictValidS)))) ||
+                (reqMaEffectiveEntry && isMa4CandleOnlyHitS && (!reqAlign || (logicMode === 'OR' && !divergenceStrictValidS)));
+            const originIdxS =
+                reqMa && isMaCrossShort && maCrossConfirmedIdxS !== null
+                    ? checkIdx
+                    : divergenceValidS && targetIdxS === divConfirmedIdxS && !isWaitPendingS
+                        ? divOriginIdxS
+                        : checkIdx;
+            const initialSignalCloseS =
+                reqMa && isMaCrossShort && maCrossConfirmedIdxS !== null
+                    ? (maCrossBarCloseS ?? closes[checkIdx])
+                    : divergenceValidS && targetIdxS === divConfirmedIdxS && !isWaitPendingS
+                        ? (divInitialCloseS ?? closes[divOriginIdxS])
+                        : closes[checkIdx];
+            const triggerBarTimeS = getCandleCloseTime(originIdxS, timestamps, tf);
+
             if (isValidS) {
                 if (!isWaitPendingS) {
-                    // 🔒 [USER MANDATORY RULE - 均线穿越与发散解耦防线]：
-                    // 1. 仅对“均线穿越 / 均线发散”要求确认K线的 EMA10 严格立于 EMA20/30/40 三线最外侧；纯“K线穿越”不强制要求当根K线 EMA10 已经跃居最外侧；
-                    // 2. 仅当要求【均线发散】时，额外强制 EMA20 < EMA30 < EMA40 顺序发散；
-                    // 3. 存续期防破位仅校验已收盘K线 (targetIdxS + 1 .. idx - 1)，避免当前未收盘K线 (idx) 盘中瞬时插针误杀已确立信号！
+                    const finalAlignS = validateFinalSignalCandleAlignment({
+                        direction: 'SHORT',
+                        open: opens[targetIdxS],
+                        close: closes[targetIdxS],
+                        initialSignalClose: initialSignalCloseS,
+                        requireDisplacementFromInitial: targetIdxS > originIdxS,
+                    });
                     const targetE10S = getEmaVal(ema10, targetIdxS, 10);
                     const targetE20S = getEmaVal(ema20, targetIdxS, 20);
                     const targetE30S = getEmaVal(ema30, targetIdxS, 30);
@@ -1234,7 +1493,7 @@ export function analyzeList2Crossing(
                         (targetE10S !== null && targetE20S !== null && targetE30S !== null && targetE40S !== null &&
                         targetE10S < targetE20S && targetE10S < targetE30S && targetE10S < targetE40S);
                     const isSeqAlignS = isPureCandleCrossS || !needStrictAlignS || (targetE20S !== null && targetE30S !== null && targetE40S !== null && targetE20S < targetE30S && targetE30S < targetE40S);
-                    if (!isOutermostS || !isSeqAlignS || !(closes[targetIdxS] < opens[targetIdxS])) {
+                    if (!isOutermostS || !isSeqAlignS || !finalAlignS.passed) {
                         isValidS = false;
                     }
                 }
@@ -1250,6 +1509,20 @@ export function analyzeList2Crossing(
                         ) {
                             isValidS = false;
                             break;
+                        }
+                    }
+                } else if (isValidS && isPureCandleCrossS) {
+                    for (let f = targetIdxS + 1; f <= idx - 1; f++) {
+                        const fE10 = getEmaVal(ema10, f, 10);
+                        const fE20 = getEmaVal(ema20, f, 20);
+                        const fE30 = getEmaVal(ema30, f, 30);
+                        const fE40 = getEmaVal(ema40, f, 40);
+                        if (fE10 !== null && fE20 !== null && fE30 !== null && fE40 !== null) {
+                            const oppCross = reqCandle ? checkRangeCandleCross4Ema(f, 'LONG') : checkStrictCandleCross4Ema(f, 'LONG');
+                            if (closes[f] > Math.max(fE10, fE20, fE30, fE40) || oppCross) {
+                                isValidS = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1280,6 +1553,14 @@ export function analyzeList2Crossing(
                     const targetAlignedLong = (tE10L !== null && tE20L !== null && tE30L !== null && tE40L !== null)
                         ? (tE10L > tE20L && tE20L > tE30L && tE30L > tE40L)
                         : isAlignedLong;
+                    const sourcesL: TriggerSourceType[] = [];
+                    if (reqMaEffectiveEntry && maCrossValidL) sourcesL.push('ema_cross');
+                    if (reqCandle && crossingValidL) sourcesL.push('candle_range');
+                    if (reqAlign && !isWaitPendingL && targetAlignedLong) sourcesL.push('ema_divergence');
+                    else if (!reqCandle && !reqMaEffectiveEntry && !reqAlign && targetAlignedLong) sourcesL.push('ema_divergence');
+                    const crossTypeL = (reqMaEffectiveEntry && maCrossValidL)
+                        ? (maCrossValid10x30L ? 'ema10_30' : 'ema4_candle')
+                        : ((reqCandle && crossingValidL) ? 'candle_range' : undefined);
                     longSignals.push({ 
                         lag: signalLagL, 
                         direction: 'LONG', 
@@ -1287,8 +1568,8 @@ export function analyzeList2Crossing(
                         time: signalTimeL, 
                         bodyRatio: finalBodyRatioL, 
                         isAligned: targetAlignedLong,
-                        isCandleCrossed: isCrossing,
-                        isMaCrossed: isMaCrossLong,
+                        isCandleCrossed: reqCandle ? crossingValidL : false,
+                        isMaCrossed: reqMaEffectiveEntry ? maCrossValidL : false,
                         isFirstMaCross: isFirstMaCrossLong,
                         ampValid: finalAmpValidL,
                         volValid: volValidL,
@@ -1303,6 +1584,11 @@ export function analyzeList2Crossing(
                         waitTotalBars: waitTotalL,
                         isPriorReverseFound: isPriorReverseFoundL,
                         priorReverseType: priorReverseTypeL,
+                        initialSignalClose: initialSignalCloseL,
+                        crossBarClose: maCrossBarCloseL ?? initialSignalCloseL,
+                        triggerBarTime: triggerBarTimeL,
+                        crossType: crossTypeL,
+                        triggerSources: normalizeTriggerSources(sourcesL),
                         kHigh: highs[targetIdxL],
                         kLow: lows[targetIdxL],
                         kClose: closes[targetIdxL],
@@ -1336,6 +1622,14 @@ export function analyzeList2Crossing(
                     const targetAlignedShort = (tE10S !== null && tE20S !== null && tE30S !== null && tE40S !== null)
                         ? (tE10S < tE20S && tE20S < tE30S && tE30S < tE40S)
                         : isAlignedShort;
+                    const sourcesS: TriggerSourceType[] = [];
+                    if (reqMaEffectiveEntry && maCrossValidS) sourcesS.push('ema_cross');
+                    if (reqCandle && crossingValidS) sourcesS.push('candle_range');
+                    if (reqAlign && !isWaitPendingS && targetAlignedShort) sourcesS.push('ema_divergence');
+                    else if (!reqCandle && !reqMaEffectiveEntry && !reqAlign && targetAlignedShort) sourcesS.push('ema_divergence');
+                    const crossTypeS = (reqMaEffectiveEntry && maCrossValidS)
+                        ? (maCrossValid10x30S ? 'ema10_30' : 'ema4_candle')
+                        : ((reqCandle && crossingValidS) ? 'candle_range' : undefined);
                     shortSignals.push({ 
                         lag: signalLagS, 
                         direction: 'SHORT', 
@@ -1343,8 +1637,8 @@ export function analyzeList2Crossing(
                         time: signalTimeS, 
                         bodyRatio: finalBodyRatioS, 
                         isAligned: targetAlignedShort,
-                        isCandleCrossed: isCrossing,
-                        isMaCrossed: isMaCrossShort,
+                        isCandleCrossed: reqCandle ? crossingValidS : false,
+                        isMaCrossed: reqMaEffectiveEntry ? maCrossValidS : false,
                         isFirstMaCross: isFirstMaCrossShort,
                         ampValid: finalAmpValidS,
                         volValid: volValidS,
@@ -1359,6 +1653,11 @@ export function analyzeList2Crossing(
                         waitTotalBars: waitTotalS,
                         isPriorReverseFound: isPriorReverseFoundS,
                         priorReverseType: priorReverseTypeS,
+                        initialSignalClose: initialSignalCloseS,
+                        crossBarClose: maCrossBarCloseS ?? initialSignalCloseS,
+                        triggerBarTime: triggerBarTimeS,
+                        crossType: crossTypeS,
+                        triggerSources: normalizeTriggerSources(sourcesS),
                         kHigh: highs[targetIdxS],
                         kLow: lows[targetIdxS],
                         kClose: closes[targetIdxS],
@@ -1370,6 +1669,56 @@ export function analyzeList2Crossing(
     }
 
     const results: List2GroupedResult[] = [];
+    const upsertList2Result = (targetResults: List2GroupedResult[], candRes: List2GroupedResult) => {
+        const candSources = resolveTriggerSourcesFromGroupedResult(candRes);
+        const candWithSources: List2GroupedResult = {
+            ...candRes,
+            triggerSources: candSources,
+        };
+        const existingFormalIdx = targetResults.findIndex(
+            (r) => r.direction === candWithSources.direction && !r.isPreWaitEma30 && !r.isWaitDivergencePending
+        );
+        if (!candWithSources.isPreWaitEma30 && !candWithSources.isWaitDivergencePending) {
+            if (existingFormalIdx >= 0) {
+                const existing = targetResults[existingFormalIdx];
+                targetResults[existingFormalIdx] = {
+                    ...existing,
+                    initialSignalClose: existing.initialSignalClose ?? candWithSources.initialSignalClose,
+                    crossBarClose: existing.crossBarClose ?? candWithSources.crossBarClose,
+                    triggerBarTime: existing.triggerBarTime ?? candWithSources.triggerBarTime,
+                    isCandleCrossed: existing.isCandleCrossed || candWithSources.isCandleCrossed,
+                    isMaCrossed: existing.isMaCrossed || candWithSources.isMaCrossed,
+                    isFirstMaCross: existing.isFirstMaCross || candWithSources.isFirstMaCross,
+                    isAligned: existing.isAligned || candWithSources.isAligned,
+                    isAntAccumulation: existing.isAntAccumulation || candWithSources.isAntAccumulation,
+                    triggerSources: mergeTriggerSources(existing.triggerSources, candSources),
+                };
+                return;
+            }
+            for (let ri = targetResults.length - 1; ri >= 0; ri--) {
+                if (targetResults[ri].direction === candWithSources.direction && targetResults[ri].isPreWaitEma30) {
+                    targetResults.splice(ri, 1);
+                }
+            }
+            targetResults.push(candWithSources);
+            return;
+        }
+        if (existingFormalIdx >= 0) {
+            return;
+        }
+        const existingWaitIdx = targetResults.findIndex((r) => r.direction === candWithSources.direction);
+        if (existingWaitIdx >= 0) {
+            const existingWait = targetResults[existingWaitIdx];
+            targetResults[existingWaitIdx] = {
+                ...existingWait,
+                isCandleCrossed: existingWait.isCandleCrossed || candWithSources.isCandleCrossed,
+                isMaCrossed: existingWait.isMaCrossed || candWithSources.isMaCrossed,
+                triggerSources: mergeTriggerSources(existingWait.triggerSources, candSources),
+            };
+            return;
+        }
+        targetResults.push(candWithSources);
+    };
 
     // 4. Construct Result Array and Filter by Trigger Mode
     
@@ -1391,6 +1740,9 @@ export function analyzeList2Crossing(
         isWaitDivergencePending?: boolean;
         waitElapsedBars?: number;
         waitTotalBars?: number;
+        initialSignalClose?: number;
+        crossBarClose?: number;
+        triggerBarTime?: number;
         kHigh: number;
         kLow: number;
         kClose: number;
@@ -1465,11 +1817,12 @@ export function analyzeList2Crossing(
                     ? [signalMember.time]
                     : cluster.map(s => s.time);
 
+                const mainSourcesL = resolveTriggerSourcesFromGroupedResult(signalMember as any);
                 results.push({
                     tf,
                     lag: signalMember.lag, 
                     crossingCount: cluster.length,
-                    isSqueeze: !reqCandleGlobal && !reqMaGlobal && !reqAlignGlobal, 
+                    isSqueeze: !reqCandleGlobal && !reqMaEffectiveEntry && !reqAlignGlobal, 
                     squeezeVal: signalMember.amp,
                     direction: 'LONG',
                     crossingLags: reportLags,
@@ -1492,6 +1845,11 @@ export function analyzeList2Crossing(
                     waitTotalBars: signalMember.waitTotalBars,
                     isPriorReverseFound: signalMember.isPriorReverseFound,
                     priorReverseType: signalMember.priorReverseType,
+                    initialSignalClose: signalMember.initialSignalClose,
+                    crossBarClose: signalMember.crossBarClose,
+                    triggerBarTime: signalMember.triggerBarTime,
+                    crossType: signalMember.crossType ?? (signalMember.isMaCrossed ? (enableEma10x30Entry ? 'ema10_30' : 'ema4_candle') : undefined),
+                    triggerSources: mainSourcesL,
                     kOpen: signalMember.kOpen,
                     kClose: signalMember.kClose,
                     kHigh: signalMember.kHigh,
@@ -1503,7 +1861,7 @@ export function analyzeList2Crossing(
     }
 
     if (shortClusters.length > 0) {
-        const isAlignmentModeS = (reqAlignGlobal && !reqCandleGlobal && !reqMaGlobal) || (!reqCandleGlobal && !reqMaGlobal && !reqAlignGlobal);
+        const isAlignmentModeS = (reqAlignGlobal && !reqCandleGlobal && !reqMaEffectiveEntry) || (!reqCandleGlobal && !reqMaEffectiveEntry && !reqAlignGlobal);
         const validClusters = shortClusters.filter(cluster => {
             const latestMember = cluster[0];
             const isWithinRetention = latestMember.lag <= retentionThreshold;
@@ -1541,11 +1899,12 @@ export function analyzeList2Crossing(
                     ? [signalMember.time]
                     : cluster.map(s => s.time);
 
+                const mainSourcesS = resolveTriggerSourcesFromGroupedResult(signalMember as any);
                 results.push({
                     tf,
                     lag: signalMember.lag, 
                     crossingCount: cluster.length,
-                    isSqueeze: !reqCandleGlobal && !reqMaGlobal && !reqAlignGlobal, 
+                    isSqueeze: !reqCandleGlobal && !reqMaEffectiveEntry && !reqAlignGlobal, 
                     squeezeVal: signalMember.amp,
                     direction: 'SHORT',
                     crossingLags: reportLags,
@@ -1568,6 +1927,11 @@ export function analyzeList2Crossing(
                     waitTotalBars: signalMember.waitTotalBars,
                     isPriorReverseFound: signalMember.isPriorReverseFound,
                     priorReverseType: signalMember.priorReverseType,
+                    initialSignalClose: signalMember.initialSignalClose,
+                    crossBarClose: signalMember.crossBarClose,
+                    triggerBarTime: signalMember.triggerBarTime,
+                    crossType: signalMember.crossType ?? (signalMember.isMaCrossed ? (enableEma10x30Entry ? 'ema10_30' : 'ema4_candle') : undefined),
+                    triggerSources: mainSourcesS,
                     kOpen: signalMember.kOpen,
                     kClose: signalMember.kClose,
                     kHigh: signalMember.kHigh,
@@ -1575,6 +1939,971 @@ export function analyzeList2Crossing(
                     signalTime: signalMember.time
                 });
             }
+        }
+    }
+
+    // =========================================================================
+    // ⚡ [EMA10 穿 EMA30 快速发现 + 顺势阴阳/越过穿越收盘 + 复用折叠等待区 9 宫格延迟确认]
+    // 1. 以 EMA10 上穿/下穿 EMA30 作为触发基准，记录穿越对应 K 线收盘价 crossBarClose；
+    // 2. 当根及等待观察期内逐根检查：9 宫格（开启时）、顺势 K 线阴阳方向、顺向越过 crossBarClose；
+    // 3. 全部达标立即标为正式信号 K 线推入列表 3/4；未达标则进入折叠等待区 (crossType: 'ema10_30', isMaCrossed: true)；
+    // 4. 反向交叉或剩余 K 线归零超时，立即移出等待区清除。
+    // =========================================================================
+    const crossHoldBars = (config.crossHoldBars !== undefined && !Number.isNaN(config.crossHoldBars))
+        ? Math.max(1, Math.min(20, Math.round(config.crossHoldBars)))
+        : 4;
+    const logicModeGlobal = config.crossingDivergenceLogic || 'AND';
+    const isEma10x30StandaloneFlow = reqMaGlobal &&
+        enableEma10x30Entry &&
+        ((!reqCandleGlobal && !reqAlignGlobal) || logicModeGlobal === 'OR');
+
+    if (isEma10x30StandaloneFlow && closes.length >= 35) {
+        const eval10x30Direction = (dir: 'LONG' | 'SHORT'): List2GroupedResult | null => {
+
+            const curE10 = getEmaVal(ema10, idx, 10);
+            const curE20 = getEmaVal(ema20, idx, 20);
+            const curE30 = getEmaVal(ema30, idx, 30);
+            const curE40 = getEmaVal(ema40, idx, 40);
+            const curE80 = checkEma80Conflict ? getEmaVal(ema80, idx, 80) : null;
+
+            if (curE10 === null || curE30 === null) return null;
+            if (dir === 'LONG' && curE10 <= curE30) return null;
+            if (dir === 'SHORT' && curE10 >= curE30) return null;
+
+            if (checkEma80Conflict) {
+                const refMin = Math.min(curE10, curE30);
+                const refMax = Math.max(curE10, curE30);
+                if (dir === 'LONG' && (curE80 === null || curE80 >= refMin)) return null;
+                if (dir === 'SHORT' && (curE80 === null || curE80 <= refMax)) return null;
+            }
+
+            // 寻找最近一次未被反向破坏的 EMA10 x EMA30 交叉 K 线 (crossIdx)
+            const maxScanBack = crossHoldBars + retentionThreshold;
+            const minCrossSearchIdx = Math.max(minHistoryNeeded + 1, idx - maxScanBack);
+            let crossIdx: number | null = null;
+
+            for (let c = idx; c >= minCrossSearchIdx; c--) {
+                const cE10 = getEmaVal(ema10, c, 10);
+                const cE30 = getEmaVal(ema30, c, 30);
+                const pE10 = getEmaVal(ema10, c - 1, 10);
+                const pE30 = getEmaVal(ema30, c - 1, 30);
+                if (cE10 === null || cE30 === null || pE10 === null || pE30 === null) continue;
+
+                const isCross = dir === 'LONG'
+                    ? ((pE10 <= pE30 && cE10 > cE30) || (pE10 < pE30 && cE10 >= cE30))
+                    : ((pE10 >= pE30 && cE10 < cE30) || (pE10 > pE30 && cE10 <= cE30));
+
+                if (isCross) {
+                    crossIdx = c;
+                    break;
+                }
+            }
+
+            if (crossIdx === null) return null;
+
+            // 二次确认：从 crossIdx + 1 到 idx 期间 EMA10/EMA30 方向绝未破坏
+            for (let f = crossIdx + 1; f <= idx; f++) {
+                const fE10 = getEmaVal(ema10, f, 10);
+                const fE30 = getEmaVal(ema30, f, 30);
+                if (fE10 === null || fE30 === null) return null;
+                if (dir === 'LONG' && fE10 <= fE30) return null;
+                if (dir === 'SHORT' && fE10 >= fE30) return null;
+            }
+
+            // 仅限首次穿越校验
+            let isFirstCross = true;
+            const firstCheckStart = Math.max(0, crossIdx - 8);
+            for (let b = crossIdx - 2; b >= firstCheckStart; b--) {
+                const b10 = getEmaVal(ema10, b, 10);
+                const b30 = getEmaVal(ema30, b, 30);
+                if (b10 !== null && b30 !== null) {
+                    if (dir === 'LONG' && b10 > b30) {
+                        isFirstCross = false;
+                        break;
+                    }
+                    if (dir === 'SHORT' && b10 < b30) {
+                        isFirstCross = false;
+                        break;
+                    }
+                }
+            }
+            if (config.requireFirstMaCrossOnly && !isFirstCross) return null;
+
+            const crossBarClose = closes[crossIdx];
+            const initialSignalClose = crossBarClose;
+            if (!(initialSignalClose > 0)) return null;
+
+            const triggerBarTime = getCandleCloseTime(crossIdx, timestamps, tf);
+            const windowEnd = Math.min(idx, crossIdx + crossHoldBars - 1);
+            const winBars = Math.max(1, strictVolWindow);
+
+            let latestBlockReason: string | undefined = undefined;
+            let latestMetrics = {
+                ampPct: 0,
+                bodyPct: 0,
+                maxVolRatio: 0,
+                maxQuoteVol: 0,
+                isConsecutiveRising: false,
+                volValid: true,
+                ampOk: true,
+                bodyOk: true,
+            };
+
+            // 从 crossIdx 顺次向后逐根检查统一信号K线确认门禁（同向阴阳 + 相对初始信号收盘价位移）与 9 宫格：命中第一根即停
+            for (let k = crossIdx; k <= windowEnd; k++) {
+                const kRange = Math.max(0, highs[k] - lows[k]);
+                const ampPct = opens[k] > 0 ? (kRange / opens[k]) * 100 : 0;
+                const alignmentCheck = validateFinalSignalCandleAlignment({
+                    direction: dir,
+                    open: opens[k],
+                    close: closes[k],
+                    initialSignalClose,
+                    requireDisplacementFromInitial: k > crossIdx,
+                });
+                const dirOk = alignmentCheck.directionAligned;
+                const beyondCrossCloseOk = alignmentCheck.displacementAligned;
+                const bodyRaw = dir === 'LONG' ? (closes[k] - opens[k]) : (opens[k] - closes[k]);
+                const bodyPct = kRange > 0 ? (Math.max(0, bodyRaw) / kRange) * 100 : 0;
+
+                const winStart = Math.max(0, k - winBars + 1);
+                const baseVolStart = Math.max(0, winStart - 20);
+                const baseVolSlice = volumes.slice(baseVolStart, winStart);
+                const avgBaseVol = baseVolSlice.length > 0
+                    ? baseVolSlice.reduce((a, b) => a + b, 0) / baseVolSlice.length
+                    : (volumes[winStart] || 1);
+
+                let maxVolRatio = 0;
+                let maxQuoteVol = 0;
+                for (let w = winStart; w <= k; w++) {
+                    const cVol = volumes[w] || 0;
+                    const cQuote = (closes[w] || 0) * cVol;
+                    const r = avgBaseVol > 0 ? cVol / avgBaseVol : 0;
+                    if (r > maxVolRatio) maxVolRatio = r;
+                    if (cQuote > maxQuoteVol) maxQuoteVol = cQuote;
+                }
+
+                const isSingleExplosion = maxVolRatio >= Math.max(0.1, volMultiplier);
+                let isConsecutiveRising = false;
+                if (enableConsecutiveVolRise) {
+                    const checkVolStart = Math.max(consecutiveVolBars - 1, winStart);
+                    for (let w = checkVolStart; w <= k; w++) {
+                        let isStepOk = true;
+                        for (let step = 0; step < consecutiveVolBars - 1; step++) {
+                            const curBar = w - step;
+                            const prevBar = curBar - 1;
+                            const curV = volumes[curBar] || 0;
+                            const prevV = volumes[prevBar] || 0;
+                            if (!(curV > prevV * 1.02 && curV >= avgBaseVol * 1.2 && prevV >= avgBaseVol * 0.9)) {
+                                isStepOk = false;
+                                break;
+                            }
+                        }
+                        if (isStepOk) {
+                            isConsecutiveRising = true;
+                            break;
+                        }
+                    }
+                }
+                const isVolIgnited = isSingleExplosion || isConsecutiveRising;
+                const volValid = isVolIgnited && (strictMinQuoteVolume <= 0 || maxQuoteVol >= strictMinQuoteVolume);
+
+                const kE10 = getEmaVal(ema10, k, 10) ?? undefined;
+                const kE20 = getEmaVal(ema20, k, 20) ?? undefined;
+
+                const strictEval = evaluateStrictRules({
+                    symbol,
+                    timeframe: tf,
+                    direction: dir,
+                    config,
+                    scanConfig,
+                    ampPct,
+                    bodyPct,
+                    volValid: isVolIgnited,
+                    maxVolRatio,
+                    maxQuoteVol,
+                    isConsecutiveRising,
+                    closePrice: closes[k],
+                    ema10: kE10,
+                    ema20: kE20,
+                });
+
+                const ampCheck = strictEval.checks.find((c) => c.key === 'ampMin')?.passed !== false &&
+                    strictEval.checks.find((c) => c.key === 'ampMax')?.passed !== false;
+                const bodyCheck = strictEval.checks.find((c) => c.key === 'body')?.passed !== false;
+
+                if (k === idx || k === windowEnd) {
+                    latestMetrics = {
+                        ampPct,
+                        bodyPct,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        volValid,
+                        ampOk: ampCheck,
+                        bodyOk: bodyCheck,
+                    };
+                    const reasonParts: string[] = [];
+                    if (!dirOk) {
+                        reasonParts.push(dir === 'LONG' ? '待阳线确认' : '待阴线确认');
+                    }
+                    if (!beyondCrossCloseOk) {
+                        reasonParts.push(dir === 'LONG' ? '待收高于穿越收' : '待收低于穿越收');
+                    }
+                    if (strictFiltering && !strictEval.passed) {
+                        const strictReason = formatStrictBlockReason(strictEval.checks);
+                        reasonParts.push(strictReason || '待9宫格达标');
+                    }
+                    latestBlockReason = reasonParts.join(' · ') || undefined;
+                }
+
+                const strictOk = !strictFiltering || strictEval.passed;
+                const barPassed = dirOk && beyondCrossCloseOk && strictOk;
+                if (barPassed) {
+                    const sigLag = idx - k;
+                    if (sigLag > retentionThreshold) {
+                        return null;
+                    }
+                    // 若是交叉当根超出初始回溯但处于有效观察期内仍允许进入；若早已脱离波段回溯则跳过
+                    if (idx - crossIdx > Math.max(crossHoldBars - 1, scanLookbackLimit) && sigLag > scanLookbackLimit) {
+                        return null;
+                    }
+
+                    if (enableSignalDeviationFilter) {
+                        const sigRange = Math.max(0, highs[k] - lows[k]);
+                        if (dir === 'LONG') {
+                            const maxAllowed = highs[k] + sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice > maxAllowed) return null;
+                        } else {
+                            const minAllowed = lows[k] - sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice < minAllowed) return null;
+                        }
+                    }
+
+                    const sigTime = getCandleCloseTime(k, timestamps, tf);
+                    const isAlignedNow = curE20 !== null && curE40 !== null
+                        ? (dir === 'LONG'
+                            ? (curE10 > curE20 && curE20 > curE30 && curE30 > curE40)
+                            : (curE10 < curE20 && curE20 < curE30 && curE30 < curE40))
+                        : false;
+
+                    return {
+                        tf,
+                        lag: sigLag,
+                        crossingCount: 1,
+                        isSqueeze: false,
+                        squeezeVal: ampPct,
+                        direction: dir,
+                        crossingLags: [sigLag],
+                        crossingTimes: [sigTime],
+                        bodyRatio: bodyPct,
+                        ampValid: true,
+                        volValid: true,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        bodyValid: true,
+                        isAligned: isAlignedNow,
+                        isCandleCrossed: false,
+                        isMaCrossed: true,
+                        isFirstMaCross: isFirstCross,
+                        isPreWaitEma30: false,
+                        crossType: 'ema10_30',
+                        triggerSources: ['ema_cross'],
+                        initialSignalClose,
+                        crossBarClose,
+                        triggerBarTime,
+                        isClosed: true,
+                        isPendingGray: false,
+                        kOpen: opens[k],
+                        kClose: closes[k],
+                        kHigh: highs[k],
+                        kLow: lows[k],
+                        signalTime: sigTime,
+                    };
+                }
+            }
+
+            // 情况 B：尚未全部达标，检查剩余观察 K 线根数
+            const elapsedBars = idx - crossIdx;
+            const remainingBars = crossHoldBars - elapsedBars;
+            if (remainingBars > 0) {
+                return {
+                    tf,
+                    lag: elapsedBars,
+                    crossingCount: 1,
+                    isSqueeze: false,
+                    squeezeVal: latestMetrics.ampPct,
+                    direction: dir,
+                    crossingLags: [elapsedBars],
+                    crossingTimes: [triggerBarTime],
+                    bodyRatio: latestMetrics.bodyPct,
+                    ampValid: latestMetrics.ampOk,
+                    volValid: latestMetrics.volValid,
+                    maxVolRatio: latestMetrics.maxVolRatio,
+                    maxQuoteVol: latestMetrics.maxQuoteVol,
+                    isConsecutiveRising: latestMetrics.isConsecutiveRising,
+                    bodyValid: latestMetrics.bodyOk,
+                    isAligned: false,
+                    isCandleCrossed: false,
+                    isMaCrossed: true,
+                    isFirstMaCross: isFirstCross,
+                    isPreWaitEma30: true,
+                    crossType: 'ema10_30',
+                    triggerSources: ['ema_cross'],
+                    initialSignalClose,
+                    crossBarClose,
+                    remainingBars,
+                    blockReason: latestBlockReason || '待9宫格与顺势达标',
+                    triggerBarTime,
+                    preWaitElapsedBars: elapsedBars,
+                    preWaitTotalBars: crossHoldBars,
+                    isClosed: false,
+                    isPendingGray: false,
+                    kOpen: opens[idx],
+                    kClose: closes[idx],
+                    kHigh: highs[idx],
+                    kLow: lows[idx],
+                    signalTime: triggerBarTime,
+                };
+            }
+
+            return null;
+        };
+
+        const res10x30L = eval10x30Direction('LONG');
+        const res10x30S = eval10x30Direction('SHORT');
+        if (res10x30L) upsertList2Result(results, res10x30L);
+        if (res10x30S) upsertList2Result(results, res10x30S);
+    }
+
+    // =========================================================================
+    // ⚡ [单根 K 线收盘同时穿越 4 根 EMA10/20/30/40 + 复用折叠等待区 9 宫格延迟确认]
+    // 1. 严格判定同一根已收盘 K 线同时穿越 EMA10/20/30/40（做多：前收或本开/最低 < 四线且收盘 > 四线；做空反向）；
+    // 2. 当根达标 9 宫格（或关闭严格过滤）立即标为信号 K 线推入列表 3/4；
+    // 3. 未过 9 宫格则进入折叠等待区 (crossType: 'ema4_candle', remainingBars, blockReason)；
+    // 4. 在观察期内价格未反向跌破/升破四线且未出现反向穿越，逐根送入 9 宫格，达标即标为信号 K 线进列表 3/4；
+    // 5. 超时（remainingBars <= 0）或失效（收盘反向穿回四线/反向4线穿越），立即移出等待区销毁。
+    // =========================================================================
+    if (isEma4CandleStandaloneFlow && closes.length >= 41) {
+        const eval4EmaCandleCrossDirection = (dir: 'LONG' | 'SHORT'): List2GroupedResult | null => {
+
+            const curE10 = getEmaVal(ema10, idx, 10);
+            const curE20 = getEmaVal(ema20, idx, 20);
+            const curE30 = getEmaVal(ema30, idx, 30);
+            const curE40 = getEmaVal(ema40, idx, 40);
+            const curE80 = checkEma80Conflict ? getEmaVal(ema80, idx, 80) : null;
+            if (curE10 === null || curE20 === null || curE30 === null || curE40 === null) return null;
+
+            const curMinEma = Math.min(curE10, curE20, curE30, curE40);
+            const curMaxEma = Math.max(curE10, curE20, curE30, curE40);
+
+            if (checkEma80Conflict) {
+                if (dir === 'LONG' && (curE80 === null || curE80 >= curMinEma)) return null;
+                if (dir === 'SHORT' && (curE80 === null || curE80 <= curMaxEma)) return null;
+            }
+
+            // 仅扫描已收盘 K 线 (idx - 1 往前)，严格定位同一根收盘同时穿越 4 条 EMA 的起爆 K 线
+            const maxScanBack = crossHoldBars + retentionThreshold;
+            const minCrossSearchIdx = Math.max(minHistoryNeeded, idx - maxScanBack);
+            let crossIdx: number | null = null;
+
+            for (let c = idx - 1; c >= minCrossSearchIdx; c--) {
+                if (checkStrictCandleCross4Ema(c, dir)) {
+                    crossIdx = c;
+                    break;
+                }
+            }
+
+            if (crossIdx === null) return null;
+
+            // 首次穿越校验（仅在开启均线穿越 20/30/40 且开启“仅限首次穿越”时生效）
+            let isFirstCross = true;
+            const prevCrossE10 = getEmaVal(ema10, crossIdx - 1, 10);
+            const prevCrossE20 = getEmaVal(ema20, crossIdx - 1, 20);
+            const prevCrossE30 = getEmaVal(ema30, crossIdx - 1, 30);
+            const prevCrossE40 = getEmaVal(ema40, crossIdx - 1, 40);
+            if (prevCrossE10 !== null && prevCrossE20 !== null && prevCrossE30 !== null && prevCrossE40 !== null) {
+                if (dir === 'LONG' && closes[crossIdx - 1] > Math.max(prevCrossE10, prevCrossE20, prevCrossE30, prevCrossE40)) {
+                    isFirstCross = false;
+                }
+                if (dir === 'SHORT' && closes[crossIdx - 1] < Math.min(prevCrossE10, prevCrossE20, prevCrossE30, prevCrossE40)) {
+                    isFirstCross = false;
+                }
+            }
+            if (isFirstCross) {
+                const firstCheckStart = Math.max(1, crossIdx - 8);
+                for (let b = crossIdx - 1; b >= firstCheckStart; b--) {
+                    if (checkStrictCandleCross4Ema(b, dir)) {
+                        isFirstCross = false;
+                        break;
+                    }
+                }
+            }
+            if (reqMaGlobal && enableSingleK4EmaEntry && config.requireFirstMaCrossOnly && !isFirstCross) {
+                return null;
+            }
+
+            // 失效检查：从 crossIdx + 1 到最新已收盘 K 线 (idx - 1) 之间，若出现反向4线穿越或收盘完全退回四线另一侧，立即失效清除
+            const oppositeDir: 'LONG' | 'SHORT' = dir === 'LONG' ? 'SHORT' : 'LONG';
+            for (let f = crossIdx + 1; f <= idx - 1; f++) {
+                if (checkStrictCandleCross4Ema(f, oppositeDir)) return null;
+                const fE10 = getEmaVal(ema10, f, 10);
+                const fE20 = getEmaVal(ema20, f, 20);
+                const fE30 = getEmaVal(ema30, f, 30);
+                const fE40 = getEmaVal(ema40, f, 40);
+                if (fE10 === null || fE20 === null || fE30 === null || fE40 === null) return null;
+                const fMin = Math.min(fE10, fE20, fE30, fE40);
+                const fMax = Math.max(fE10, fE20, fE30, fE40);
+                if (dir === 'LONG' && closes[f] < fMin) return null;
+                if (dir === 'SHORT' && closes[f] > fMax) return null;
+            }
+
+            const initialSignalClose = closes[crossIdx];
+            if (!(initialSignalClose > 0)) return null;
+
+            const triggerBarTime = getCandleCloseTime(crossIdx, timestamps, tf);
+            const windowEnd = Math.min(idx, crossIdx + crossHoldBars - 1);
+            const winBars = Math.max(1, strictVolWindow);
+
+            let latestBlockReason: string | undefined = undefined;
+            let latestMetrics = {
+                ampPct: 0,
+                bodyPct: 0,
+                maxVolRatio: 0,
+                maxQuoteVol: 0,
+                isConsecutiveRising: false,
+                volValid: true,
+                ampOk: true,
+                bodyOk: true,
+            };
+
+            // 从 crossIdx 顺次向后逐根检查统一信号K线确认门禁与 9 宫格：命中第一根即停，确保同一波穿越只生成 1 根信号 K 线
+            for (let k = crossIdx; k <= windowEnd; k++) {
+                const kRange = Math.max(0, highs[k] - lows[k]);
+                const ampPct = opens[k] > 0 ? (kRange / opens[k]) * 100 : 0;
+                const alignmentCheck = validateFinalSignalCandleAlignment({
+                    direction: dir,
+                    open: opens[k],
+                    close: closes[k],
+                    initialSignalClose,
+                    requireDisplacementFromInitial: k > crossIdx,
+                });
+                const bodyRaw = dir === 'LONG' ? (closes[k] - opens[k]) : (opens[k] - closes[k]);
+                const bodyPct = kRange > 0 ? (Math.max(0, bodyRaw) / kRange) * 100 : 0;
+
+                const kE10 = getEmaVal(ema10, k, 10);
+                const kE20 = getEmaVal(ema20, k, 20);
+                const kE30 = getEmaVal(ema30, k, 30);
+                const kE40 = getEmaVal(ema40, k, 40);
+                const hasAll4 = kE10 !== null && kE20 !== null && kE30 !== null && kE40 !== null;
+                const kMaxEma = hasAll4 ? Math.max(kE10, kE20, kE30, kE40) : null;
+                const kMinEma = hasAll4 ? Math.min(kE10, kE20, kE30, kE40) : null;
+                const holdsAll4 = hasAll4 && (
+                    dir === 'LONG' ? closes[k] > (kMaxEma as number) : closes[k] < (kMinEma as number)
+                );
+
+                const winStart = Math.max(0, k - winBars + 1);
+                const baseVolStart = Math.max(0, winStart - 20);
+                const baseVolSlice = volumes.slice(baseVolStart, winStart);
+                const avgBaseVol = baseVolSlice.length > 0
+                    ? baseVolSlice.reduce((a, b) => a + b, 0) / baseVolSlice.length
+                    : (volumes[winStart] || 1);
+
+                let maxVolRatio = 0;
+                let maxQuoteVol = 0;
+                for (let w = winStart; w <= k; w++) {
+                    const cVol = volumes[w] || 0;
+                    const cQuote = (closes[w] || 0) * cVol;
+                    const r = avgBaseVol > 0 ? cVol / avgBaseVol : 0;
+                    if (r > maxVolRatio) maxVolRatio = r;
+                    if (cQuote > maxQuoteVol) maxQuoteVol = cQuote;
+                }
+
+                const isSingleExplosion = maxVolRatio >= Math.max(0.1, volMultiplier);
+                let isConsecutiveRising = false;
+                if (enableConsecutiveVolRise) {
+                    const checkVolStart = Math.max(consecutiveVolBars - 1, winStart);
+                    for (let w = checkVolStart; w <= k; w++) {
+                        let isStepOk = true;
+                        for (let step = 0; step < consecutiveVolBars - 1; step++) {
+                            const curBar = w - step;
+                            const prevBar = curBar - 1;
+                            const curV = volumes[curBar] || 0;
+                            const prevV = volumes[prevBar] || 0;
+                            if (!(curV > prevV * 1.02 && curV >= avgBaseVol * 1.2 && prevV >= avgBaseVol * 0.9)) {
+                                isStepOk = false;
+                                break;
+                            }
+                        }
+                        if (isStepOk) {
+                            isConsecutiveRising = true;
+                            break;
+                        }
+                    }
+                }
+                const isVolIgnited = isSingleExplosion || isConsecutiveRising;
+                const volValid = isVolIgnited && (strictMinQuoteVolume <= 0 || maxQuoteVol >= strictMinQuoteVolume);
+
+                const strictEval = evaluateStrictRules({
+                    symbol,
+                    timeframe: tf,
+                    direction: dir,
+                    config,
+                    scanConfig,
+                    ampPct,
+                    bodyPct,
+                    volValid: isVolIgnited,
+                    maxVolRatio,
+                    maxQuoteVol,
+                    isConsecutiveRising,
+                    closePrice: closes[k],
+                    ema10: kE10 ?? undefined,
+                    ema20: kE20 ?? undefined,
+                });
+
+                const ampCheck = strictEval.checks.find((c) => c.key === 'ampMin')?.passed !== false &&
+                    strictEval.checks.find((c) => c.key === 'ampMax')?.passed !== false;
+                const bodyCheck = strictEval.checks.find((c) => c.key === 'body')?.passed !== false;
+
+                if (k === idx || k === windowEnd) {
+                    latestMetrics = {
+                        ampPct,
+                        bodyPct,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        volValid,
+                        ampOk: ampCheck,
+                        bodyOk: bodyCheck,
+                    };
+                    const strictReason = strictFiltering ? formatStrictBlockReason(strictEval.checks) : undefined;
+                    const reasonParts: string[] = [];
+                    if (strictFiltering && !holdsAll4) {
+                        reasonParts.push(dir === 'LONG' ? '待站稳4线' : '待跌破4线');
+                    }
+                    if (!alignmentCheck.directionAligned) {
+                        reasonParts.push(dir === 'LONG' ? '待阳线确认' : '待阴线确认');
+                    }
+                    if (!alignmentCheck.displacementAligned) {
+                        reasonParts.push(dir === 'LONG' ? '待收高于初始信号收盘' : '待收低于初始信号收盘');
+                    }
+                    if (strictReason) {
+                        reasonParts.push(strictReason);
+                    }
+                    latestBlockReason = reasonParts.join(' · ') || (strictFiltering ? '待9宫格达标' : undefined);
+                }
+
+                const strictOk = !strictFiltering || (holdsAll4 && strictEval.passed);
+                const barPassed = alignmentCheck.passed && strictOk;
+                if (barPassed) {
+                    const sigLag = idx - k;
+                    if (sigLag > retentionThreshold) {
+                        return null;
+                    }
+                    if (idx - crossIdx > Math.max(crossHoldBars - 1, scanLookbackLimit) && sigLag > scanLookbackLimit) {
+                        return null;
+                    }
+
+                    if (enableSignalDeviationFilter) {
+                        const sigRange = Math.max(0, highs[k] - lows[k]);
+                        if (dir === 'LONG') {
+                            const maxAllowed = highs[k] + sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice > maxAllowed) return null;
+                        } else {
+                            const minAllowed = lows[k] - sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice < minAllowed) return null;
+                        }
+                    }
+
+                    const sigTime = getCandleCloseTime(k, timestamps, tf);
+                    const isAlignedNow = dir === 'LONG'
+                        ? (curE10 > curE20 && curE20 > curE30 && curE30 > curE40)
+                        : (curE10 < curE20 && curE20 < curE30 && curE30 < curE40);
+
+                    return {
+                        tf,
+                        lag: sigLag,
+                        crossingCount: 1,
+                        isSqueeze: false,
+                        squeezeVal: ampPct,
+                        direction: dir,
+                        crossingLags: [sigLag],
+                        crossingTimes: [sigTime],
+                        bodyRatio: bodyPct,
+                        ampValid: true,
+                        volValid: true,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        bodyValid: true,
+                        isAligned: isAlignedNow,
+                        isCandleCrossed: false,
+                        isMaCrossed: true,
+                        isFirstMaCross: isFirstCross,
+                        isPreWaitEma30: false,
+                        crossType: 'ema4_candle',
+                        triggerSources: ['ema_cross'],
+                        initialSignalClose,
+                        crossBarClose: initialSignalClose,
+                        triggerBarTime,
+                        isClosed: true,
+                        isPendingGray: false,
+                        kOpen: opens[k],
+                        kClose: closes[k],
+                        kHigh: highs[k],
+                        kLow: lows[k],
+                        signalTime: sigTime,
+                    };
+                }
+            }
+
+            // 未达 9 宫格或未达组合确认条件：若最新价已完全穿回四线另一侧则失效清除，否则在观察窗口内进入折叠等待区
+            if ((dir === 'LONG' && closes[idx] < curMinEma) || (dir === 'SHORT' && closes[idx] > curMaxEma)) {
+                return null;
+            }
+
+            const elapsedBars = idx - crossIdx;
+            const remainingBars = crossHoldBars - elapsedBars;
+            if (remainingBars > 0) {
+                return {
+                    tf,
+                    lag: elapsedBars,
+                    crossingCount: 1,
+                    isSqueeze: false,
+                    squeezeVal: latestMetrics.ampPct,
+                    direction: dir,
+                    crossingLags: [elapsedBars],
+                    crossingTimes: [triggerBarTime],
+                    bodyRatio: latestMetrics.bodyPct,
+                    ampValid: latestMetrics.ampOk,
+                    volValid: latestMetrics.volValid,
+                    maxVolRatio: latestMetrics.maxVolRatio,
+                    maxQuoteVol: latestMetrics.maxQuoteVol,
+                    isConsecutiveRising: latestMetrics.isConsecutiveRising,
+                    bodyValid: latestMetrics.bodyOk,
+                    isAligned: false,
+                    isCandleCrossed: false,
+                    isMaCrossed: true,
+                    isFirstMaCross: isFirstCross,
+                    isPreWaitEma30: true,
+                    crossType: 'ema4_candle',
+                    triggerSources: ['ema_cross'],
+                    initialSignalClose,
+                    crossBarClose: initialSignalClose,
+                    remainingBars,
+                    blockReason: latestBlockReason || '待9宫格与顺势达标',
+                    triggerBarTime,
+                    preWaitElapsedBars: elapsedBars,
+                    preWaitTotalBars: crossHoldBars,
+                    isClosed: false,
+                    isPendingGray: false,
+                    kOpen: opens[idx],
+                    kClose: closes[idx],
+                    kHigh: highs[idx],
+                    kLow: lows[idx],
+                    signalTime: triggerBarTime,
+                };
+            }
+
+            return null;
+        };
+
+        const res4EmaL = eval4EmaCandleCrossDirection('LONG');
+        const res4EmaS = eval4EmaCandleCrossDirection('SHORT');
+        if (res4EmaL) upsertList2Result(results, res4EmaL);
+        if (res4EmaS) upsertList2Result(results, res4EmaS);
+    }
+
+    // =========================================================================
+    // ⚡ [K线穿越准确定义：4 根均线全在 K 线 [low, high] 之间 + 9宫格 + 折叠等待区]
+    // 1. 已收盘 K 线满足 low <= min(EMA10..40) 且 max(EMA10..40) <= high（做多收阳 / 做空收阴）；
+    // 2. 当根即通过 9 宫格严格过滤（或关闭严格过滤），立即标为正式信号 K 线推入列表 3/4；
+    // 3. 未通过 9 宫格则进入「均线穿越信号折叠等待区」(crossType: 'candle_range')，显示卡点与剩余 K 线数；
+    // 4. 在 crossHoldBars 窗口内逐根送入 9 宫格，达标即标为正式信号 K 线进列表 3/4；超时或失效则清除。
+    // =========================================================================
+    if (isCandleRangeStandaloneFlow && closes.length >= 41) {
+        const evalCandleRangeCrossDirection = (dir: 'LONG' | 'SHORT'): List2GroupedResult | null => {
+
+            const curE10 = getEmaVal(ema10, idx, 10);
+            const curE20 = getEmaVal(ema20, idx, 20);
+            const curE30 = getEmaVal(ema30, idx, 30);
+            const curE40 = getEmaVal(ema40, idx, 40);
+            const curE80 = checkEma80Conflict ? getEmaVal(ema80, idx, 80) : null;
+            if (curE10 === null || curE20 === null || curE30 === null || curE40 === null) return null;
+
+            const curMinEma = Math.min(curE10, curE20, curE30, curE40);
+            const curMaxEma = Math.max(curE10, curE20, curE30, curE40);
+
+            if (checkEma80Conflict) {
+                if (dir === 'LONG' && (curE80 === null || curE80 >= curMinEma)) return null;
+                if (dir === 'SHORT' && (curE80 === null || curE80 <= curMaxEma)) return null;
+            }
+
+            const maxScanBack = crossHoldBars + retentionThreshold;
+            const minCrossSearchIdx = Math.max(minHistoryNeeded, idx - maxScanBack);
+            let crossIdx: number | null = null;
+
+            for (let c = idx - 1; c >= minCrossSearchIdx; c--) {
+                if (checkRangeCandleCross4Ema(c, dir)) {
+                    crossIdx = c;
+                    break;
+                }
+            }
+            if (crossIdx === null) return null;
+
+            // 失效检查：crossIdx 之后若有反向 K线穿越 或 后续已收盘K线收盘跌破四线最低(多)/升破四线最高(空)，立即失效清除
+            const oppositeDir: 'LONG' | 'SHORT' = dir === 'LONG' ? 'SHORT' : 'LONG';
+            for (let f = crossIdx + 1; f <= idx - 1; f++) {
+                if (checkRangeCandleCross4Ema(f, oppositeDir)) return null;
+                const fE10 = getEmaVal(ema10, f, 10);
+                const fE20 = getEmaVal(ema20, f, 20);
+                const fE30 = getEmaVal(ema30, f, 30);
+                const fE40 = getEmaVal(ema40, f, 40);
+                if (fE10 === null || fE20 === null || fE30 === null || fE40 === null) return null;
+                const fMin = Math.min(fE10, fE20, fE30, fE40);
+                const fMax = Math.max(fE10, fE20, fE30, fE40);
+                if (dir === 'LONG' && closes[f] < fMin) return null;
+                if (dir === 'SHORT' && closes[f] > fMax) return null;
+            }
+
+            const initialSignalClose = closes[crossIdx];
+            if (!(initialSignalClose > 0)) return null;
+
+            const triggerBarTime = getCandleCloseTime(crossIdx, timestamps, tf);
+            const windowEnd = Math.min(idx, crossIdx + crossHoldBars - 1);
+            const winBars = Math.max(1, strictVolWindow);
+
+            let latestBlockReason: string | undefined = undefined;
+            let latestMetrics = {
+                ampPct: 0,
+                bodyPct: 0,
+                maxVolRatio: 0,
+                maxQuoteVol: 0,
+                isConsecutiveRising: false,
+                volValid: true,
+                ampOk: true,
+                bodyOk: true,
+            };
+
+            for (let k = crossIdx; k <= windowEnd; k++) {
+                const kRange = Math.max(0, highs[k] - lows[k]);
+                const ampPct = opens[k] > 0 ? (kRange / opens[k]) * 100 : 0;
+                const alignmentCheck = validateFinalSignalCandleAlignment({
+                    direction: dir,
+                    open: opens[k],
+                    close: closes[k],
+                    initialSignalClose,
+                    requireDisplacementFromInitial: k > crossIdx,
+                });
+                const bodyRaw = dir === 'LONG' ? (closes[k] - opens[k]) : (opens[k] - closes[k]);
+                const bodyPct = kRange > 0 ? (Math.max(0, bodyRaw) / kRange) * 100 : 0;
+
+                const kE10 = getEmaVal(ema10, k, 10);
+                const kE20 = getEmaVal(ema20, k, 20);
+
+                const winStart = Math.max(0, k - winBars + 1);
+                const baseVolStart = Math.max(0, winStart - 20);
+                const baseVolSlice = volumes.slice(baseVolStart, winStart);
+                const avgBaseVol = baseVolSlice.length > 0
+                    ? baseVolSlice.reduce((a, b) => a + b, 0) / baseVolSlice.length
+                    : (volumes[winStart] || 1);
+
+                let maxVolRatio = 0;
+                let maxQuoteVol = 0;
+                for (let w = winStart; w <= k; w++) {
+                    const cVol = volumes[w] || 0;
+                    const cQuote = (closes[w] || 0) * cVol;
+                    const r = avgBaseVol > 0 ? cVol / avgBaseVol : 0;
+                    if (r > maxVolRatio) maxVolRatio = r;
+                    if (cQuote > maxQuoteVol) maxQuoteVol = cQuote;
+                }
+
+                const isSingleExplosion = maxVolRatio >= Math.max(0.1, volMultiplier);
+                let isConsecutiveRising = false;
+                if (enableConsecutiveVolRise) {
+                    const checkVolStart = Math.max(consecutiveVolBars - 1, winStart);
+                    for (let w = checkVolStart; w <= k; w++) {
+                        let isStepOk = true;
+                        for (let step = 0; step < consecutiveVolBars - 1; step++) {
+                            const curBar = w - step;
+                            const prevBar = curBar - 1;
+                            const curV = volumes[curBar] || 0;
+                            const prevV = volumes[prevBar] || 0;
+                            if (!(curV > prevV * 1.02 && curV >= avgBaseVol * 1.2 && prevV >= avgBaseVol * 0.9)) {
+                                isStepOk = false;
+                                break;
+                            }
+                        }
+                        if (isStepOk) {
+                            isConsecutiveRising = true;
+                            break;
+                        }
+                    }
+                }
+                const isVolIgnited = isSingleExplosion || isConsecutiveRising;
+                const volValid = isVolIgnited && (strictMinQuoteVolume <= 0 || maxQuoteVol >= strictMinQuoteVolume);
+
+                const strictEval = evaluateStrictRules({
+                    symbol,
+                    timeframe: tf,
+                    direction: dir,
+                    config,
+                    scanConfig,
+                    ampPct,
+                    bodyPct,
+                    volValid: isVolIgnited,
+                    maxVolRatio,
+                    maxQuoteVol,
+                    isConsecutiveRising,
+                    closePrice: closes[k],
+                    ema10: kE10 ?? undefined,
+                    ema20: kE20 ?? undefined,
+                });
+
+                const ampCheck = strictEval.checks.find((c) => c.key === 'ampMin')?.passed !== false &&
+                    strictEval.checks.find((c) => c.key === 'ampMax')?.passed !== false;
+                const bodyCheck = strictEval.checks.find((c) => c.key === 'body')?.passed !== false;
+
+                if (k === idx || k === windowEnd) {
+                    latestMetrics = {
+                        ampPct,
+                        bodyPct,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        volValid,
+                        ampOk: ampCheck,
+                        bodyOk: bodyCheck,
+                    };
+                    const strictReason = strictFiltering ? formatStrictBlockReason(strictEval.checks) : undefined;
+                    const reasonParts: string[] = [];
+                    if (!alignmentCheck.directionAligned) {
+                        reasonParts.push(dir === 'LONG' ? '待阳线确认' : '待阴线确认');
+                    }
+                    if (!alignmentCheck.displacementAligned) {
+                        reasonParts.push(dir === 'LONG' ? '待收高于初始信号收盘' : '待收低于初始信号收盘');
+                    }
+                    if (strictReason) {
+                        reasonParts.push(strictReason);
+                    }
+                    latestBlockReason = reasonParts.join(' · ') || (strictFiltering ? '待9宫格达标' : undefined);
+                }
+
+                const strictOk = !strictFiltering || strictEval.passed;
+                const barPassed = alignmentCheck.passed && strictOk;
+                if (barPassed) {
+                    const sigLag = idx - k;
+                    if (sigLag > retentionThreshold) return null;
+                    if (idx - crossIdx > Math.max(crossHoldBars - 1, scanLookbackLimit) && sigLag > scanLookbackLimit) {
+                        return null;
+                    }
+
+                    if (enableSignalDeviationFilter) {
+                        const sigRange = Math.max(0, highs[k] - lows[k]);
+                        if (dir === 'LONG') {
+                            const maxAllowed = highs[k] + sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice > maxAllowed) return null;
+                        } else {
+                            const minAllowed = lows[k] - sigRange * (maxSignalDeviationPercent / 100);
+                            if (currentPrice < minAllowed) return null;
+                        }
+                    }
+
+                    const sigTime = getCandleCloseTime(k, timestamps, tf);
+                    const isAlignedNow = dir === 'LONG'
+                        ? (curE10 > curE20 && curE20 > curE30 && curE30 > curE40)
+                        : (curE10 < curE20 && curE20 < curE30 && curE30 < curE40);
+
+                    return {
+                        tf,
+                        lag: sigLag,
+                        crossingCount: 1,
+                        isSqueeze: false,
+                        squeezeVal: ampPct,
+                        direction: dir,
+                        crossingLags: [sigLag],
+                        crossingTimes: [sigTime],
+                        bodyRatio: bodyPct,
+                        ampValid: true,
+                        volValid: true,
+                        maxVolRatio,
+                        maxQuoteVol,
+                        isConsecutiveRising,
+                        bodyValid: true,
+                        isAligned: isAlignedNow,
+                        isCandleCrossed: true,
+                        isMaCrossed: false,
+                        isPreWaitEma30: false,
+                        crossType: 'candle_range',
+                        triggerSources: ['candle_range'],
+                        initialSignalClose,
+                        crossBarClose: initialSignalClose,
+                        triggerBarTime,
+                        isClosed: true,
+                        isPendingGray: false,
+                        kOpen: opens[k],
+                        kClose: closes[k],
+                        kHigh: highs[k],
+                        kLow: lows[k],
+                        signalTime: sigTime,
+                    };
+                }
+            }
+
+            if ((dir === 'LONG' && closes[idx] < curMinEma) || (dir === 'SHORT' && closes[idx] > curMaxEma)) {
+                return null;
+            }
+
+            const elapsedBars = idx - crossIdx;
+            const remainingBars = crossHoldBars - elapsedBars;
+            if (remainingBars > 0) {
+                return {
+                    tf,
+                    lag: elapsedBars,
+                    crossingCount: 1,
+                    isSqueeze: false,
+                    squeezeVal: latestMetrics.ampPct,
+                    direction: dir,
+                    crossingLags: [elapsedBars],
+                    crossingTimes: [triggerBarTime],
+                    bodyRatio: latestMetrics.bodyPct,
+                    ampValid: latestMetrics.ampOk,
+                    volValid: latestMetrics.volValid,
+                    maxVolRatio: latestMetrics.maxVolRatio,
+                    maxQuoteVol: latestMetrics.maxQuoteVol,
+                    isConsecutiveRising: latestMetrics.isConsecutiveRising,
+                    bodyValid: latestMetrics.bodyOk,
+                    isAligned: false,
+                    isCandleCrossed: true,
+                    isMaCrossed: false,
+                    isPreWaitEma30: true,
+                    crossType: 'candle_range',
+                    triggerSources: ['candle_range'],
+                    initialSignalClose,
+                    crossBarClose: initialSignalClose,
+                    remainingBars,
+                    blockReason: latestBlockReason || '待9宫格与顺势达标',
+                    triggerBarTime,
+                    preWaitElapsedBars: elapsedBars,
+                    preWaitTotalBars: crossHoldBars,
+                    isClosed: false,
+                    isPendingGray: false,
+                    kOpen: opens[idx],
+                    kClose: closes[idx],
+                    kHigh: highs[idx],
+                    kLow: lows[idx],
+                    signalTime: triggerBarTime,
+                };
+            }
+
+            return null;
+        };
+
+        const resCandleL = evalCandleRangeCrossDirection('LONG');
+        const resCandleS = evalCandleRangeCrossDirection('SHORT');
+        for (const candRes of [resCandleL, resCandleS]) {
+            if (!candRes) continue;
+            upsertList2Result(results, candRes);
         }
     }
 
@@ -1590,7 +2919,7 @@ export function analyzeList2Crossing(
         ? Math.max(1, config.ema30PreWaitBars)
         : 5;
 
-    if (results.length === 0 && enableEma30PreWait && closes.length >= 40) {
+    if (results.length === 0 && enableEma30PreWait && closes.length >= 40 && !isEma10x30StandaloneFlow && !isEma4CandleStandaloneFlow && !isCandleRangeStandaloneFlow) {
         // 从当前K线往前追溯 EMA10 穿越 EMA30 / EMA40
         const maxCheckLag = Math.min(ema30PreWaitBars, closes.length - 35);
         const maLookbackLimitPreWait = (config.maCrossLookbackBars !== undefined && !Number.isNaN(config.maCrossLookbackBars))
@@ -1602,6 +2931,10 @@ export function analyzeList2Crossing(
         let foundPreWaitS = false;
         let preWaitLagL = 0;
         let preWaitLagS = 0;
+        let preWaitInitialIdxL = idx;
+        let preWaitInitialIdxS = idx;
+        let preWaitInitialCloseL: number | undefined = undefined;
+        let preWaitInitialCloseS: number | undefined = undefined;
 
         let foundPromotedL = false;
         let foundPromotedS = false;
@@ -1611,6 +2944,10 @@ export function analyzeList2Crossing(
         let promotedTimeS = 0;
         let confirmedIdxL = idx;
         let confirmedIdxS = idx;
+        let promotedInitialIdxL = idx;
+        let promotedInitialIdxS = idx;
+        let promotedInitialCloseL: number | undefined = undefined;
+        let promotedInitialCloseS: number | undefined = undefined;
         let promotedBodyRatioL = 100;
         let promotedBodyRatioS = 100;
         let promotedAmpL = 1;
@@ -1651,6 +2988,8 @@ export function analyzeList2Crossing(
                         if ((prevE10 <= prevE30 && pE10 > pE30) || (prevE10 < prevE30 && pE10 >= pE30)) {
                             foundPreWaitL = true;
                             preWaitLagL = pLag;
+                            preWaitInitialIdxL = cIdx;
+                            preWaitInitialCloseL = closes[cIdx];
                             break;
                         }
                     }
@@ -1703,7 +3042,9 @@ export function analyzeList2Crossing(
                             }
                             if (reqFirstMaOnlyPreWait && !wasBelowL) continue;
 
-                            // 3. 🔒【同向收盘确认铁律】：EMA10 站稳三线之上 + 已收盘阳线 (若要求均线发散则额外要求 20>30>40)
+                            // 3. 🔒【同向收盘 + 相对初始信号收盘价位移确认铁律】：EMA10 站稳三线之上 + 已收盘阳线且收高于初始信号K线收盘价
+                            const initialIdxL = cross30IdxL as number;
+                            const initialCloseL = closes[initialIdxL];
                             const searchEnd = idx - 1;
                             let foundBull = false;
                             let cTarget = cIdx;
@@ -1722,7 +3063,14 @@ export function analyzeList2Crossing(
                                     break;
                                 }
                                 const isSeqOk = !needStrictAlignPreWait || (fE20 > fE30 && fE30 > fE40);
-                                if (isSeqOk && closes[f] > opens[f]) {
+                                const alignPromL = validateFinalSignalCandleAlignment({
+                                    direction: 'LONG',
+                                    open: opens[f],
+                                    close: closes[f],
+                                    initialSignalClose: initialCloseL,
+                                    requireDisplacementFromInitial: f > initialIdxL,
+                                });
+                                if (isSeqOk && alignPromL.passed) {
                                     cTarget = f;
                                     foundBull = true;
                                     break;
@@ -1772,6 +3120,8 @@ export function analyzeList2Crossing(
                                     foundPromotedL = true;
                                     promotedLagL = Math.max(1, idx - cTarget);
                                     confirmedIdxL = cTarget;
+                                    promotedInitialIdxL = initialIdxL;
+                                    promotedInitialCloseL = initialCloseL;
                                     promotedTimeL = getCandleCloseTime(cTarget, timestamps, tf);
                                     promotedAmpL = cAmpL;
                                     promotedBodyRatioL = cBodyRatioL;
@@ -1779,9 +3129,11 @@ export function analyzeList2Crossing(
                                     break;
                                 }
                             } else if (!aborted) {
-                                // 穿越已发生但对应K线方向相反或尚未收出同向阳线：继续留在折叠等待区等待同向阳线收盘
+                                // 穿越已发生但对应K线方向相反/未越过初始收盘价或尚未收出同向阳线：继续留在折叠等待区等待确认
                                 foundPreWaitL = true;
-                                preWaitLagL = pLag;
+                                preWaitLagL = Math.max(1, idx - initialIdxL);
+                                preWaitInitialIdxL = initialIdxL;
+                                preWaitInitialCloseL = initialCloseL;
                                 break;
                             }
                         }
@@ -1805,6 +3157,8 @@ export function analyzeList2Crossing(
                         if ((prevE10 >= prevE30 && pE10 < pE30) || (prevE10 > prevE30 && pE10 <= pE30)) {
                             foundPreWaitS = true;
                             preWaitLagS = pLag;
+                            preWaitInitialIdxS = cIdx;
+                            preWaitInitialCloseS = closes[cIdx];
                             break;
                         }
                     }
@@ -1857,7 +3211,9 @@ export function analyzeList2Crossing(
                             }
                             if (reqFirstMaOnlyPreWait && !wasAboveS) continue;
 
-                            // 3. 🔒【同向收盘确认铁律】：EMA10 站稳三线之下 + 已收盘阴线 (若要求均线发散则额外要求 20<30<40)
+                            // 3. 🔒【同向收盘 + 相对初始信号收盘价位移确认铁律】：EMA10 站稳三线之下 + 已收盘阴线且收低于初始信号K线收盘价
+                            const initialIdxS = cross30IdxS as number;
+                            const initialCloseS = closes[initialIdxS];
                             const searchEnd = idx - 1;
                             let foundBear = false;
                             let cTarget = cIdx;
@@ -1876,7 +3232,14 @@ export function analyzeList2Crossing(
                                     break;
                                 }
                                 const isSeqOk = !needStrictAlignPreWait || (fE20 < fE30 && fE30 < fE40);
-                                if (isSeqOk && closes[f] < opens[f]) {
+                                const alignPromS = validateFinalSignalCandleAlignment({
+                                    direction: 'SHORT',
+                                    open: opens[f],
+                                    close: closes[f],
+                                    initialSignalClose: initialCloseS,
+                                    requireDisplacementFromInitial: f > initialIdxS,
+                                });
+                                if (isSeqOk && alignPromS.passed) {
                                     cTarget = f;
                                     foundBear = true;
                                     break;
@@ -1926,6 +3289,8 @@ export function analyzeList2Crossing(
                                     foundPromotedS = true;
                                     promotedLagS = Math.max(1, idx - cTarget);
                                     confirmedIdxS = cTarget;
+                                    promotedInitialIdxS = initialIdxS;
+                                    promotedInitialCloseS = initialCloseS;
                                     promotedTimeS = getCandleCloseTime(cTarget, timestamps, tf);
                                     promotedAmpS = cAmpS;
                                     promotedBodyRatioS = cBodyRatioS;
@@ -1933,9 +3298,11 @@ export function analyzeList2Crossing(
                                     break;
                                 }
                             } else if (!aborted) {
-                                // 穿越已发生但对应K线方向相反或尚未收出同向阴线：继续留在折叠等待区等待同向阴线收盘
+                                // 穿越已发生但对应K线方向相反/未越过初始收盘价或尚未收出同向阴线：继续留在折叠等待区等待确认
                                 foundPreWaitS = true;
-                                preWaitLagS = pLag;
+                                preWaitLagS = Math.max(1, idx - initialIdxS);
+                                preWaitInitialIdxS = initialIdxS;
+                                preWaitInitialCloseS = initialCloseS;
                                 break;
                             }
                         }
@@ -1946,6 +3313,7 @@ export function analyzeList2Crossing(
 
         // 优先推送已正式晋升的标准显示区信号 (isPreWaitEma30: false)
         if (foundPromotedL) {
+            const promotedAlignedL = curE10 !== null && curE20 !== null && curE30 !== null && curE40 !== null && curE10 > curE20 && curE20 > curE30 && curE30 > curE40;
             results.push({
                 tf,
                 lag: promotedLagL,
@@ -1959,11 +3327,16 @@ export function analyzeList2Crossing(
                 ampValid: true,
                 volValid: true,
                 bodyValid: true,
-                isAligned: (curE10 !== null && curE20 !== null && curE30 !== null && curE40 !== null && curE10 > curE20 && curE20 > curE30 && curE30 > curE40),
+                isAligned: promotedAlignedL,
                 isCandleCrossed: false,
                 isMaCrossed: true,
                 isFirstMaCross: promotedFirstMaCrossL,
                 isPreWaitEma30: false, // ⚡ 彻底解除折叠等待状态，正式晋升为列表2标准显示区！
+                crossType: 'ema10_30',
+                initialSignalClose: promotedInitialCloseL,
+                crossBarClose: promotedInitialCloseL,
+                triggerBarTime: getCandleCloseTime(promotedInitialIdxL, timestamps, tf),
+                triggerSources: normalizeTriggerSources(['ema_cross', promotedAlignedL && reqAlignGlobal ? 'ema_divergence' : undefined]),
                 isClosed: true,
                 kOpen: opens[confirmedIdxL],
                 kClose: closes[confirmedIdxL],
@@ -1972,6 +3345,7 @@ export function analyzeList2Crossing(
                 signalTime: promotedTimeL
             });
         } else if (foundPromotedS) {
+            const promotedAlignedS = curE10 !== null && curE20 !== null && curE30 !== null && curE40 !== null && curE10 < curE20 && curE20 < curE30 && curE30 < curE40;
             results.push({
                 tf,
                 lag: promotedLagS,
@@ -1985,11 +3359,16 @@ export function analyzeList2Crossing(
                 ampValid: true,
                 volValid: true,
                 bodyValid: true,
-                isAligned: (curE10 !== null && curE20 !== null && curE30 !== null && curE40 !== null && curE10 < curE20 && curE20 < curE30 && curE30 < curE40),
+                isAligned: promotedAlignedS,
                 isCandleCrossed: false,
                 isMaCrossed: true,
                 isFirstMaCross: promotedFirstMaCrossS,
                 isPreWaitEma30: false, // ⚡ 彻底解除折叠等待状态，正式晋升为列表2标准显示区！
+                crossType: 'ema10_30',
+                initialSignalClose: promotedInitialCloseS,
+                crossBarClose: promotedInitialCloseS,
+                triggerBarTime: getCandleCloseTime(promotedInitialIdxS, timestamps, tf),
+                triggerSources: normalizeTriggerSources(['ema_cross', promotedAlignedS && reqAlignGlobal ? 'ema_divergence' : undefined]),
                 isClosed: true,
                 kOpen: opens[confirmedIdxS],
                 kClose: closes[confirmedIdxS],
@@ -2000,6 +3379,7 @@ export function analyzeList2Crossing(
         } else if (foundPreWaitL) {
             const candleRangeL = Math.max(0, highs[idx] - lows[idx]);
             const ampL = opens[idx] > 0 ? (candleRangeL / opens[idx]) * 100 : 1;
+            const waitTriggerTimeL = getCandleCloseTime(preWaitInitialIdxL, timestamps, tf);
             results.push({
                 tf,
                 lag: preWaitLagL,
@@ -2008,13 +3388,19 @@ export function analyzeList2Crossing(
                 squeezeVal: ampL,
                 direction: 'LONG',
                 crossingLags: [preWaitLagL],
-                crossingTimes: [timestamps[idx - preWaitLagL] || timestamps[idx]],
+                crossingTimes: [waitTriggerTimeL],
                 bodyRatio: 100,
                 ampValid: true,
                 volValid: true,
                 bodyValid: true,
                 isAligned: false,
                 isPreWaitEma30: true,
+                crossType: 'ema10_30',
+                initialSignalClose: preWaitInitialCloseL,
+                crossBarClose: preWaitInitialCloseL,
+                triggerSources: ['ema_cross'],
+                remainingBars: Math.max(0, ema30PreWaitBars - preWaitLagL),
+                triggerBarTime: waitTriggerTimeL,
                 preWaitElapsedBars: preWaitLagL,
                 preWaitTotalBars: ema30PreWaitBars,
                 isClosed: false,
@@ -2022,11 +3408,12 @@ export function analyzeList2Crossing(
                 kClose: closes[idx],
                 kHigh: highs[idx],
                 kLow: lows[idx],
-                signalTime: timestamps[idx - preWaitLagL] || timestamps[idx]
+                signalTime: waitTriggerTimeL
             });
         } else if (foundPreWaitS) {
             const candleRangeS = Math.max(0, highs[idx] - lows[idx]);
             const ampS = opens[idx] > 0 ? (candleRangeS / opens[idx]) * 100 : 1;
+            const waitTriggerTimeS = getCandleCloseTime(preWaitInitialIdxS, timestamps, tf);
             results.push({
                 tf,
                 lag: preWaitLagS,
@@ -2035,13 +3422,19 @@ export function analyzeList2Crossing(
                 squeezeVal: ampS,
                 direction: 'SHORT',
                 crossingLags: [preWaitLagS],
-                crossingTimes: [timestamps[idx - preWaitLagS] || timestamps[idx]],
+                crossingTimes: [waitTriggerTimeS],
                 bodyRatio: 100,
                 ampValid: true,
                 volValid: true,
                 bodyValid: true,
                 isAligned: false,
                 isPreWaitEma30: true,
+                crossType: 'ema10_30',
+                initialSignalClose: preWaitInitialCloseS,
+                crossBarClose: preWaitInitialCloseS,
+                triggerSources: ['ema_cross'],
+                remainingBars: Math.max(0, ema30PreWaitBars - preWaitLagS),
+                triggerBarTime: waitTriggerTimeS,
                 preWaitElapsedBars: preWaitLagS,
                 preWaitTotalBars: ema30PreWaitBars,
                 isClosed: false,
@@ -2049,8 +3442,34 @@ export function analyzeList2Crossing(
                 kClose: closes[idx],
                 kHigh: highs[idx],
                 kLow: lows[idx],
-                signalTime: timestamps[idx - preWaitLagS] || timestamps[idx]
+                signalTime: waitTriggerTimeS
             });
+        }
+    }
+
+    // =========================================================================
+    // 🐜 [并列独立规则：蚂蚁建仓 (Ant Accumulation)]
+    // 与 K线穿越 / 均线穿越 / 均线发散 完全同步上游 K 线源；触发时跳过 9 宫格直达信号 K 线/列表3-4
+    // =========================================================================
+    if (reqAntEntry) {
+        const antResults = evaluateAntAccumulation({
+            symbol,
+            tf,
+            closes,
+            highs,
+            lows,
+            opens,
+            volumes,
+            timestamps,
+            config,
+            scanConfig,
+            maxNewLag,
+            quoteVolumes: klineExtras?.quoteVolumes,
+            takerBuyBaseVolumes: klineExtras?.takerBuyBaseVolumes,
+            takerBuyQuoteVolumes: klineExtras?.takerBuyQuoteVolumes,
+        });
+        for (const antSig of antResults) {
+            upsertList2Result(results, antSig);
         }
     }
 

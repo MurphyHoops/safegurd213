@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { Loader2, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
 import { normalizeSymbol } from '../services/symbolUtils';
 
 interface Props {

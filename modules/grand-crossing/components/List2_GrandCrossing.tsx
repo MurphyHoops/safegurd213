@@ -10,6 +10,8 @@ import { TimeframeDiagnosticRecord } from '../types';
 import { normalizeSymbol } from '../../../services/symbolUtils';
 import KlineChartModal from '../../../components/KlineChartModal';
 import { audioService } from '../../../services/audioService';
+import { TriggerSourceBadges } from '../../../components/TriggerSourceBadges';
+import { resolveTriggerSourcesFromGroupedResult, resolveTriggerSourcesFromItem } from '../../../services/triggerSourceUtils';
 
 interface Props {
     networkStatus?: 'healthy' | 'delayed' | 'disconnected';
@@ -93,6 +95,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
     };
 
     // --- 🖥️ LIST 2 AUTO K-LINE POPUP STATE & TIMER (5-Minute Inactivity Countdown) ---
+    type AutoPopupTriggerMode = 'on_cross' | 'on_all_filters_passed';
     const [enableAutoPopup, setEnableAutoPopup] = useState<boolean>(() => {
         if (config?.enableAutoPopup !== undefined) return config.enableAutoPopup;
         try {
@@ -102,49 +105,109 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
         }
     });
 
+    const [autoPopupMode, setAutoPopupMode] = useState<AutoPopupTriggerMode>(() => {
+        if (config?.autoPopupMode === 'on_all_filters_passed' || config?.autoPopupMode === 'on_cross') {
+            return config.autoPopupMode;
+        }
+        try {
+            return localStorage.getItem('SAVIOR_LIST2_AUTO_POPUP_MODE') === 'on_all_filters_passed'
+                ? 'on_all_filters_passed'
+                : 'on_cross';
+        } catch (e) {
+            return 'on_cross';
+        }
+    });
+
+    useEffect(() => {
+        if (config?.autoPopupMode === 'on_all_filters_passed' || config?.autoPopupMode === 'on_cross') {
+            setAutoPopupMode(config.autoPopupMode);
+        }
+    }, [config?.autoPopupMode]);
+
     const [autoPopupItem, setAutoPopupItem] = useState<ScannerItem | null>(null);
     const [popupTimeLeft, setPopupTimeLeft] = useState<number>(300); // 300 seconds = 5 minutes
     const seenSignalKeysRef = useRef<Set<string>>(new Set());
     const isFirstLoadRef = useRef<boolean>(true);
 
+    const isResultEligibleForPopup = (res: any, mode: AutoPopupTriggerMode): boolean => {
+        if (!res) return false;
+        if (mode === 'on_cross') return true;
+        // 'on_all_filters_passed'：必须通过列表2当前启用的所有过滤条件（非未收盘待定、非折叠等待、非等待发散、严格过滤达标）
+        if (res.isPendingGray || res.isPreWaitEma30 || res.isWaitDivergencePending) return false;
+        if (res.isAntAccumulation || res.crossType === 'ant_accumulation') return true;
+        if (config?.strictFiltering) {
+            if (res.ampValid === false || res.volValid === false || res.bodyValid === false) return false;
+        }
+        return true;
+    };
+
+    const isLegacyItemEligibleForPopup = (item: ScannerItem, mode: AutoPopupTriggerMode): boolean => {
+        if (mode === 'on_cross') return true;
+        return !item.isPreWaitEma30;
+    };
+
+    const seedExistingSignalsForMode = (list: ScannerItem[], mode: AutoPopupTriggerMode) => {
+        list.forEach(item => {
+            if (!item || !item.symbol) return;
+            const norm = normalizeSymbol(item.symbol);
+            if (item.groupedResults && item.groupedResults.length > 0) {
+                item.groupedResults.forEach(r => {
+                    if (r.direction && isResultEligibleForPopup(r, mode)) {
+                        const tf = r.tf || item.tf || '15m';
+                        seenSignalKeysRef.current.add(`${norm}-${tf}-${r.direction}:${mode}`);
+                    }
+                });
+            } else if (item.direction && isLegacyItemEligibleForPopup(item, mode)) {
+                const tf = item.tf || '15m';
+                seenSignalKeysRef.current.add(`${norm}-${tf}-${item.direction}:${mode}`);
+            } else if (isLegacyItemEligibleForPopup(item, mode)) {
+                seenSignalKeysRef.current.add(`${norm}:${mode}`);
+            }
+        });
+    };
+
     // Toggle switch handler
     const handleToggleAutoPopup = () => {
         const nextVal = !enableAutoPopup;
         setEnableAutoPopup(nextVal);
+        if (!nextVal) {
+            setAutoPopupItem(null);
+        }
         try {
             localStorage.setItem('SAVIOR_LIST2_AUTO_POPUP', String(nextVal));
         } catch (e) {}
         setConfig(prev => ({ ...prev, enableAutoPopup: nextVal }));
     };
 
-    // Track new coins/signals entering List 2 and pop up K-line according to viewMode (ALL | LONG | SHORT)
+    const handleSelectAutoPopupMode = (nextMode: AutoPopupTriggerMode) => {
+        setAutoPopupMode(nextMode);
+        try {
+            localStorage.setItem('SAVIOR_LIST2_AUTO_POPUP_MODE', nextMode);
+        } catch (e) {}
+        setConfig(prev => ({ ...prev, autoPopupMode: nextMode }));
+        // 切换模式时将当前已在榜并已符合新模式的信号标记为已见过，避免历史信号瞬间连弹
+        seedExistingSignalsForMode(allList2 || filteredList2 || [], nextMode);
+    };
+
+    // Track new coins/signals entering List 2 and pop up K-line according to autoPopupMode and viewMode (ALL | LONG | SHORT)
     useEffect(() => {
         const currentList = allList2 || filteredList2 || [];
         if (!currentList || currentList.length === 0) return;
 
-        // On initial mount, seed seenSignalKeysRef with existing signal keys so page refresh doesn't trigger mass popups
+        // On initial mount, seed seenSignalKeysRef with existing eligible signal keys so page refresh doesn't trigger mass popups
         if (isFirstLoadRef.current) {
-            currentList.forEach(item => {
-                if (item && item.symbol) {
-                    const norm = normalizeSymbol(item.symbol);
-                    if (item.groupedResults && item.groupedResults.length > 0) {
-                        item.groupedResults.forEach(r => {
-                            if (r.direction) {
-                                seenSignalKeysRef.current.add(`${norm}-${r.direction}`);
-                            }
-                        });
-                    } else if (item.direction) {
-                        seenSignalKeysRef.current.add(`${norm}-${item.direction}`);
-                    } else {
-                        seenSignalKeysRef.current.add(norm);
-                    }
-                }
-            });
+            seedExistingSignalsForMode(currentList, autoPopupMode);
             isFirstLoadRef.current = false;
             return;
         }
 
-        // Detect new signals appearing in List 2
+        // Prevent unbounded memory growth in long-running sessions
+        if (seenSignalKeysRef.current.size > 5000) {
+            const recent = Array.from(seenSignalKeysRef.current).slice(-2500);
+            seenSignalKeysRef.current = new Set(recent);
+        }
+
+        // Detect new eligible signals appearing in List 2
         for (const item of currentList) {
             if (!item || !item.symbol) continue;
             const norm = normalizeSymbol(item.symbol);
@@ -152,8 +215,11 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
 
             if (results.length > 0) {
                 for (const r of results) {
+                    if (!isResultEligibleForPopup(r, autoPopupMode)) continue;
+
                     const dir = r.direction || 'LONG';
-                    const signalKey = `${norm}-${dir}`;
+                    const tf = r.tf || item.tf || '15m';
+                    const signalKey = `${norm}-${tf}-${dir}:${autoPopupMode}`;
 
                     if (!seenSignalKeysRef.current.has(signalKey)) {
                         seenSignalKeysRef.current.add(signalKey);
@@ -163,25 +229,30 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         const isDirectionMatch = viewMode === 'ALL' || viewMode === dir;
 
                         if (enableAutoPopup && isDirectionMatch) {
-                            const matchingResults = results.filter(res => viewMode === 'ALL' || res.direction === dir);
+                            const matchingResults = results.filter(
+                                res => (viewMode === 'ALL' || res.direction === dir) && isResultEligibleForPopup(res, autoPopupMode)
+                            );
                             const popupItemToSet: ScannerItem = {
                                 ...item,
                                 direction: dir,
-                                groupedResults: matchingResults.length > 0 ? matchingResults : results
+                                tf,
+                                groupedResults: matchingResults.length > 0 ? matchingResults : [r]
                             };
                             setAutoPopupItem(popupItemToSet);
                             setPopupTimeLeft(300); // 300 seconds (5 minutes)
                             try {
-                                const dirText = dir === 'LONG' ? '向上发散(多)' : '向下发散(空)';
-                                audioService.speak(`列表2新币${dirText}自动弹窗: ${norm}`, true);
+                                const dirText = dir === 'LONG' ? '多头' : '空头';
+                                const modePrefix = autoPopupMode === 'on_all_filters_passed' ? '全过达标' : '均线穿越';
+                                audioService.speak(`列表2${modePrefix}${dirText}自动弹窗: ${norm}`, true);
                             } catch (e) {}
                             return;
                         }
                     }
                 }
-            } else {
+            } else if (isLegacyItemEligibleForPopup(item, autoPopupMode)) {
                 const dir = item.direction || 'LONG';
-                const signalKey = `${norm}-${dir}`;
+                const tf = item.tf || '15m';
+                const signalKey = `${norm}-${tf}-${dir}:${autoPopupMode}`;
                 if (!seenSignalKeysRef.current.has(signalKey)) {
                     seenSignalKeysRef.current.add(signalKey);
                     const isDirectionMatch = viewMode === 'ALL' || viewMode === dir;
@@ -189,15 +260,16 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         setAutoPopupItem(item);
                         setPopupTimeLeft(300);
                         try {
-                            const dirText = dir === 'LONG' ? '向上发散(多)' : '向下发散(空)';
-                            audioService.speak(`列表2新币${dirText}自动弹窗: ${norm}`, true);
+                            const dirText = dir === 'LONG' ? '多头' : '空头';
+                            const modePrefix = autoPopupMode === 'on_all_filters_passed' ? '全过达标' : '均线穿越';
+                            audioService.speak(`列表2${modePrefix}${dirText}自动弹窗: ${norm}`, true);
                         } catch (e) {}
                         return;
                     }
                 }
             }
         }
-    }, [filteredList2, allList2, enableAutoPopup, viewMode]);
+    }, [filteredList2, allList2, enableAutoPopup, autoPopupMode, config?.strictFiltering, viewMode]);
 
     // 5-minute countdown timer (Auto close after 300s of inactivity)
     useEffect(() => {
@@ -353,6 +425,24 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
         return { normalList: norm, holdingStandbyList: hold, preWaitList: preWait };
     }, [displayList, openPositionSymbols]);
 
+    // 阶段统计（正式已达标 vs 蓄势待命 vs 观察待定 vs 持仓避让）
+    const stageCounts = useMemo(() => {
+        let formal = 0;
+        let observe = 0;
+        normalList.forEach(item => {
+            const g = item.groupedResults || [];
+            const hasFormal = g.some(r => !r.isPreWaitEma30 && !r.isWaitDivergencePending && !r.isPendingGray);
+            if (hasFormal) formal++;
+            else observe++;
+        });
+        return {
+            formal,
+            preWait: preWaitList.length,
+            observe,
+            holding: holdingStandbyList.length
+        };
+    }, [normalList, preWaitList, holdingStandbyList]);
+
     // Defensive: Handle missing config
     if (!config) return <div className="p-4 text-xs text-red-500">List 2 Config Error</div>;
 
@@ -385,25 +475,55 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
             {/* Header & Filter Tabs */}
             <div className="bg-slate-950/50 border-b border-slate-800 sticky top-0 z-10 flex flex-col">
                 {/* Title */}
-                <div className="px-3 py-2 flex items-center justify-between">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1.5">
+                <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1.5 shrink-0">
                         <Shield size={12} className="text-indigo-500"/> 
                         <span>2. 绝对防御</span>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center justify-end gap-1">
                         <button
                             type="button"
                             onClick={handleToggleAutoPopup}
-                            className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-bold transition-all mr-1 cursor-pointer ${
+                            className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-bold transition-all cursor-pointer ${
                                 enableAutoPopup 
                                     ? 'bg-indigo-900/50 text-indigo-300 border-indigo-500/60 shadow-[0_0_8px_rgba(99,102,241,0.3)]' 
                                     : 'bg-slate-800 text-slate-500 border-slate-700 hover:text-slate-300'
                             }`}
-                            title={enableAutoPopup ? "自动弹窗已开启：列表2有新币出现时自动在桌面上弹出K线图5分钟 (无操作自动关闭)" : "点击开启：列表2有新币出现时自动在桌面上弹出K线图"}
+                            title={enableAutoPopup
+                                ? `自动弹窗已开启 (${autoPopupMode === 'on_all_filters_passed' ? '全过再弹：通过列表2全部过滤条件后再弹K线图' : '穿越即弹：均线穿越即弹K线图'})`
+                                : "点击开启：列表2触发信号时自动在桌面上弹出K线图5分钟 (无操作自动关闭)"}
                         >
                             <Tv size={12} className={enableAutoPopup ? "text-indigo-400 animate-pulse" : "text-slate-500"} />
                             <span>自动弹窗: {enableAutoPopup ? '开' : '关'}</span>
                         </button>
+                        {enableAutoPopup && (
+                            <div className="flex items-center bg-slate-900 border border-indigo-500/40 rounded overflow-hidden shrink-0 animate-in fade-in">
+                                <button
+                                    type="button"
+                                    onClick={() => handleSelectAutoPopupMode('on_cross')}
+                                    className={`px-1.5 py-1 text-[9px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                        autoPopupMode === 'on_cross'
+                                            ? 'bg-indigo-600 text-white'
+                                            : 'text-slate-400 hover:text-slate-200'
+                                    }`}
+                                    title="均线穿越即弹K线图"
+                                >
+                                    穿越即弹
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSelectAutoPopupMode('on_all_filters_passed')}
+                                    className={`px-1.5 py-1 text-[9px] font-bold transition-colors cursor-pointer whitespace-nowrap border-l border-slate-700/80 ${
+                                        autoPopupMode === 'on_all_filters_passed'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'text-slate-400 hover:text-slate-200'
+                                    }`}
+                                    title="通过列表2全部过滤条件后再弹K线图"
+                                >
+                                    全过再弹
+                                </button>
+                            </div>
+                        )}
                         <button 
                             onClick={(e) => {
                                 e.stopPropagation();
@@ -439,10 +559,11 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         </button>
                         <button 
                             onClick={() => setShowVisualizer(true)}
-                            className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-indigo-400 transition-all border border-transparent hover:border-indigo-500/30"
-                            title="放大查看 K 线大图"
+                            className="flex items-center gap-1 px-2 py-1 bg-indigo-950/40 hover:bg-indigo-900/50 rounded text-indigo-300 hover:text-white transition-all border border-indigo-500/30 hover:border-indigo-400/60 text-[10px] font-bold cursor-pointer"
+                            title="打开单图详看 / 多图网格快速扫图"
                         >
-                            <Maximize2 size={12} />
+                            <Maximize2 size={11} />
+                            <span>多图</span>
                         </button>
                     </div>
                 </div>
@@ -487,6 +608,20 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                 (i.groupedResults && i.groupedResults.length > 0 && i.groupedResults.every(r => !!r.isPreWaitEma30)) ||
                                 preWaitList.some(p => p.symbol === i.symbol)
                             );
+                            const g = i.groupedResults || [];
+                            const hasFormal = g.some(r => !r.isPreWaitEma30 && !r.isWaitDivergencePending && !r.isPendingGray);
+                            const isWaitDivItem = !isPreWaitItem && !hasFormal && g.some(r => !!r.isWaitDivergencePending);
+                            const isGrayItem = !isPreWaitItem && !hasFormal && !isWaitDivItem && g.length > 0 && g.every(r => !!r.isPendingGray);
+                            const stageLabel = isPreWaitItem
+                                ? '蓄势等待'
+                                : isWaitDivItem
+                                    ? '等待发散'
+                                    : isGrayItem
+                                        ? '未收盘待定'
+                                        : '正式达标';
+                            const matchedSources = matchedRes
+                                ? resolveTriggerSourcesFromGroupedResult(matchedRes)
+                                : resolveTriggerSourcesFromItem(i, tf, targetDir);
                             return {
                                 symbol: i.symbol,
                                 timeframe: tf,
@@ -498,6 +633,10 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                 showAuditLines: false,
                                 entryPrice: i.price, // Same as currentPrice as list2 entry representation
                                 isPreWait: isPreWaitItem,
+                                isWaitDivergencePending: isWaitDivItem,
+                                isPendingGray: isGrayItem,
+                                stageLabel,
+                                triggerSources: matchedSources,
                                 source: isPreWaitItem ? 'list2_prewait' : 'list2',
                             };
                         })}
@@ -541,6 +680,31 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                     >
                         <TrendingDown size={10} /> 空 ({shorts.length})
                     </button>
+                </div>
+
+                {/* Live Stage Breakdown Summary */}
+                <div className="px-2.5 pb-1.5 flex items-center justify-between flex-wrap gap-1 text-[9px] font-mono">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-950/50 border border-emerald-500/30 text-emerald-300 font-bold" title="已收盘确立，正在推送列表3">
+                            正式 {stageCounts.formal}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-950/50 border border-cyan-500/30 text-cyan-300 font-bold" title="均线穿越信号折叠等待区（EMA10穿EMA30 观察9宫格与顺势确认 / 蓄势待命），暂未推列表3">
+                            等待 {stageCounts.preWait}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 font-bold" title="等待发散或K线收盘待定，暂不推列表3">
+                            观察 {stageCounts.observe}
+                        </span>
+                        {stageCounts.holding > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-950/50 border border-amber-500/30 text-amber-300 font-bold" title="已有持仓避让不重复推列表3">
+                                避让 {stageCounts.holding}
+                            </span>
+                        )}
+                    </div>
+                    {viewMode !== 'ALL' && (
+                        <span className={`px-1.5 py-0.5 rounded border font-bold ${viewMode === 'LONG' ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300' : 'bg-rose-950/60 border-rose-500/40 text-rose-300'}`}>
+                            仅推{viewMode === 'LONG' ? '多' : '空'}→L3
+                        </span>
+                    )}
                 </div>
 
                 {/* Sync Filter Switch */}
@@ -648,7 +812,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5 custom-scrollbar bg-slate-950/20">
-                {/* ⚡ [EMA10穿EMA30前置折叠等待蓄势区 - 毫秒级定向盯盘] */}
+                {/* ⚡ [均线穿越信号折叠等待区 - EMA10穿EMA30 9宫格与顺势确认观察] */}
                 {preWaitList.length > 0 && (
                     <div className="mb-2.5 animate-in fade-in">
                         <button
@@ -658,7 +822,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         >
                             <div className="flex items-center gap-1.5 text-[10px] font-bold text-cyan-300">
                                 <Zap size={13} className="text-cyan-400 animate-pulse" />
-                                <span>⚡ EMA10穿EMA30蓄势折叠区 (预警待命)</span>
+                                <span>⚡ 均线穿越信号折叠等待区</span>
                                 <span className="px-1.5 py-0.2 bg-cyan-500/30 text-cyan-200 rounded text-[9px] font-mono font-bold border border-cyan-400/40 shadow-sm">
                                     {preWaitList.length}
                                 </span>
@@ -672,18 +836,43 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                             <div className="space-y-1.5 pl-1.5 border-l-2 border-cyan-500/40 mb-2">
                                 <div className="text-[8.5px] text-cyan-400/80 px-1 mb-1 font-mono flex items-center gap-1">
                                     <span>※</span>
-                                    <span>EMA10已穿越EMA30，正处于毫秒级高频定向盯盘中；一旦穿越EMA40且当根收盘立即正式晋升</span>
+                                    <span>穿越候选观察中（K线穿4线 / EMA10×EMA30 / 单K穿4线 待9宫格与顺势确认达标 · 10穿30待EMA40确认），达标后立即标为信号K线推入列表3/4</span>
                                 </div>
-                                {preWaitList.map((item, idx) => (
-                                    item ? (
-                                        <div key={`prewait-${item.symbol}-${idx}`} className="relative rounded-lg border border-cyan-500/40 bg-cyan-950/20 p-1 shadow-sm">
-                                            <div className="flex items-center justify-between text-[8.5px] font-bold text-cyan-300 bg-cyan-900/40 px-2 py-0.5 rounded mb-1 border border-cyan-500/30">
-                                                <span className="flex items-center gap-1">
-                                                    <Zap size={9} className="text-cyan-400" />
-                                                    <span>EMA10&gt;30 蓄势待命</span>
+                                {preWaitList.map((item, idx) => {
+                                    if (!item) return null;
+                                    const primaryWait = item.groupedResults?.[0];
+                                    const is10x30Cross = primaryWait?.crossType === 'ema10_20' || (primaryWait?.crossType === 'ema10_30' && !!primaryWait?.isMaCrossed);
+                                    const is4Ema = primaryWait?.crossType === 'ema4_candle';
+                                    const isCandleRangeWait = primaryWait?.crossType === 'candle_range';
+                                    const isHoldWait = is10x30Cross || is4Ema || isCandleRangeWait;
+                                    const dirLabel = item.direction === 'SHORT' ? '空' : '多';
+                                    const remBars = primaryWait?.remainingBars ?? Math.max(
+                                        1,
+                                        (isHoldWait ? (config?.crossHoldBars ?? 4) : (config?.ema30PreWaitBars ?? 5)) - (primaryWait?.preWaitElapsedBars ?? 0)
+                                    );
+                                    const blockReason = primaryWait?.blockReason;
+                                    return (
+                                        <div key={`prewait-${item.symbol}-${idx}`} className={`relative rounded-lg border p-1 shadow-sm ${isHoldWait ? 'border-purple-500/40 bg-purple-950/15' : 'border-cyan-500/40 bg-cyan-950/20'}`}>
+                                            <div className={`flex items-center justify-between gap-1 text-[8.5px] font-bold px-2 py-0.5 rounded mb-1 border ${isHoldWait ? 'text-purple-200 bg-purple-900/35 border-purple-500/30' : 'text-cyan-300 bg-cyan-900/40 border-cyan-500/30'}`}>
+                                                <span className="flex items-center gap-1 min-w-0 truncate">
+                                                    <Zap size={9} className={isHoldWait ? 'text-purple-300 shrink-0' : 'text-cyan-400 shrink-0'} />
+                                                    <span
+                                                        className={`px-1 rounded text-[8px] font-mono ${isHoldWait ? 'bg-purple-500/30 text-purple-100' : 'bg-cyan-500/25 text-cyan-200'}`}
+                                                        title={primaryWait?.crossBarClose !== undefined ? `穿越K线收盘价: ${primaryWait.crossBarClose}` : undefined}
+                                                    >
+                                                        {isCandleRangeWait ? 'K线穿4线' : is4Ema ? '穿4线' : is10x30Cross ? 'EMA10×EMA30' : '10穿30'}
+                                                    </span>
+                                                    <span className={item.direction === 'SHORT' ? 'text-rose-300' : 'text-emerald-300'}>
+                                                        {dirLabel}
+                                                    </span>
+                                                    {blockReason && (
+                                                        <span className="px-1 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[8px] truncate">
+                                                            {blockReason}
+                                                        </span>
+                                                    )}
                                                 </span>
-                                                <span className="text-cyan-200/90 font-mono">
-                                                    已等待 {item.groupedResults?.[0]?.preWaitElapsedBars ?? 1} / 限 {config?.ema30PreWaitBars ?? 5} 根
+                                                <span className="text-cyan-200/90 font-mono shrink-0">
+                                                    剩 {remBars} 根K线
                                                 </span>
                                             </div>
                                             <List2Item 
@@ -695,8 +884,8 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                                 idx={idx}
                                             />
                                         </div>
-                                    ) : null
-                                ))}
+                                    );
+                                })}
                             </div>
                         )}
                     </div>
@@ -806,29 +995,6 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                     className="relative"
                 >
                     {/* Floating Top Inactivity Countdown Bar Overlay */}
-                    <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[100000] bg-slate-950/90 border border-indigo-500/80 px-4 py-1.5 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.6)] flex items-center gap-3 text-xs font-bold text-white backdrop-blur-md animate-in fade-in slide-in-from-top-2">
-                        <span className="flex items-center gap-1.5 text-indigo-300">
-                            <Zap size={14} className="text-amber-400 animate-pulse" />
-                            <span>列表2新币自动弹出: <strong className="text-amber-300 font-mono text-sm">{normalizeSymbol(autoPopupItem.symbol)}</strong> {autoPopupItem.direction === 'LONG' ? <span className="text-emerald-400 bg-emerald-950/80 border border-emerald-500/40 px-1.5 py-0.5 rounded text-[10px] ml-1">向上发散(多)</span> : autoPopupItem.direction === 'SHORT' ? <span className="text-red-400 bg-red-950/80 border border-red-500/40 px-1.5 py-0.5 rounded text-[10px] ml-1">向下发散(空)</span> : null}</span>
-                        </span>
-                        <span className="font-mono bg-indigo-900/80 border border-indigo-500/50 px-2.5 py-0.5 rounded-full text-amber-300 flex items-center gap-1.5 shadow-inner">
-                            <Clock size={12} className="text-amber-400 animate-spin" style={{ animationDuration: '4s' }} />
-                            <span>⏱️ {Math.floor(popupTimeLeft / 60)}:{(popupTimeLeft % 60).toString().padStart(2, '0')}</span>
-                            <span className="text-[10px] text-slate-400 font-sans font-normal ml-0.5">(无操作 5 分钟自动关闭)</span>
-                        </span>
-                        <button
-                            type="button"
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                setAutoPopupItem(null);
-                            }}
-                            className="bg-slate-800 hover:bg-red-900/60 p-1 rounded-full text-slate-300 hover:text-white transition-all border border-slate-700 hover:border-red-500/50 ml-1 cursor-pointer"
-                            title="手动关闭弹窗"
-                        >
-                            <X size={14} />
-                        </button>
-                    </div>
-
                     {(() => {
                         const isPreWait = Boolean(autoPopupItem.isPreWaitEma30 || (autoPopupItem.groupedResults && autoPopupItem.groupedResults.length > 0 && autoPopupItem.groupedResults.every(r => !!r.isPreWaitEma30)));
                         const defaultTf = autoPopupItem.groupedResults?.[0]?.tf || activeFilterTf || '15m';
@@ -852,21 +1018,52 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                         const latestSigTime = sigs.length > 0
                             ? Math.max(...sigs.map(s => s.time))
                             : (matchedRes?.signalTime || undefined);
+                        const popupTriggerSources = matchedRes
+                            ? resolveTriggerSourcesFromGroupedResult(matchedRes)
+                            : resolveTriggerSourcesFromItem(autoPopupItem, defaultTf, targetDir);
+
                         return (
-                            <KlineChartModal
-                                symbol={autoPopupItem.symbol}
-                                initialTimeframe={defaultTf}
-                                signals={sigs}
-                                direction={targetDir}
-                                side={targetDir}
-                                highlightTime={latestSigTime}
-                                currentPrice={autoPopupItem.price}
-                                list2Config={config}
-                                showAuditLines={false}
-                                source={isPreWait ? 'list2_prewait' : 'list2'}
-                                isPreWait={isPreWait}
-                                onClose={() => setAutoPopupItem(null)}
-                            />
+                            <>
+                                <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[100000] bg-slate-950/90 border border-indigo-500/80 px-4 py-1.5 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.6)] flex items-center flex-wrap gap-2.5 text-xs font-bold text-white backdrop-blur-md animate-in fade-in slide-in-from-top-2 max-w-[95vw]">
+                                    <span className="flex items-center gap-1.5 text-indigo-300">
+                                        <Zap size={14} className="text-amber-400 animate-pulse" />
+                                        <span>{autoPopupMode === 'on_all_filters_passed' ? '列表2全过达标弹出' : '列表2穿越自动弹出'}: <strong className="text-amber-300 font-mono text-sm">{normalizeSymbol(autoPopupItem.symbol)}</strong> {autoPopupItem.direction === 'LONG' ? <span className="text-emerald-400 bg-emerald-950/80 border border-emerald-500/40 px-1.5 py-0.5 rounded text-[10px] ml-1">向上发散(多)</span> : autoPopupItem.direction === 'SHORT' ? <span className="text-red-400 bg-red-950/80 border border-red-500/40 px-1.5 py-0.5 rounded text-[10px] ml-1">向下发散(空)</span> : null}</span>
+                                    </span>
+                                    <TriggerSourceBadges sources={popupTriggerSources} variant="header" prefix="来源:" />
+                                    <span className="font-mono bg-indigo-900/80 border border-indigo-500/50 px-2.5 py-0.5 rounded-full text-amber-300 flex items-center gap-1.5 shadow-inner">
+                                        <Clock size={12} className="text-amber-400 animate-spin" style={{ animationDuration: '4s' }} />
+                                        <span>⏱️ {Math.floor(popupTimeLeft / 60)}:{(popupTimeLeft % 60).toString().padStart(2, '0')}</span>
+                                        <span className="text-[10px] text-slate-400 font-sans font-normal ml-0.5">(无操作 5 分钟自动关闭)</span>
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setAutoPopupItem(null);
+                                        }}
+                                        className="bg-slate-800 hover:bg-red-900/60 p-1 rounded-full text-slate-300 hover:text-white transition-all border border-slate-700 hover:border-red-500/50 ml-1 cursor-pointer"
+                                        title="手动关闭弹窗"
+                                    >
+                                        <X size={14} />
+                                    </button>
+                                </div>
+
+                                <KlineChartModal
+                                    symbol={autoPopupItem.symbol}
+                                    initialTimeframe={defaultTf}
+                                    signals={sigs}
+                                    direction={targetDir}
+                                    side={targetDir}
+                                    highlightTime={latestSigTime}
+                                    currentPrice={autoPopupItem.price}
+                                    list2Config={config}
+                                    triggerSources={popupTriggerSources}
+                                    showAuditLines={false}
+                                    source={isPreWait ? 'list2_prewait' : 'list2'}
+                                    isPreWait={isPreWait}
+                                    onClose={() => setAutoPopupItem(null)}
+                                />
+                            </>
                         );
                     })()}
                 </div>

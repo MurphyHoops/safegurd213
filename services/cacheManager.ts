@@ -13,6 +13,7 @@ import { backtestDb } from './backtest/db';
 import { clearClientSideCache } from './apiService';
 import { klineDailyStore } from './klineDailyStore';
 import { klineMultiTfStore } from './klineMultiTfStore';
+import { l234DataStore } from './l234DataStore';
 
 export interface StorageEstimateInfo {
     usageBytes: number;
@@ -52,12 +53,15 @@ const PROTECTED_KEY_PREFIXES = [
 class CacheManagerService {
     private autoCleanIntervalMinutes: number = 30; // 默认 30 分钟自动清理一次
     private timerId: any = null;
+    private memoryWatchdogTimerId: any = null;
+    private lastPressurePruneTime: number = 0;
     private listeners: Set<(info: StorageEstimateInfo) => void> = new Set();
     private isCleaning: boolean = false;
 
     constructor() {
         this.loadSettings();
         this.startAutoCleanTimer();
+        this.startMemoryWatermarkWatchdog();
     }
 
     private loadSettings() {
@@ -324,6 +328,51 @@ class CacheManagerService {
 
     private notifyListeners(info: StorageEstimateInfo) {
         this.listeners.forEach(fn => fn(info));
+    }
+
+    private startMemoryWatermarkWatchdog() {
+        if (typeof window === 'undefined') return;
+        if (this.memoryWatchdogTimerId) {
+            clearInterval(this.memoryWatchdogTimerId);
+            this.memoryWatchdogTimerId = null;
+        }
+        this.memoryWatchdogTimerId = setInterval(() => {
+            try {
+                const mem = (performance as any)?.memory;
+                if (!mem || !mem.usedJSHeapSize) return;
+                const usedMB = Math.round(mem.usedJSHeapSize / 1048576);
+                const limitBytes = Number(mem.jsHeapSizeLimit || 0);
+                const ratio = limitBytes > 0 ? mem.usedJSHeapSize / limitBytes : 0;
+                const now = Date.now();
+                if (now - this.lastPressurePruneTime < 60000) return;
+
+                if (ratio >= 0.85 || usedMB >= 2200) {
+                    this.lastPressurePruneTime = now;
+                    console.warn(`[CacheManager] 前端内存达到高水位 (${usedMB}MB / ${(ratio * 100).toFixed(1)}%)，执行 HIGH 级渐进修剪`);
+                    klineDailyStore.purgeStaleMemoryCache(true);
+                    klineMultiTfStore.purgeByMemoryPressure('HIGH');
+                    l234DataStore.pruneStaleEntries(60);
+                    this.clearCache('LIGHT').catch(() => {});
+                } else if (ratio >= 0.72 || usedMB >= 1400) {
+                    this.lastPressurePruneTime = now;
+                    console.log(`[CacheManager] 前端内存达到中水位 (${usedMB}MB / ${(ratio * 100).toFixed(1)}%)，执行 MODERATE 级渐进修剪`);
+                    klineDailyStore.purgeStaleMemoryCache(false);
+                    klineMultiTfStore.purgeByMemoryPressure('MODERATE');
+                    l234DataStore.pruneStaleEntries(100);
+                }
+            } catch (_) {}
+        }, 60000);
+    }
+
+    public destroy() {
+        if (this.timerId) {
+            clearInterval(this.timerId);
+            this.timerId = null;
+        }
+        if (this.memoryWatchdogTimerId) {
+            clearInterval(this.memoryWatchdogTimerId);
+            this.memoryWatchdogTimerId = null;
+        }
     }
 }
 

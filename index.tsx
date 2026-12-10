@@ -78,6 +78,19 @@ try {
     }
 } catch (_) {}
 
+const recentBlackboxKeys = new Map<string, number>();
+const isDuplicateBlackboxWrite = (key: string): boolean => {
+    const now = Date.now();
+    const prev = recentBlackboxKeys.get(key) || 0;
+    if (now - prev < 3000) return true;
+    recentBlackboxKeys.set(key, now);
+    if (recentBlackboxKeys.size > 50) {
+        const oldest = recentBlackboxKeys.keys().next().value;
+        if (oldest) recentBlackboxKeys.delete(oldest);
+    }
+    return false;
+};
+
 window.addEventListener('error', (event) => {
     try {
         const errorEvent = event as any;
@@ -85,6 +98,7 @@ window.addEventListener('error', (event) => {
         if (String(msg).includes('isAnyFuseEnabled') || String(msg).includes('ResizeObserver loop')) return;
         const stack = errorEvent?.error?.stack;
         console.warn('🛡️ [System Shield] Isolated window error (non-fatal):', msg);
+        if (isDuplicateBlackboxWrite(`ERR:${String(msg).slice(0, 100)}`)) return;
         persistRawSystemLog('ERROR', 'SHIELD', `【全局错误拦截】${msg}`, { stack, filename: errorEvent?.filename, lineno: errorEvent?.lineno });
         
         // Write to permanent crash blackbox
@@ -116,11 +130,14 @@ window.addEventListener('unhandledrejection', (event) => {
             reasonText.includes('@vite/client') ||
             (stack && stack.includes('@vite/client'))
         ) {
+            if (event && typeof event.preventDefault === 'function') event.preventDefault();
             console.warn('🛡️ [System Guard] Bypassed dev HMR WebSocket failure (non-fatal):', reasonText);
             return;
         }
 
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
         console.warn('⚠️ [System Guard] Background async failure isolated:', reasonText);
+        if (isDuplicateBlackboxWrite(`REJ:${String(reasonText).slice(0, 100)}`)) return;
         persistRawSystemLog('WARN', 'SHIELD', `【背景异步限扰】时效任务或接口异常: ${reasonText}`);
         
         // Write to permanent crash blackbox if critical

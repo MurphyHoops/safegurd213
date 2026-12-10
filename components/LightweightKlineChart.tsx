@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { 
   createChart, 
   CandlestickSeries, 
@@ -13,10 +13,10 @@ import {
   LineData,
   UTCTimestamp
 } from 'lightweight-charts';
-import { Loader2, Zap, RefreshCw, BarChart2 } from 'lucide-react';
+import { Zap, RefreshCw } from 'lucide-react';
 import { calculateEMA } from '../services/indicators';
 import { binanceKlineWs, WsKlineUpdate } from '../services/binanceKlineWs';
-import { formatToBinanceSymbol, normalizeSymbol, formatPrice } from '../services/symbolUtils';
+import { formatToBinanceSymbol, formatPrice } from '../services/symbolUtils';
 
 interface ExtraLine {
   price: number;

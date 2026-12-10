@@ -1,6 +1,12 @@
-import React, { useState } from 'react';
-import { AlertTriangle, Copy, Check, ExternalLink, X, Globe, ShieldAlert } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { AlertTriangle, Copy, Check, ExternalLink, X, Globe, ShieldAlert, Trash2, History } from 'lucide-react';
 import { audioService } from '../services/audioService';
+import {
+    getIpWhitelist,
+    clearIpWhitelist,
+    MAX_IP_WHITELIST_SIZE,
+    IP_WHITELIST_UPDATED_EVENT
+} from '../services/ipWhitelistService';
 
 export interface IpChangeAlertData {
     oldIp: string;
@@ -11,14 +17,25 @@ interface Props {
     data: IpChangeAlertData;
     onClose: (skippedIp?: string) => void;
     onAcknowledge: (newIp: string) => void;
+    onWhitelistCleared?: () => void;
 }
 
 export const IpChangeAlertModal: React.FC<Props> = ({
     data,
     onClose,
-    onAcknowledge
+    onAcknowledge,
+    onWhitelistCleared
 }) => {
     const [copied, setCopied] = useState(false);
+    const [whitelist, setWhitelist] = useState<string[]>(() => getIpWhitelist());
+    const [showPoolList, setShowPoolList] = useState(false);
+
+    useEffect(() => {
+        const refresh = () => setWhitelist(getIpWhitelist());
+        refresh();
+        window.addEventListener(IP_WHITELIST_UPDATED_EVENT, refresh);
+        return () => window.removeEventListener(IP_WHITELIST_UPDATED_EVENT, refresh);
+    }, []);
 
     const handleCopy = () => {
         if (!data.newIp) return;
@@ -26,6 +43,13 @@ export const IpChangeAlertModal: React.FC<Props> = ({
         setCopied(true);
         audioService.speak('已复制最新出口IP', true);
         setTimeout(() => setCopied(false), 2500);
+    };
+
+    const handleClearWhitelist = () => {
+        clearIpWhitelist();
+        setWhitelist([]);
+        audioService.speak('已清空历史 IP 白名单', true);
+        onWhitelistCleared?.();
     };
 
     return (
@@ -41,7 +65,7 @@ export const IpChangeAlertModal: React.FC<Props> = ({
                             <h3 className="font-extrabold text-sm text-amber-300 tracking-wide flex items-center gap-1.5">
                                 <span>⚠️ 服务器出口 IP 变动强提醒</span>
                             </h3>
-                            <span className="text-[10px] text-amber-400/80 block">检测到云端公网出口 IP 已发生漂移，请及时更新币安白名单</span>
+                            <span className="text-[10px] text-amber-400/80 block">检测到全新未知出口 IP，请及时确认已在币安白名单中加白</span>
                         </div>
                     </div>
                     <button 
@@ -54,19 +78,19 @@ export const IpChangeAlertModal: React.FC<Props> = ({
                 </div>
 
                 {/* Body */}
-                <div className="p-6 space-y-5 text-xs text-slate-300 leading-relaxed">
+                <div className="p-6 space-y-4 text-xs text-slate-300 leading-relaxed">
                     {/* IP Comparison Cards */}
                     <div className="grid grid-cols-2 gap-3">
                         {/* Old IP */}
                         <div className="bg-slate-950/80 p-3.5 rounded-xl border border-red-500/30 flex flex-col justify-between">
                             <div className="flex items-center gap-1.5 text-red-400 mb-1">
                                 <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-                                <span className="text-[11px] font-bold">变更前旧 IP</span>
+                                <span className="text-[11px] font-bold">最近活跃旧 IP</span>
                             </div>
                             <div className="font-mono font-bold text-sm text-slate-400 line-through decoration-red-500 decoration-2 break-all">
                                 {data.oldIp || '未记录/初始IP'}
                             </div>
-                            <span className="text-[9px] text-red-400/60 mt-1.5">（已失效，币安将拒绝访问）</span>
+                            <span className="text-[9px] text-red-400/60 mt-1.5">（仍在 35 席位历史 LRU 白名单池保留）</span>
                         </div>
 
                         {/* New IP */}
@@ -81,7 +105,7 @@ export const IpChangeAlertModal: React.FC<Props> = ({
                                 {data.newIp}
                             </div>
                             <div className="flex items-center justify-between mt-1.5 pt-1.5 border-t border-emerald-500/20">
-                                <span className="text-[9px] text-emerald-400/80">（必须填入币安白名单）</span>
+                                <span className="text-[9px] text-emerald-400/80">（请确认币安白名单已收录）</span>
                                 <button
                                     onClick={handleCopy}
                                     className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 transition-all ${
@@ -97,13 +121,58 @@ export const IpChangeAlertModal: React.FC<Props> = ({
                         </div>
                     </div>
 
+                    {/* Rolling 35-IP LRU Whitelist Status Bar */}
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setShowPoolList(v => !v)}
+                                className="flex items-center gap-1.5 text-[11px] font-bold text-cyan-300 hover:text-cyan-200 transition-colors"
+                            >
+                                <History size={13} className="text-cyan-400" />
+                                <span>滚动历史 IP 白名单池 (LRU): {whitelist.length} / {MAX_IP_WHITELIST_SIZE}</span>
+                                <span className="text-[9px] text-slate-500">{showPoolList ? '▲ 收起' : '▼ 查看'}</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleClearWhitelist}
+                                className="px-2 py-1 rounded bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/40 text-rose-300 text-[10px] font-bold flex items-center gap-1 transition-colors"
+                                title="清空本地与服务端存储的所有历史 IP 白名单记录"
+                            >
+                                <Trash2 size={11} />
+                                <span>清空历史 IP 白名单</span>
+                            </button>
+                        </div>
+                        {showPoolList && (
+                            <div className="max-h-24 overflow-y-auto custom-scrollbar grid grid-cols-3 gap-1 pt-1 border-t border-slate-800/80">
+                                {whitelist.length === 0 ? (
+                                    <span className="col-span-3 text-[10px] text-slate-500">当前暂无历史 IP 记录</span>
+                                ) : (
+                                    whitelist.map((ip, idx) => (
+                                        <span
+                                            key={ip}
+                                            className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] truncate border ${
+                                                idx === 0
+                                                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                                                    : 'bg-slate-900 border-slate-800 text-slate-400'
+                                            }`}
+                                            title={ip}
+                                        >
+                                            {idx + 1}. {ip}
+                                        </span>
+                                    ))
+                                )}
+                            </div>
+                        )}
+                    </div>
+
                     {/* Operational Instruction Box */}
-                    <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 space-y-2.5">
+                    <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 space-y-2">
                         <div className="flex items-center gap-2 text-amber-300 font-bold text-[11px]">
                             <Globe size={14} className="text-amber-400" />
                             <span>快速处置指南 (两步恢复正常交易)</span>
                         </div>
-                        <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-slate-300 pl-0.5">
+                        <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-300 pl-0.5">
                             <li>
                                 点击下方 <strong className="text-amber-300">【一键复制最新 IP】</strong> 复制 <code className="bg-slate-900 px-1 py-0.5 rounded text-emerald-400 font-mono font-bold">{data.newIp}</code>。
                             </li>

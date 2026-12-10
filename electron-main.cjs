@@ -28,6 +28,39 @@ const _daemonKeepAliveTimer = setInterval(() => {
 }, 15000);
 
 /**
+ * 🛡️ [日志与黑匣子滚动归档器]
+ * 单文件达到 5MB 时自动归档为 .1.bak -> .2.bak -> .3.bak（最多保留 3 份），避免 7×24 运行撑爆磁盘
+ */
+const MAX_ELECTRON_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_ELECTRON_LOG_BACKUPS = 3;
+
+function rotateFileIfNeededSync(filePath, maxBytes = MAX_ELECTRON_LOG_BYTES, maxBackups = MAX_ELECTRON_LOG_BACKUPS) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < maxBytes) return false;
+
+    const oldest = `${filePath}.${maxBackups}.bak`;
+    try {
+      if (fs.existsSync(oldest)) fs.unlinkSync(oldest);
+    } catch (_) {}
+
+    for (let i = maxBackups - 1; i >= 1; i--) {
+      const src = `${filePath}.${i}.bak`;
+      const dst = `${filePath}.${i + 1}.bak`;
+      try {
+        if (fs.existsSync(src)) fs.renameSync(src, dst);
+      } catch (_) {}
+    }
+
+    fs.renameSync(filePath, `${filePath}.1.bak`);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
  * 🛡️ [无阻塞原子写 JSON 算法]
  * 写入 .tmp -> fsyncSync 刷盘 -> renameSync 替换，带坏文件回滚
  */
@@ -80,6 +113,7 @@ function logCrashToFile(moduleName, message, stack, traceId) {
 
     for (const targetPath of targetPaths) {
       try {
+        rotateFileIfNeededSync(targetPath);
         let reports = [];
         if (fs.existsSync(targetPath)) {
           try {
@@ -99,7 +133,9 @@ function logCrashToFile(moduleName, message, stack, traceId) {
     // 追加写入纯文本日志
     const txtLog = `[${timeStr}] [TraceID:${tid}] [${moduleName}] ${message}\n${stack ? stack + '\n' : ''}`;
     try {
-      fs.appendFileSync(path.join(process.cwd(), 'electron_crash.log'), txtLog, 'utf-8');
+      const electronCrashLog = path.join(process.cwd(), 'electron_crash.log');
+      rotateFileIfNeededSync(electronCrashLog);
+      fs.appendFileSync(electronCrashLog, txtLog, 'utf-8');
     } catch (_) {}
   } catch (_) {}
 }
@@ -123,6 +159,7 @@ function recordPhysicalExit(eventName, details) {
 
     for (const targetPath of targetPaths) {
       try {
+        rotateFileIfNeededSync(targetPath);
         fs.appendFileSync(targetPath, line, 'utf-8');
       } catch (_) {}
     }
@@ -311,12 +348,32 @@ process.on('SIGTERM', () => {
   recordPhysicalExit('SIGTERM', { signal: 'SIGTERM', source: 'Termination signal from OS or parent process, intercepted' });
 });
 
+const RECOVERABLE_MAIN_ERROR_CODES = new Set(['EPIPE', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED']);
+const recentMainCrashKeys = new Map();
+function isMainCrashThrottled(key) {
+  const now = Date.now();
+  const prev = recentMainCrashKeys.get(key) || 0;
+  if (now - prev < 3000) return true;
+  recentMainCrashKeys.set(key, now);
+  if (recentMainCrashKeys.size > 50) {
+    const oldest = recentMainCrashKeys.keys().next().value;
+    if (oldest) recentMainCrashKeys.delete(oldest);
+  }
+  return false;
+}
+
 // 🛡️ [uncaughtException 紧急安全通道及看门狗自愈重启]
 process.on('uncaughtException', (err) => {
+  if (err && err.code && RECOVERABLE_MAIN_ERROR_CODES.has(String(err.code))) {
+    console.warn(`🛡️ [Electron Main] 捕获可恢复网络/管道瞬断 (${err.code})，主进程继续常驻运行`);
+    return;
+  }
   const traceId = `tr_uncaught_${Date.now().toString(36)}`;
   console.error(`🚨 [Electron Main] Fatal Uncaught Exception (${traceId}):`, err);
-  logCrashToFile('ELECTRON_MAIN_UNCAUGHT', err ? err.message : 'Uncaught Exception', err ? err.stack : '', traceId);
-  recordPhysicalExit('uncaughtException', { traceId, message: err?.message, stack: err?.stack });
+  if (!isMainCrashThrottled(`uncaught:${err ? err.message : ''}`)) {
+    logCrashToFile('ELECTRON_MAIN_UNCAUGHT', err ? err.message : 'Uncaught Exception', err ? err.stack : '', traceId);
+    recordPhysicalExit('uncaughtException', { traceId, message: err?.message, stack: err?.stack });
+  }
 
   // 紧急安全通道：释放防休眠锁，平滑自愈重启
   try {
@@ -329,10 +386,16 @@ process.on('uncaughtException', (err) => {
 });
 
 process.on('unhandledRejection', (reason) => {
+  if (reason && reason.code && RECOVERABLE_MAIN_ERROR_CODES.has(String(reason.code))) {
+    console.warn(`🛡️ [Electron Main] 捕获可恢复异步网络异常 (${reason.code})，主进程继续运行`);
+    return;
+  }
+  const msg = typeof reason === 'string' ? reason : (reason && reason.message) || 'Unhandled Rejection';
+  if (isMainCrashThrottled(`rej:${msg}`)) return;
   const traceId = `tr_rejection_${Date.now().toString(36)}`;
   console.error(`⚠️ [Electron Main] Unhandled Rejection (${traceId}):`, reason);
-  logCrashToFile('ELECTRON_MAIN_REJECTION', typeof reason === 'string' ? reason : (reason && reason.message) || 'Unhandled Rejection', '', traceId);
-  recordPhysicalExit('unhandledRejection', { traceId, reason: typeof reason === 'string' ? reason : reason?.message });
+  logCrashToFile('ELECTRON_MAIN_REJECTION', msg, '', traceId);
+  recordPhysicalExit('unhandledRejection', { traceId, reason: msg });
 });
 
 let mainWindow = null;

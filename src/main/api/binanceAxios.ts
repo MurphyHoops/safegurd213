@@ -1,4 +1,4 @@
-import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
+import axios, { AxiosInstance } from 'axios';
 import { systemHealthGuard } from '../guards/SystemHealthGuard';
 import { binanceRateLimiter } from '../../../services/binanceRateLimiter';
 
@@ -80,7 +80,8 @@ binanceAxios.interceptors.response.use(
       const publicIp = await systemHealthGuard.detectPublicIpWithProxy();
       systemHealthGuard.triggerIpDrift(
         publicIp || '未知',
-        `币安 API 拒接 (-2015): ${resData?.msg || 'IP未在白名单中'}`
+        `币安 API 拒接 (-2015): ${resData?.msg || 'IP未在白名单中'}`,
+        true
       );
 
       const customError: any = new Error(`[IP_DRIFT_LOCK] ${resData?.msg || '币安拒绝访问：IP未加白名单'}`);

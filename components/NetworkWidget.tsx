@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Activity, RefreshCw, XCircle, CheckCircle, Zap, ShieldCheck } from 'lucide-react';
+import { Activity, RefreshCw, XCircle, CheckCircle, Zap } from 'lucide-react';
 import { binanceWs } from '../services/binanceWs';
 import { audioService } from '../services/audioService';
 
@@ -50,6 +50,9 @@ export const NetworkWidget: React.FC<Props> = ({ networkStatus, isOnline = true,
     const isDisconnected = !isOnline || networkStatus === 'disconnected';
     const isAbnormal = isDisconnected || networkStatus === 'delayed';
 
+    const reconnectTimerRef = useRef<any>(null);
+    const reconnectAttemptsRef = useRef<number>(0);
+
     // Track disconnect duration and manage audio alert
     useEffect(() => {
         let interval: any;
@@ -58,7 +61,7 @@ export const NetworkWidget: React.FC<Props> = ({ networkStatus, isOnline = true,
                 setTimeSinceDisconnect(prev => prev + 1);
             }, 1000);
 
-            if (!hasSpokenAlertRef.current && timeSinceDisconnect === 0) {
+            if (!hasSpokenAlertRef.current) {
                 hasSpokenAlertRef.current = true;
                 if (autoReconnect && isDisconnected) {
                     audioService.speak("检测到行情连接异常，已启动自动连接币安交易所", true);
@@ -67,23 +70,50 @@ export const NetworkWidget: React.FC<Props> = ({ networkStatus, isOnline = true,
         } else {
             setTimeSinceDisconnect(0);
             setReconnectAttempts(0);
+            reconnectAttemptsRef.current = 0;
             hasSpokenAlertRef.current = false;
         }
         return () => clearInterval(interval);
     }, [isAbnormal, isDisconnected, autoReconnect]);
 
-    // Active Auto-Reconnect Loop: only trigger forceReconnect when completely DISCONNECTED for > 6s,
-    // avoid repeatedly killing healthy sockets during minor latency or initial handshake!
+    // Active Auto-Reconnect Loop with Exponential Backoff (1s -> 2s -> 4s -> 8s -> 16s -> max 30s) + Jitter
     useEffect(() => {
-        if (isDisconnected && autoReconnect && timeSinceDisconnect >= 6) {
-            const autoTimer = setInterval(() => {
-                setReconnectAttempts(prev => prev + 1);
-                console.log(`[NetworkWidget] Auto-reconnecting to Binance exchange (Attempt ${reconnectAttempts + 1})...`);
-                binanceWs.forceReconnect();
-                binanceWs.fetchRestPrices();
-            }, 6000);
+        if (reconnectTimerRef.current) {
+            clearTimeout(reconnectTimerRef.current);
+            reconnectTimerRef.current = null;
+        }
 
-            return () => clearInterval(autoTimer);
+        if (isDisconnected && autoReconnect) {
+            let cancelled = false;
+            const scheduleNextReconnect = (initialDelayMs?: number) => {
+                if (cancelled) return;
+                const attempt = reconnectAttemptsRef.current;
+                const expDelay = Math.min(1000 * Math.pow(2, Math.min(attempt, 5)), 30000);
+                const jitter = Math.floor(Math.random() * 1000);
+                const delay = initialDelayMs !== undefined ? initialDelayMs : expDelay + jitter;
+
+                reconnectTimerRef.current = setTimeout(() => {
+                    if (cancelled) return;
+                    const nextAttempt = Math.min(reconnectAttemptsRef.current + 1, 10);
+                    reconnectAttemptsRef.current = nextAttempt;
+                    setReconnectAttempts(nextAttempt);
+                    console.log(`[NetworkWidget] Auto-reconnecting to Binance exchange (Attempt ${nextAttempt})...`);
+                    binanceWs.forceReconnect();
+                    binanceWs.fetchRestPrices();
+                    scheduleNextReconnect();
+                }, delay);
+            };
+
+            // Give initial handshake 6s grace before starting exponential backoff loop
+            scheduleNextReconnect(6000);
+
+            return () => {
+                cancelled = true;
+                if (reconnectTimerRef.current) {
+                    clearTimeout(reconnectTimerRef.current);
+                    reconnectTimerRef.current = null;
+                }
+            };
         } else if (networkStatus === 'delayed' && autoReconnect) {
             // If only delayed, fetch REST fallback in background without killing WebSocket
             const delayedTimer = setInterval(() => {
@@ -91,7 +121,7 @@ export const NetworkWidget: React.FC<Props> = ({ networkStatus, isOnline = true,
             }, 5000);
             return () => clearInterval(delayedTimer);
         }
-    }, [isDisconnected, networkStatus, autoReconnect, timeSinceDisconnect, reconnectAttempts]);
+    }, [isDisconnected, networkStatus, autoReconnect]);
 
     const getStatusConfig = () => {
         if (!isOnline || networkStatus === 'disconnected') {

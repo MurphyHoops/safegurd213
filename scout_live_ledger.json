@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "updatedAt": 1796635943347,
+  "mainControl": {
+    "bufferMode": "PERCENT",
+    "bufferValue": 30,
+    "maxTotalSymbols": 6,
+    "maxSingleSymbolCapitalUsdt": 1000,
+    "conflictMode": "FIRST_EXCLUSIVE",
+    "reverseSignalPolicy": "ALLOW_HEDGE",
+    "initialPositionPolicy": "IGNORE_OLD",
+    "addPositionPolicy": "FIRST_ENTRY_ONLY",
+    "signalTimeoutSeconds": 5,
+    "maxSlippagePct": 0.5,
+    "orderType": "MARKET",
+    "marginMode": "CROSS",
+    "positionMode": "HEDGE"
+  },
+  "graduatedScouts": {},
+  "slots": [],
+  "commands": [],
+  "logs": []
+}

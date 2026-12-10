@@ -7,6 +7,7 @@
  */
 
 import fs from 'fs';
+import { rotateLogFileIfNeededSync, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_BACKUPS } from './logRotation';
 
 // 采用安全字符串拼接，彻底消除对 Node.js path 模块的依赖
 const ROOT_DIR = process.cwd();
@@ -25,7 +26,7 @@ export interface ForensicDataPoint {
 }
 
 /**
- * 核心写盘函数：采用秒级物理追加写入 (appendFileSync) 并集成滑动窗口硬截断（最大 300 条）
+ * 核心写盘函数：采用秒级物理追加写入 (appendFileSync) 并集成滑动窗口硬截断（最大 300 条）与 5MB 滚动归档
  * 确保即使程序被强杀，暴毙前一秒的数据也已经死死刻在硬盘里，且文件永不无限膨胀
  */
 export const logForensicMetric = (data: Partial<ForensicDataPoint>) => {
@@ -48,6 +49,7 @@ export const logForensicMetric = (data: Partial<ForensicDataPoint>) => {
       customNote: data.customNote || 'NORMAL'
     };
 
+    rotateLogFileIfNeededSync(FORENSIC_LOG_FILE, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_BACKUPS);
     fs.appendFileSync(FORENSIC_LOG_FILE, JSON.stringify(point) + '\n', 'utf-8');
 
     // 🛡️ 滑动窗口与容量硬截断：确保 forensic_metrics.jsonl 文件最多只保留最近的 300 条记录

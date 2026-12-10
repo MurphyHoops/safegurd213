@@ -21,6 +21,12 @@ import { priceRegistry } from "../../services/priceRegistry";
 import { klineMultiTfStore } from "../../services/klineMultiTfStore";
 import { klineDailyStore } from "../../services/klineDailyStore";
 import { eventBus } from "../../core/EventBus";
+import {
+  mergeTriggerSources,
+  resolveTriggerSourcesFromGroupedResult,
+  resolveTriggerSourcesFromItem,
+  resolveTriggerSourcesFromList3Result,
+} from "../../services/triggerSourceUtils";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -245,7 +251,7 @@ export const useStructureAudit = (
     const currentListStr = allItems
       .map((item) => {
         const resSig = (item.list3Results || [])
-          .map((r) => `${r.tf}:${r.direction}:${r.latched ? 1 : 0}:${Math.floor(r.structure?.lag || 0)}`)
+          .map((r) => `${r.tf}:${r.direction}:${r.latched ? 1 : 0}:${Math.floor(r.structure?.lag || 0)}:${(r.triggerSources || []).join('+')}`)
           .join(",");
         return `${item.symbol}=${item.price || 0}=${resSig}`;
       })
@@ -296,6 +302,7 @@ export const useStructureAudit = (
         });
 
         const mappedResults = Array.from(dedupedGrouped.values()).map((r) => {
+          const tfSources = resolveTriggerSourcesFromGroupedResult(r);
           const defaultStructure = {
             rsi: 50,
             bbw: 0.1,
@@ -316,11 +323,13 @@ export const useStructureAudit = (
             ema80: c.emaDetails?.ema80 || c.price,
             ema80Intersections: 0,
             isPriorReverseFound: r.isPriorReverseFound ?? true,
+            triggerSources: tfSources,
           };
           return {
             tf: r.tf,
             direction: r.direction || 'LONG',
             structure: defaultStructure,
+            triggerSources: tfSources,
             latched: checkList3SignalPasses({ tf: r.tf, direction: r.direction || 'LONG', structure: defaultStructure }, config),
           };
         }).filter(r => {
@@ -346,6 +355,7 @@ export const useStructureAudit = (
         if (mappedResults.length > 0) {
           cacheRef.current.set(normSym, {
             ...c,
+            triggerSources: mergeTriggerSources(c.triggerSources, ...mappedResults.map((mr) => mr.triggerSources)),
             list3Results: mappedResults,
           });
           changed = true;
@@ -457,10 +467,17 @@ export const useStructureAudit = (
         };
         if (!cached.list3Results) cached.list3Results = [];
 
+        const tfSources = resolveTriggerSourcesFromItem(item, result3.tf!, result3.direction!);
+        const enrichedStructure = {
+          ...result3.structure!,
+          triggerSources: tfSources.length > 0 ? tfSources : result3.structure!.triggerSources,
+        };
+
         const entry: List3SignalResult = {
           tf: result3.tf!,
           direction: result3.direction! as any,
-          structure: result3.structure!,
+          structure: enrichedStructure,
+          triggerSources: enrichedStructure.triggerSources,
           lastCandleTime: klines.length > 0 ? klines[klines.length - 1].time : undefined,
         };
 
@@ -480,6 +497,10 @@ export const useStructureAudit = (
         );
         if (idx >= 0) {
           entry.latched = passes;
+          if ((!entry.triggerSources || entry.triggerSources.length === 0) && cached.list3Results[idx].triggerSources) {
+            entry.triggerSources = cached.list3Results[idx].triggerSources;
+            entry.structure = { ...entry.structure, triggerSources: entry.triggerSources };
+          }
           cached.list3Results[idx] = entry;
         } else {
           entry.latched = passes;
@@ -487,6 +508,10 @@ export const useStructureAudit = (
         }
 
         cached.price = livePrice;
+        cached.triggerSources = mergeTriggerSources(
+          item.triggerSources,
+          ...cached.list3Results.map((r) => resolveTriggerSourcesFromList3Result(r, cached)),
+        );
         if (historyExtremes) cached.historyExtremes = historyExtremes;
         cacheRef.current.set(normSym, cached);
       }
@@ -1260,7 +1285,7 @@ export const useStructureAudit = (
         (c) =>
           `${c.symbol}:${(c.groupedResults || [])
             .filter((r) => !r.isPendingGray)
-            .map((r) => `${r.tf}_${r.direction}_${r.signalTime ?? 0}`)
+            .map((r) => `${r.tf}_${r.direction}_${r.signalTime ?? 0}_${(r.triggerSources || []).join('+')}`)
             .join(",")}`,
       )
       .join("|");
@@ -1300,6 +1325,10 @@ export const useStructureAudit = (
         cached.symbol = matchingCandidate.symbol;
         cached.tf = matchingCandidate.tf;
         cached.groupedResults = matchingCandidate.groupedResults;
+        cached.triggerSources = mergeTriggerSources(
+          matchingCandidate.triggerSources,
+          resolveTriggerSourcesFromItem(matchingCandidate),
+        );
 
         if (cached.list3Results && cached.list3Results.length > 0) {
           const initialLen = cached.list3Results.length;
@@ -1308,9 +1337,25 @@ export const useStructureAudit = (
           cached.list3Results.forEach((r) => {
             const sigKey = `${r.tf}_${r.direction || 'LONG'}`;
             if (activeCandSignals.has(sigKey)) {
+              const candMatched = (matchingCandidate.groupedResults || []).find(
+                (g) => g.tf === r.tf && (g.direction || 'LONG') === (r.direction || 'LONG') && !g.isPendingGray,
+              );
+              const syncedSources = candMatched
+                ? resolveTriggerSourcesFromGroupedResult(candMatched)
+                : resolveTriggerSourcesFromList3Result(r, matchingCandidate);
+              const syncedR: List3SignalResult = syncedSources.length > 0
+                ? {
+                    ...r,
+                    triggerSources: syncedSources,
+                    structure: r.structure ? { ...r.structure, triggerSources: syncedSources } : r.structure,
+                  }
+                : r;
+              if (syncedSources.join('+') !== (r.triggerSources || []).join('+')) {
+                cleaned = true;
+              }
               const cur = tfMap.get(sigKey);
-              if (!cur || (r.structure?.lag || 0) <= (cur.structure?.lag || 0)) {
-                tfMap.set(sigKey, r);
+              if (!cur || (syncedR.structure?.lag || 0) <= (cur.structure?.lag || 0)) {
+                tfMap.set(sigKey, syncedR);
               }
             }
           });
@@ -1335,6 +1380,7 @@ export const useStructureAudit = (
             });
 
             cached.list3Results = Array.from(dedupedGrouped.values()).map((r) => {
+              const tfSources = resolveTriggerSourcesFromGroupedResult(r);
               const defaultStructure = {
                 rsi: 50,
                 bbw: 0.1,
@@ -1356,11 +1402,13 @@ export const useStructureAudit = (
                 ema80: matchingCandidate.emaDetails?.ema80 || matchingCandidate.price,
                 ema80Intersections: 0,
                 isPriorReverseFound: true,
+                triggerSources: tfSources,
               };
               return {
                 tf: r.tf,
                 direction: r.direction || 'LONG',
                 structure: defaultStructure,
+                triggerSources: tfSources,
                 latched: checkList3SignalPasses({ symbol: matchingCandidate.symbol, price: matchingCandidate.price, tf: r.tf, direction: r.direction || 'LONG', structure: defaultStructure } as any, configRef.current),
               };
             });
@@ -1419,6 +1467,7 @@ export const useStructureAudit = (
         });
 
         const results = Array.from(dedupedNonGray.values()).map((r) => {
+          const tfSources = resolveTriggerSourcesFromGroupedResult(r);
           const defaultStructure = {
             rsi: 50,
             bbw: 0.1,
@@ -1440,11 +1489,13 @@ export const useStructureAudit = (
             ema80: c.emaDetails?.ema80 || c.price,
             ema80Intersections: 0,
             isPriorReverseFound: true,
+            triggerSources: tfSources,
           };
           return {
             tf: r.tf,
             direction: r.direction || 'LONG',
             structure: defaultStructure,
+            triggerSources: tfSources,
             latched: checkList3SignalPasses({ symbol: c.symbol, price: c.price, tf: r.tf, direction: r.direction || 'LONG', structure: defaultStructure } as any, cfg),
           };
         }).filter((r) => {
@@ -1470,6 +1521,7 @@ export const useStructureAudit = (
         if (results.length > 0) {
           const immediateItem: ScannerItem = {
             ...c,
+            triggerSources: mergeTriggerSources(c.triggerSources, ...results.map((mr) => mr.triggerSources)),
             list3Results: results,
           };
           cacheRef.current.set(normSym, immediateItem);
@@ -1505,6 +1557,7 @@ export const useStructureAudit = (
               !expiredSignalCacheRef.current.has(uniqueId) && 
               !expiredSignalCacheRef.current.has(normUniqueId)
             ) {
+              const tfSources = resolveTriggerSourcesFromGroupedResult(r);
               const defaultStructure = {
                 rsi: 50,
                 bbw: 0.1,
@@ -1525,11 +1578,13 @@ export const useStructureAudit = (
                 ema80: c.emaDetails?.ema80 || c.price,
                 ema80Intersections: 0,
                 isPriorReverseFound: true,
+                triggerSources: tfSources,
               };
               cached.list3Results?.push({
                 tf: r.tf,
                 direction: rDir,
                 structure: defaultStructure,
+                triggerSources: tfSources,
                 latched: checkList3SignalPasses({ tf: r.tf, direction: rDir, structure: defaultStructure }, cfg, cached.adjacentStrictTrends),
               });
               addedTf = true;
@@ -1537,6 +1592,10 @@ export const useStructureAudit = (
           }
         });
         if (addedTf) {
+          cached.triggerSources = mergeTriggerSources(
+            cached.triggerSources,
+            ...(cached.list3Results || []).map((mr) => mr.triggerSources),
+          );
           cacheRef.current.set(normSym, cached);
           instantAdded = true;
         }
@@ -1738,6 +1797,63 @@ export const useStructureAudit = (
     });
     return () => unsub();
   }, [removeSignal]);
+
+  // 🔄 [列表3 <-> 列表4 自动开仓开关联动同步]
+  const targetStratKey = strategyId || 'strat-1';
+  const list4CfgKey = strategyId ? `SCANNER_LIST4_CONFIG_${strategyId}` : 'SCANNER_LIST4_CONFIG';
+  const lastSyncedAutoSimOpenRef = useRef<boolean | undefined>(config.autoSimOpen);
+
+  // Align List 3 display on mount with List 4 authoritative autoExecute state
+  useEffect(() => {
+    try {
+      const rawL4 = localStorage.getItem(list4CfgKey) ||
+                    (targetStratKey === 'strat-1' ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
+      if (rawL4) {
+        const parsedL4 = JSON.parse(rawL4);
+        if (parsedL4 && typeof parsedL4.autoExecute === 'boolean' && parsedL4.autoExecute !== config.autoSimOpen) {
+          lastSyncedAutoSimOpenRef.current = parsedL4.autoExecute;
+          setConfig(prev => prev.autoSimOpen === parsedL4.autoExecute ? prev : { ...prev, autoSimOpen: parsedL4.autoExecute });
+        }
+      }
+    } catch (_) {}
+  }, [list4CfgKey, targetStratKey]);
+
+  useEffect(() => {
+    const unsub = eventBus.subscribe('SYNC_STRATEGY_AUTO_OPEN', (payload: any) => {
+      if (!payload || payload.source === 'LIST3') return;
+      const payloadStrat = payload.strategyId || 'strat-1';
+      if (payloadStrat !== targetStratKey) return;
+      const nextVal = Boolean(payload.enabled);
+      lastSyncedAutoSimOpenRef.current = nextVal;
+      setConfig(prev => prev.autoSimOpen === nextVal ? prev : { ...prev, autoSimOpen: nextVal });
+    });
+    return () => unsub();
+  }, [targetStratKey, setConfig]);
+
+  useEffect(() => {
+    if (lastSyncedAutoSimOpenRef.current !== config.autoSimOpen) {
+      lastSyncedAutoSimOpenRef.current = config.autoSimOpen;
+      const enabled = Boolean(config.autoSimOpen);
+      // Directly update List 4 config in localStorage as well in case List 4 is not mounted
+      try {
+        const rawL4 = localStorage.getItem(list4CfgKey);
+        if (rawL4) {
+          const parsedL4 = JSON.parse(rawL4);
+          if (parsedL4 && typeof parsedL4 === 'object' && parsedL4.autoExecute !== enabled) {
+            saveState(list4CfgKey, { ...parsedL4, autoExecute: enabled });
+            if (targetStratKey === 'strat-1') {
+              saveState('SCANNER_LIST4_CONFIG', { ...parsedL4, autoExecute: enabled });
+            }
+          }
+        }
+      } catch (_) {}
+      eventBus.emit('SYNC_STRATEGY_AUTO_OPEN', {
+        strategyId: targetStratKey,
+        enabled,
+        source: 'LIST3'
+      });
+    }
+  }, [config.autoSimOpen, targetStratKey, list4CfgKey]);
 
   return {
     config,

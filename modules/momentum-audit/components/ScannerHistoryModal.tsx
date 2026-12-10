@@ -80,19 +80,22 @@ export const setMemoryCache = (listType: string, uid: string, records: HistoryRe
     memoryCache[key] = records;
     cacheLoaded[key] = true;
     
+    const storageKey = `scanner_history_${listType}_${activeUid}`;
+    const persistSubset = (list: HistoryRecord[]) => {
+        localStorage.setItem(storageKey, JSON.stringify(list));
+    };
+
     try {
-        localStorage.setItem(`scanner_history_${listType}_${activeUid}`, JSON.stringify(records));
-        // Also keep default cache updated as backup
+        // Cap persisted history in localStorage to 40 items to avoid exhausting 5MB browser quota
+        persistSubset(records.slice(0, 40));
         if (activeUid !== 'default') {
-            localStorage.setItem(`scanner_history_${listType}_default`, JSON.stringify(records));
+            try { localStorage.removeItem(`scanner_history_${listType}_default`); } catch (_) {}
         }
     } catch (e) {
-        console.warn(`[History Cache] Failed to save 100% of history to localStorage for ${key}, trying with 50 records limit...`, e);
         try {
-            const smallerRecords = records.slice(0, 50);
-            localStorage.setItem(`scanner_history_${listType}_${activeUid}`, JSON.stringify(smallerRecords));
-        } catch (innerErr) {
-            console.error(`[History Cache] Failed to write records to localStorage for ${key}. Relying on in-memory cache only.`, innerErr);
+            persistSubset(records.slice(0, 15));
+        } catch (_) {
+            // Rely on in-memory cache silently if storage is critically full
         }
     }
     

@@ -1,4 +1,6 @@
 import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
 import axios, { AxiosRequestConfig } from 'axios';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { binanceRateLimiter } from '../../../services/binanceRateLimiter';
@@ -35,10 +37,145 @@ export class SystemHealthGuard extends EventEmitter {
   private checkIntervalTimer: NodeJS.Timeout | null = null;
   private authProbeFn: (() => Promise<boolean>) | null = null;
   private isProbing: boolean = false;
+  private ipWhitelistLru: string[] = [];
+  private readonly MAX_IP_WHITELIST = 35;
+  private readonly IP_WHITELIST_FILE = path.join(process.cwd(), 'data', 'ip_whitelist.json');
+  private realTradingBinanceActive: boolean = false;
+  private lastIpAlertByIp: Map<string, number> = new Map();
+  private lastGlobalIpAlertAt: number = 0;
+  private readonly IP_ALERT_COOLDOWN_MS = 60_000;
 
   private constructor() {
     super();
+    this.loadIpWhitelistFromDisk();
     this.startActiveProbing();
+  }
+
+  private loadIpWhitelistFromDisk(): void {
+    try {
+      if (fs.existsSync(this.IP_WHITELIST_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(this.IP_WHITELIST_FILE, 'utf-8'));
+        if (parsed && Array.isArray(parsed.pool)) {
+          const seen = new Set<string>();
+          const cleanPool: string[] = [];
+          for (const raw of parsed.pool) {
+            const ip = typeof raw === 'string' ? raw.trim() : '';
+            if (ip && !seen.has(ip)) {
+              seen.add(ip);
+              cleanPool.push(ip);
+              if (cleanPool.length >= this.MAX_IP_WHITELIST) break;
+            }
+          }
+          this.ipWhitelistLru = cleanPool;
+          if (cleanPool.length > 0 && !this.currentIp) {
+            this.currentIp = cleanPool[0];
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  private saveIpWhitelistToDisk(): void {
+    try {
+      const dir = path.dirname(this.IP_WHITELIST_FILE);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(
+        this.IP_WHITELIST_FILE,
+        JSON.stringify({ updatedAt: Date.now(), pool: this.ipWhitelistLru }, null, 2),
+        'utf-8'
+      );
+    } catch (_) {}
+  }
+
+  public getIpWhitelist(): string[] {
+    return [...this.ipWhitelistLru];
+  }
+
+  public isRealTradingBinanceActive(): boolean {
+    return this.realTradingBinanceActive;
+  }
+
+  public syncIpWhitelistFromClient(pool: string[], realTradingBinanceActive?: boolean): string[] {
+    if (typeof realTradingBinanceActive === 'boolean') {
+      this.realTradingBinanceActive = realTradingBinanceActive;
+      if (!realTradingBinanceActive && this.currentStatus === SystemStatus.IP_DRIFT_LOCK) {
+        this.currentStatus = SystemStatus.HEALTHY;
+        this.lastError = null;
+      }
+    }
+    if (Array.isArray(pool)) {
+      const merged: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of [...pool, ...this.ipWhitelistLru]) {
+        const ip = typeof raw === 'string' ? raw.trim() : '';
+        if (ip && ip !== '未知' && ip !== '未检测到' && !seen.has(ip)) {
+          seen.add(ip);
+          merged.push(ip);
+          if (merged.length >= this.MAX_IP_WHITELIST) break;
+        }
+      }
+      this.ipWhitelistLru = merged;
+      if (merged.length > 0) {
+        this.currentIp = merged[0];
+      }
+      this.saveIpWhitelistToDisk();
+    }
+    return this.getIpWhitelist();
+  }
+
+  public clearIpWhitelist(): void {
+    this.ipWhitelistLru = [];
+    this.lastIpAlertByIp.clear();
+    this.lastGlobalIpAlertAt = 0;
+    if (this.currentStatus === SystemStatus.IP_DRIFT_LOCK) {
+      this.currentStatus = SystemStatus.HEALTHY;
+      this.lastError = null;
+    }
+    this.saveIpWhitelistToDisk();
+  }
+
+  public recordOrRefreshIp(rawIp: string): { isNew: boolean; isInitialSeed: boolean; previousIp: string | null } {
+    const ip = (rawIp || '').trim();
+    if (!ip || ip === '未知' || ip === '未检测到') {
+      return { isNew: false, isInitialSeed: false, previousIp: this.currentIp };
+    }
+    if (this.ipWhitelistLru.length === 0) {
+      this.ipWhitelistLru = [ip];
+      this.currentIp = ip;
+      this.saveIpWhitelistToDisk();
+      return { isNew: false, isInitialSeed: true, previousIp: null };
+    }
+    const existingIdx = this.ipWhitelistLru.indexOf(ip);
+    if (existingIdx >= 0) {
+      if (existingIdx > 0) {
+        this.ipWhitelistLru = [ip, ...this.ipWhitelistLru.filter((_, i) => i !== existingIdx)];
+        this.saveIpWhitelistToDisk();
+      }
+      this.currentIp = ip;
+      return { isNew: false, isInitialSeed: false, previousIp: this.previousIp };
+    }
+    const previousLatest = this.ipWhitelistLru[0] || this.currentIp;
+    this.previousIp = previousLatest;
+    this.ipWhitelistLru = [ip, ...this.ipWhitelistLru].slice(0, this.MAX_IP_WHITELIST);
+    this.currentIp = ip;
+    this.saveIpWhitelistToDisk();
+    return { isNew: true, isInitialSeed: false, previousIp: previousLatest };
+  }
+
+  private canTriggerIpAlert(ip: string): boolean {
+    const now = Date.now();
+    const lastIpAt = this.lastIpAlertByIp.get(ip) || 0;
+    if (now - lastIpAt < this.IP_ALERT_COOLDOWN_MS) return false;
+    if (now - this.lastGlobalIpAlertAt < this.IP_ALERT_COOLDOWN_MS) return false;
+    this.lastIpAlertByIp.set(ip, now);
+    this.lastGlobalIpAlertAt = now;
+    if (this.lastIpAlertByIp.size > 100) {
+      const oldest = this.lastIpAlertByIp.keys().next().value;
+      if (oldest) this.lastIpAlertByIp.delete(oldest);
+    }
+    return true;
   }
 
   public static getInstance(): SystemHealthGuard {
@@ -87,11 +224,23 @@ export class SystemHealthGuard extends EventEmitter {
     }
   }
 
-  public triggerIpDrift(newIp: string, errorMsg: string = '币安拦截 -2015：IP未在白名单或发生漂移'): void {
-    if (this.currentIp && this.currentIp !== newIp) {
-      this.previousIp = this.currentIp;
+  public triggerIpDrift(newIp: string, errorMsg: string = '币安拦截 -2015：IP未在白名单或发生漂移', forceFromApiError: boolean = false): void {
+    const cleanIp = (newIp || '').trim();
+    if (!this.realTradingBinanceActive && !forceFromApiError) {
+      this.recordOrRefreshIp(cleanIp);
+      return;
     }
-    this.currentIp = newIp;
+    const { isNew, previousIp } = this.recordOrRefreshIp(cleanIp);
+    if (!forceFromApiError && !isNew) {
+      return;
+    }
+    if (cleanIp && !this.canTriggerIpAlert(cleanIp)) {
+      return;
+    }
+    if (previousIp && previousIp !== cleanIp) {
+      this.previousIp = previousIp;
+    }
+    this.currentIp = cleanIp || this.currentIp;
     this.lastError = errorMsg;
     const wasAlreadyLocked = this.currentStatus === SystemStatus.IP_DRIFT_LOCK;
     this.currentStatus = SystemStatus.IP_DRIFT_LOCK;
@@ -203,14 +352,15 @@ export class SystemHealthGuard extends EventEmitter {
       this.isProbing = true;
 
       try {
-        // 1. IP 漂移主动检测
+        // 1. IP 漂移主动检测（基于 35 个历史 IP LRU 白名单 + 仅实盘告警 + 60秒防抖）
         const detectedIp = await this.detectPublicIpWithProxy();
-        if (detectedIp && this.currentIp && detectedIp !== this.currentIp) {
-          console.warn(`[SystemHealthGuard] 探针检测到出口 IP 变动: ${this.currentIp} -> ${detectedIp}`);
-          this.triggerIpDrift(detectedIp, `主动探针检测到出口 IP 漂移为: ${detectedIp}`);
-          return;
-        } else if (detectedIp && !this.currentIp) {
-          this.currentIp = detectedIp;
+        if (detectedIp) {
+          const { isNew, previousIp } = this.recordOrRefreshIp(detectedIp);
+          if (isNew && this.realTradingBinanceActive) {
+            console.warn(`[SystemHealthGuard] 探针检测到全新未知出口 IP: ${previousIp || '初始'} -> ${detectedIp}`);
+            this.triggerIpDrift(detectedIp, `主动探针检测到全新出口 IP: ${detectedIp}`, false);
+            return;
+          }
         }
 
         // 🔒 若当前处于 429/418 全局熔断静默期或高权重期，绝对禁止发送 /fapi/v1/ping 刺激币安防火墙

@@ -46,8 +46,11 @@ export const BacktesterControls: React.FC<Props> = ({
                 <input 
                     type="number" 
                     className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs text-white font-mono" 
-                    value={limit}
-                    onChange={(e) => setLimit(parseInt(e.target.value))}
+                    value={Number.isFinite(limit) ? limit : 0}
+                    onChange={(e) => {
+                        const parsed = parseInt(e.target.value, 10);
+                        setLimit(Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
+                    }}
                 />
             </div>
             <div className="flex items-end">

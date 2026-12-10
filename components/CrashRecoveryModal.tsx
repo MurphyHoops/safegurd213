@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, ShieldCheck, Download, Trash2, Clock, Activity, Cpu, HardDrive } from 'lucide-react';
+import { AlertTriangle, ShieldCheck, Download, Clock, Activity, Cpu, HardDrive } from 'lucide-react';
 import { FlightAction } from '../services/flightRecorder';
 
 export interface CrashDumpRecord {

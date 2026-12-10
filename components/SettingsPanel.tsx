@@ -12,8 +12,10 @@ import { SystemCoreModule } from '../modules/system-core';
 import { UserGuideModule } from '../modules/user-guide';
 import { BacktesterModule } from '../modules/backtester/BacktesterModule';
 import { SystemMonitorModule } from '../modules/system-monitor/SystemMonitorUI';
-import { Terminal } from 'lucide-react';
+import { Terminal, Radar } from 'lucide-react';
 import { ErrorBoundary } from './ErrorBoundary';
+import { ScoutUnifiedHub } from './ScoutUnifiedHub';
+import { priceRegistry } from '../services/priceRegistry';
 
 import ModuleHeader from './Settings/ModuleHeader';
 import { GlobalProcessGuard } from './Settings/GlobalProcessGuard';
@@ -45,6 +47,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
     
     const [expandedModule, setExpandedModule] = useState<number | null>(6); // Default to User Guide
     const [showStrategy43Info, setShowStrategy43Info] = useState(false);
+    const [showScoutProPanel, setShowScoutProPanel] = useState(false);
     
     // --- System Guard State (Lifted Up) ---
     const [wakeLock, setWakeLock] = useState<any>(null);
@@ -55,6 +58,15 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         let lock: any = null;
         let isMounted = true;
         let isRequesting = false;
+        let handleInteraction: (() => Promise<void>) | null = null;
+
+        const clearInteractionListeners = () => {
+            if (handleInteraction) {
+                document.removeEventListener('click', handleInteraction);
+                document.removeEventListener('touchstart', handleInteraction);
+                handleInteraction = null;
+            }
+        };
 
         const requestWakeLock = async () => {
             if (!isMounted || lock || isRequesting || !('wakeLock' in navigator)) return;
@@ -71,10 +83,10 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
             } catch (err: any) {
                 console.warn('Auto wake lock failed:', err.message);
                 // If it failed due to NotAllowedError, we can try again on first user interaction
-                if (err.name === 'NotAllowedError') {
-                    const handleInteraction = async () => {
-                        document.removeEventListener('click', handleInteraction);
-                        document.removeEventListener('touchstart', handleInteraction);
+                if (err.name === 'NotAllowedError' && isMounted) {
+                    clearInteractionListeners();
+                    handleInteraction = async () => {
+                        clearInteractionListeners();
                         await requestWakeLock();
                     };
                     document.addEventListener('click', handleInteraction);
@@ -100,6 +112,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         
         return () => {
             isMounted = false;
+            clearInteractionListeners();
             if (lock) {
                 lock.release().catch(console.error);
             }
@@ -347,6 +360,51 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                     <SystemMonitorModule />
                 </ErrorBoundary>
             )}
+
+            {/* MODULE 9: SCOUT PRO WORKBENCH */}
+            <ModuleHeader
+                id={9}
+                icon={Radar}
+                title="侦察兵工作台"
+                subtitle="Scout Radar & 6-Tier"
+                active={expandedModule === 9}
+                colorClass="bg-cyan-900/50 text-cyan-300"
+                onClick={(id) => {
+                    toggleModule(id);
+                    if (expandedModule !== 9) {
+                        setShowScoutProPanel(true);
+                    }
+                }}
+            />
+            {expandedModule === 9 && (
+                <div className="p-3 bg-slate-950/80 border-b border-slate-800 space-y-2.5 text-xs">
+                    <div className="p-2.5 rounded-lg bg-slate-900/90 border border-cyan-500/20 text-slate-300 leading-relaxed">
+                        <div className="font-semibold text-cyan-300 mb-1">侦察兵四大功能分区 &amp; 搜人雷达</div>
+                        <p className="text-[11px] text-slate-400">
+                            支持全网搜索 OKX / 币安带单员（优先公开持仓免跟单直连）、3 分钟模拟盘零成本试跑、原版 vs 防爆仓双轨对比及 6 级版本激活。
+                        </p>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => setShowScoutProPanel(true)}
+                        className="w-full py-2 px-3 rounded-lg bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-semibold shadow-sm transition-all flex items-center justify-center gap-1.5"
+                    >
+                        <Radar className="w-3.5 h-3.5" />
+                        打开侦察兵四大分区工作台
+                    </button>
+                </div>
+            )}
+
+            <ErrorBoundary moduleName="侦察兵统一控制台 (Scout Unified Hub)">
+                <ScoutUnifiedHub
+                    isOpen={showScoutProPanel}
+                    onClose={() => setShowScoutProPanel(false)}
+                    defaultTab="config"
+                    getMarkPrice={(symbol) => priceRegistry.getPrice(symbol)}
+                    systemSettings={settings.system}
+                    onUpdateSystemSetting={(key, value) => handleChange('system', key, value)}
+                />
+            </ErrorBoundary>
         </div>
     );
 });

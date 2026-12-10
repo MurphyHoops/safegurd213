@@ -12,14 +12,9 @@ import {
   Minus,
   Activity,
   Maximize2,
-  Play,
-  Square,
   Download,
   Settings,
-  History,
-  Zap,
-  Clock,
-  Loader2,
+  Filter,
 } from "lucide-react";
 import { audioService } from "../services/audioService";
 import { getVolume8am } from "../services/volume8amService";
@@ -135,6 +130,7 @@ import { eventBus } from "../core/EventBus";
 import { CoinContextMenu, CoinContextMenuState } from "./CoinContextMenu";
 import { QuickTradeModal } from "./QuickTradeModal";
 import { DomTrackerWidget } from "./DomTrackerWidget";
+import { FunnelBottleneckInspector } from "./FunnelBottleneckInspector";
 
 // --- ALL ATOMIC MODULES ---
 import { MarketScannerModule } from "../modules/market-scanner";
@@ -192,6 +188,7 @@ const MemoizedMomentumAuditModule = React.memo(MomentumAuditModule, (prev, next)
          prev.list3Config === next.list3Config &&
          prev.strategyId === next.strategyId &&
          prev.isBackground === next.isBackground &&
+         prev.isActive === next.isActive &&
          prev.actionConfig === next.actionConfig;
 });
 
@@ -207,7 +204,9 @@ import { preloadAllHistories, useAutoHistoryLogger, migrateDefaultHistoryToUser 
 import {
   ScannerItem,
   ActionConfig,
+  List2Config,
   List3Config,
+  List4Config,
   ScanConfig,
 } from "./Scanner/scannerTypes";
 import { SymbolFilterDiagnosticBar } from "./SymbolFilterDiagnosticBar";
@@ -1535,6 +1534,85 @@ const UnconfiguredColumn: React.FC<{
   );
 };
 
+const sanitizeLegacyStrategiesAndAutoOpenDefaults = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const MIGRATION_KEY = 'SCANNER_AUTO_OPEN_SAFETY_V1';
+    if (localStorage.getItem(MIGRATION_KEY) === '1') return;
+
+    let selectedId = 'strat-1';
+    try {
+      const rawSel = localStorage.getItem('SCANNER_SELECTED_STRATEGY_ID');
+      if (rawSel) selectedId = JSON.parse(rawSel) || 'strat-1';
+    } catch {}
+
+    const rawStrats = localStorage.getItem('SCANNER_STRATEGIES_LIST');
+    if (rawStrats) {
+      const parsedStrats = JSON.parse(rawStrats);
+      if (Array.isArray(parsedStrats)) {
+        let stratsChanged = false;
+        const updatedStrats = parsedStrats.map((s: any) => {
+          if (!s || !s.id) return s;
+          if (s.id === 'strat-2' && s.active === true && !s.unconfigured && selectedId !== 'strat-2') {
+            const userConfiguredStrat2 = Boolean(
+              localStorage.getItem('SCANNER_ACTION_CONFIG_strat-2') ||
+              localStorage.getItem('SCANNER_CONFIG_24H_strat-2') ||
+              localStorage.getItem('SCANNER_CONFIG_8AM_strat-2') ||
+              localStorage.getItem('SCANNER_LIST2_CONFIG_strat-2')
+            );
+            if (!userConfiguredStrat2) {
+              stratsChanged = true;
+              try {
+                const rawL4S2 = localStorage.getItem('SCANNER_LIST4_CONFIG_strat-2');
+                if (rawL4S2) {
+                  const pL4 = JSON.parse(rawL4S2);
+                  if (pL4 && typeof pL4 === 'object' && pL4.autoExecute === true) {
+                    localStorage.setItem('SCANNER_LIST4_CONFIG_strat-2', JSON.stringify({ ...pL4, autoExecute: false }));
+                  }
+                }
+                const rawL3S2 = localStorage.getItem('SCANNER_LIST3_CONFIG_strat-2');
+                if (rawL3S2) {
+                  const pL3 = JSON.parse(rawL3S2);
+                  if (pL3 && typeof pL3 === 'object' && pL3.autoSimOpen === true) {
+                    localStorage.setItem('SCANNER_LIST3_CONFIG_strat-2', JSON.stringify({ ...pL3, autoSimOpen: false }));
+                  }
+                }
+              } catch {}
+              return { ...s, active: false, unconfigured: true };
+            }
+          }
+
+          try {
+            const rawL3 = localStorage.getItem(`SCANNER_LIST3_CONFIG_${s.id}`) ||
+                          (s.id === 'strat-1' ? localStorage.getItem('SCANNER_LIST3_CONFIG') : null);
+            const rawL4 = localStorage.getItem(`SCANNER_LIST4_CONFIG_${s.id}`) ||
+                          (s.id === 'strat-1' ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
+            if (rawL3 && rawL4) {
+              const pL3 = JSON.parse(rawL3);
+              const pL4 = JSON.parse(rawL4);
+              if (pL3 && pL3.autoSimOpen === false && pL4 && pL4.autoExecute === true) {
+                const fixedL4 = JSON.stringify({ ...pL4, autoExecute: false });
+                localStorage.setItem(`SCANNER_LIST4_CONFIG_${s.id}`, fixedL4);
+                if (s.id === 'strat-1') {
+                  localStorage.setItem('SCANNER_LIST4_CONFIG', fixedL4);
+                }
+              }
+            }
+          } catch {}
+
+          return s;
+        });
+
+        if (stratsChanged) {
+          localStorage.setItem('SCANNER_STRATEGIES_LIST', JSON.stringify(updatedStrats));
+        }
+      }
+    }
+
+    localStorage.setItem(MIGRATION_KEY, '1');
+  } catch {}
+};
+
 const ScannerDashboardInner: React.FC<
   Props & {
     setBacktestKlines: (map: Record<string, Record<string, KLine[]>>) => void;
@@ -1634,13 +1712,18 @@ const ScannerDashboardInner: React.FC<
     }
   }, [backtestPositions, onBacktestPositionsUpdate]);
 
+  useState(() => {
+    sanitizeLegacyStrategiesAndAutoOpenDefaults();
+    return true;
+  });
+
   // --- MULTI-STRATEGY CONCURRENT MONITORING STATE ---
   const [strategies, setStrategies] = usePersistedState<StrategyItem[]>(
     "SCANNER_STRATEGIES_LIST",
     [
       { id: "strat-1", name: "自动选币 1", active: true },
-      { id: "strat-2", name: "自动选币 2", active: true },
-      { id: "strat-3", name: "自动选币 3", active: false },
+      { id: "strat-2", name: "自动选币 2", active: false, unconfigured: true },
+      { id: "strat-3", name: "自动选币 3", active: false, unconfigured: true },
     ]
   );
   const [selectedStrategyId, setSelectedStrategyId] = usePersistedState<string>(
@@ -1680,6 +1763,20 @@ const ScannerDashboardInner: React.FC<
     isOpen: false,
     symbol: '',
   });
+
+  const [funnelInspectorState, setFunnelInspectorState] = useState<{
+    isOpen: boolean;
+    symbol?: string;
+  }>({ isOpen: false });
+
+  useEffect(() => {
+    const unsub = eventBus.subscribe('OPEN_FUNNEL_INSPECTOR', (payload: { symbol?: string } | undefined) => {
+      setFunnelInspectorState({ isOpen: true, symbol: payload?.symbol });
+    });
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, []);
 
   const strategiesRef = useRef(strategies);
   strategiesRef.current = strategies;
@@ -1751,6 +1848,10 @@ const ScannerDashboardInner: React.FC<
     setList1InstantCandidates(cachedList1);
     setList2Results(loadState<ScannerItem[]>(`SCANNER_LIST2_${id}`, []));
     setList3Results(loadState<ScannerItem[]>(`SCANNER_LIST3_${id}`, []));
+    setList2AllResults([]);
+    setList3Config(null);
+    setList4ResultsSnapshot([]);
+    setList4ConfigSnapshot(null);
   }, [setSelectedStrategyId]);
 
   handleSelectStrategyRef.current = handleSelectStrategy;
@@ -2429,6 +2530,20 @@ const ScannerDashboardInner: React.FC<
     });
   }, []);
   const [list3Config, setList3Config] = useState<List3Config | null>(null);
+  const [list2AllResults, setList2AllResults] = useState<ScannerItem[]>([]);
+  const [list2ConfigSnapshot, setList2ConfigSnapshot] = useState<List2Config | null>(null);
+  const [list4ResultsSnapshot, setList4ResultsSnapshot] = useState<ScannerItem[]>([]);
+  const [list4ConfigSnapshot, setList4ConfigSnapshot] = useState<List4Config | null>(null);
+
+  const handleAllList2Update = useCallback((items: ScannerItem[], cfg: List2Config) => {
+    setList2AllResults(items);
+    setList2ConfigSnapshot(cfg);
+  }, []);
+
+  const handleList4Snapshot = useCallback((items: ScannerItem[], cfg: List4Config) => {
+    setList4ResultsSnapshot(items);
+    setList4ConfigSnapshot(cfg);
+  }, []);
 
   const handleList3ConfigUpdate = useCallback((newConfig: List3Config | null) => {
     setList3Config(prev => {
@@ -2568,6 +2683,9 @@ const ScannerDashboardInner: React.FC<
   const currentPricesRef = useRef<Record<string, number>>({});
   const scanConfigRef = useRef<ScanConfig | null>(null);
   const list1CandidatesRef = useRef<ScannerItem[]>([]);
+  const list3ConfigRef = useRef<List3Config | null>(null);
+  const list4ConfigSnapshotRef = useRef<List4Config | null>(null);
+  const activeModeRef = useRef<"24H" | "8AM">("24H");
   // 🔒 [调度执行器防并发重复开仓在途保护表]
   const inFlightTradeSymbolsRef = useRef<Map<string, number>>(new Map());
   // 🔒 [一键清仓/手动平仓防自动复开硬锁黑名单]
@@ -2640,6 +2758,9 @@ const ScannerDashboardInner: React.FC<
   currentPricesRef.current = currentPrices;
   scanConfigRef.current = scanConfig;
   list1CandidatesRef.current = list1Candidates;
+  list3ConfigRef.current = list3Config;
+  list4ConfigSnapshotRef.current = list4ConfigSnapshot;
+  activeModeRef.current = activeMode;
 
   const executeTradeSafe = useCallback(
     (
@@ -2753,6 +2874,99 @@ const ScannerDashboardInner: React.FC<
       const isManual = reason?.includes("Manual") || reason?.includes("MANUAL") || reason?.includes("手动") || reason?.includes("快速开仓") || Boolean((extraProps as any)?.isManual);
       const isList4 = reason.includes("列表4");
       const isAuto = (reason.includes("Auto") || isList4) && !reason.includes("List1 Auto");
+
+      // 🛡️ [策略启停硬门禁] 未开启/未配置的策略严禁在后台或前台自动开仓
+      const targetStrategyObj = (strategiesRef.current || []).find(s => s.id === targetStratId);
+      if (!isManual && !(extraProps as any)?.isReopened && targetStrategyObj && (!targetStrategyObj.active || targetStrategyObj.unconfigured)) {
+        if (onLog) {
+          onLog(
+            "WARNING",
+            `🛡️ [策略停用拦截] 策略「${targetStrategyObj.name} (${targetStratId})」处于停用/未配置状态，拦截自动开仓 (${cleanSymbol})。`,
+          );
+        }
+        console.warn(`[Trade Reject] Strategy ${targetStratId} is inactive/unconfigured for ${cleanSymbol}`);
+        return false;
+      }
+
+      // 🛡️ [列表1立即开/续开开关硬门禁 (Fail-Closed)]
+      const isList1Instant = !isManual && reason.includes('[列表1·立即开');
+      const isList1Reopen = !isManual && reason.includes('[列表1·平仓后续开');
+      if (isList1Instant || isList1Reopen) {
+        let targetScanCfg: Partial<ScanConfig> | null =
+          targetStratId === selectedStrategyId ? scanConfigRef.current : null;
+        if (!targetScanCfg) {
+          try {
+            const modeKey = activeModeRef.current === '8AM' ? '8AM' : '24H';
+            const rawScan = localStorage.getItem(`SCANNER_CONFIG_${modeKey}_${targetStratId}`) ||
+                            (targetStratId === 'strat-1' ? localStorage.getItem(`SCANNER_CONFIG_${modeKey}`) : null);
+            if (rawScan) targetScanCfg = JSON.parse(rawScan);
+          } catch {}
+        }
+        const allowedL1 = isList1Reopen
+          ? targetScanCfg?.instantReopenEnabled === true
+          : targetScanCfg?.instantOpenEnabled === true;
+        if (!allowedL1) {
+          if (onLog) {
+            onLog(
+              "WARNING",
+              `🛡️ [列表1开关拦截] 策略「${targetStrategyObj?.name || targetStratId}」的列表1「${isList1Reopen ? '平仓后续开' : '立即开'}」开关处于关闭状态，拦截 ${cleanSymbol} 自动开仓。`,
+            );
+          }
+          console.warn(`[Trade Reject] List 1 ${isList1Reopen ? 'instantReopenEnabled' : 'instantOpenEnabled'} is OFF for ${targetStratId} (${cleanSymbol})`);
+          return false;
+        }
+      }
+
+      // 🛡️ [列表3 + 列表4开仓开关硬门禁 (Fail-Closed)] 必须同时满足持久化的列表3「自动策略开仓」与列表4「自动执行开仓」均明确为 true
+      if (isList4 && !isManual) {
+        let list4AutoEnabled = false;
+        let list3AutoEnabled = scannerMode === "BACKTEST";
+        try {
+          const rawL4 = localStorage.getItem(`SCANNER_LIST4_CONFIG_${targetStratId}`) ||
+                        ((targetStratId === 'strat-1' || scannerMode === 'BACKTEST') ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
+          if (rawL4) {
+            const parsedL4 = JSON.parse(rawL4);
+            if (parsedL4 && parsedL4.autoExecute === true) {
+              list4AutoEnabled = true;
+            }
+          }
+          if (
+            scannerMode !== "BACKTEST" &&
+            targetStratId === selectedStrategyId &&
+            list4ConfigSnapshotRef.current &&
+            list4ConfigSnapshotRef.current.autoExecute !== true
+          ) {
+            list4AutoEnabled = false;
+          }
+
+          if (scannerMode !== "BACKTEST") {
+            if (targetStratId === selectedStrategyId && list3ConfigRef.current) {
+              list3AutoEnabled = list3ConfigRef.current.autoSimOpen === true;
+            } else {
+              const rawL3 = localStorage.getItem(`SCANNER_LIST3_CONFIG_${targetStratId}`) ||
+                            (targetStratId === 'strat-1' ? localStorage.getItem('SCANNER_LIST3_CONFIG') : null);
+              if (rawL3) {
+                const parsedL3 = JSON.parse(rawL3);
+                if (parsedL3 && parsedL3.autoSimOpen === true) {
+                  list3AutoEnabled = true;
+                }
+              }
+            }
+          }
+        } catch {}
+
+        if (!list4AutoEnabled || !list3AutoEnabled) {
+          if (onLog) {
+            onLog(
+              "WARNING",
+              `🛡️ [列表3/列表4开关拦截] 策略「${targetStrategyObj?.name || targetStratId}」的开仓开关未完全开启 (列表3:${list3AutoEnabled ? '开' : '关'} / 列表4:${list4AutoEnabled ? '开' : '关'})，拦截 ${cleanSymbol} 自动开仓。`,
+            );
+          }
+          console.warn(`[Trade Reject] List 3 (${list3AutoEnabled}) or List 4 (${list4AutoEnabled}) auto-open is OFF for strategy ${targetStratId} (${cleanSymbol})`);
+          return false;
+        }
+      }
+
       if (!config.enabled && !isManual && !isList4) {
         if (onLog)
           onLog(
@@ -3721,6 +3935,15 @@ const ScannerDashboardInner: React.FC<
             </div>
             <div className="flex items-center gap-3">
               <button
+                type="button"
+                onClick={() => setFunnelInspectorState({ isOpen: true })}
+                className="flex items-center gap-1.5 px-3 py-1 bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/40 text-cyan-200 hover:text-white rounded text-xs font-bold transition-all cursor-pointer shrink-0"
+                title="单币漏斗卡点透视：只读诊断某币卡在列表1→2→3→4或开仓门禁的哪一步"
+              >
+                <Filter size={13} className="text-cyan-400" />
+                <span>🔍 漏斗透视</span>
+              </button>
+              <button
                 onClick={() => setShowDownloadModal(true)}
                 className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 border border-blue-400/50 text-white rounded text-xs font-bold shadow-lg shadow-blue-950/50 transition-all cursor-pointer shrink-0 animate-pulse"
                 title="获取 Windows PC 桌面专属挂机客户端 (.exe)"
@@ -3888,6 +4111,7 @@ const ScannerDashboardInner: React.FC<
                     strategyId={selectedStrategyId}
                     activePositions={filteredPositions || currentPositions}
                     executeTradeSafe={executeTradeSafe}
+                    onAllList2Update={handleAllList2Update}
                   />
                 )}
               </ErrorBoundary>
@@ -3964,6 +4188,8 @@ const ScannerDashboardInner: React.FC<
                     actionConfig={actionConfig}
                     onLog={onLog}
                     strategyId={selectedStrategyId}
+                    isActive={strategies.find(s => s.id === selectedStrategyId)?.active !== false}
+                    onList4Snapshot={handleList4Snapshot}
                   />
                 )}
               </ErrorBoundary>
@@ -4081,6 +4307,7 @@ const ScannerDashboardInner: React.FC<
           currentPrice={chartData.currentPrice}
           list2Config={chartData.list2Config}
           list4Config={chartData.list4Config}
+          triggerSources={chartData.triggerSources}
           highlightTime={chartData.highlightTime}
           extraLines={chartData.extraLines}
           directMode={directMode}
@@ -4098,7 +4325,8 @@ const ScannerDashboardInner: React.FC<
               ...prev,
               symbol: newSymbol,
               tf: newTf || prev.tf,
-              timeframe: newTf || prev.timeframe
+              timeframe: newTf || prev.timeframe,
+              triggerSources: newSymbol === prev.symbol ? prev.triggerSources : undefined
             } : null);
           }}
           lookbackDays={chartData.lookbackDays}
@@ -4190,7 +4418,8 @@ const ScannerDashboardInner: React.FC<
           <BackgroundStrategyRunner
             key={strat.id}
             strategyId={strat.id}
-            active={strat.active && !scanConfig.useCustomOnly}
+            active={strat.active}
+            strategyEnabled={strat.active}
             networkStatus={networkStatus}
             currentPrices={currentPrices}
             currentPositions={currentPositions}
@@ -4244,6 +4473,45 @@ const ScannerDashboardInner: React.FC<
           );
         }}
       />
+
+      {/* Single-Coin Funnel Bottleneck Inspector (Read-Only, Zero Network Overhead) */}
+      <FunnelBottleneckInspector
+        isOpen={funnelInspectorState.isOpen}
+        initialSymbol={funnelInspectorState.symbol}
+        onClose={() => setFunnelInspectorState(prev => ({ ...prev, isOpen: false }))}
+        strategyId={selectedStrategyId}
+        strategyName={strategies.find(s => s.id === selectedStrategyId)?.name}
+        strategyActive={strategies.find(s => s.id === selectedStrategyId)?.active !== false}
+        strategyUnconfigured={Boolean(isUnconfigured)}
+        scannerMode={scannerMode}
+        isRealTrading={isRealTrading}
+        isBreakerActive={isBreakerActive}
+        scanConfig={scanConfig}
+        list1Candidates={list1Candidates}
+        list1InstantCandidates={list1InstantCandidates}
+        list2AllResults={list2AllResults}
+        list2PushedResults={list2Results}
+        list2Config={list2ConfigSnapshot}
+        list3Results={list3Results}
+        list3Config={list3Config}
+        list4Results={list4ResultsSnapshot}
+        list4Config={list4ConfigSnapshot}
+        actionConfig={actionConfig}
+        activePositions={filteredPositions || currentPositions}
+        allPositions={currentPositions}
+        currentPrices={currentPrices}
+        onOpenChart={(sym, tf, source, isPreWait) => {
+          const norm = normalizeSymbol(sym);
+          safeSetChartData({
+            symbol: sym,
+            tf: tf || '15m',
+            source: source || 'list2',
+            isPreWait: Boolean(isPreWait),
+            showAuditLines: source === 'list3',
+            currentPrice: currentPrices[norm] || currentPrices[sym] || 0,
+          });
+        }}
+      />
     </div>
   );
 };
@@ -4251,6 +4519,7 @@ const ScannerDashboardInner: React.FC<
 interface BackgroundStrategyRunnerProps {
   strategyId: string;
   active: boolean;
+  strategyEnabled: boolean;
   networkStatus: any;
   currentPrices: Record<string, number>;
   currentPositions: Position[];
@@ -4268,6 +4537,7 @@ interface BackgroundStrategyRunnerProps {
 const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
   strategyId,
   active,
+  strategyEnabled,
   networkStatus,
   currentPrices,
   currentPositions,
@@ -4466,6 +4736,9 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
       entryEmas?: any,
       extraProps?: Partial<Position>,
     ) => {
+      if (!strategyEnabled && !(extraProps as any)?.isManual && !(extraProps as any)?.isReopened) {
+        return false;
+      }
       return executeTradeSafe(
         symbol,
         side,
@@ -4477,7 +4750,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
         { strategyId, customActionConfig: actionConfig, ...extraProps } as any
       );
     },
-    [executeTradeSafe, strategyId, actionConfig]
+    [executeTradeSafe, strategyId, strategyEnabled, actionConfig]
   );
 
   // We filter positions only for this strategyId so that structure / momentum audits run correctly!
@@ -4653,7 +4926,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
         isSyncing={false}
         selectedStrategyId={strategyId}
         isBackground={true}
-        isScanAllowed={active}
+        isScanAllowed={active && !scanConfig.useCustomOnly}
         activeStrategyId={selectedStrategyId}
       />
 
@@ -4753,6 +5026,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
           onLog={onLog}
           strategyId={strategyId}
           isBackground={true}
+          isActive={strategyEnabled}
         />
       )}
     </div>

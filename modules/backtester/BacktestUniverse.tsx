@@ -1,13 +1,12 @@
 
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { AppSettings, AccountData, Position, TradeLog, LogEntry, SystemEvent, PositionSide, KLine } from '../../types';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { AppSettings, Position, PositionSide, KLine } from '../../types';
 import Dashboard from '../../components/Dashboard';
 import SettingsPanel from '../../components/SettingsPanel';
 import TradeLogModal from '../../components/TradeLogModal';
 import { LogCenterModule } from '../log-center';
 import { BacktestScannerDashboard } from './mirrored/BacktestScannerDashboard';
 import { Play, Pause, SkipForward, RotateCcw, X, Clock, TrendingUp, BarChart2, ArrowLeft } from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
 import { useBacktest } from './BacktestContext';
 
 interface BacktestUniverseProps {

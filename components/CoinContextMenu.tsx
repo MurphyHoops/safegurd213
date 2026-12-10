@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Search, Zap, X, ShieldAlert, TrendingUp, TrendingDown } from 'lucide-react';
+import { Search, Zap, X } from 'lucide-react';
 
 export interface CoinContextMenuState {
     visible: boolean;

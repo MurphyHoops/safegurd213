@@ -30,6 +30,10 @@ export interface MainAccountBridgeAdapter {
     targetNotionalUsdt?: number;
     sourceTag: 'COPY_SIGNAL';
     targetExchange?: 'BINANCE' | 'OKX';
+    orderType?: 'MARKET' | 'LIMIT';
+    marginMode?: 'CROSS' | 'ISOLATED';
+    positionMode?: 'HEDGE';
+    tagId?: string;
   }) => Promise<{ filledQty: number; avgPrice: number; targetExchange?: 'BINANCE' | 'OKX' }>;
   /** 主账号执行真实只减仓平仓（仅 LIVE 模式或 OKX 模拟盘模式调用） */
   executeMainCloseOrder: (params: {
@@ -37,6 +41,8 @@ export interface MainAccountBridgeAdapter {
     side: 'LONG' | 'SHORT';
     qty: number;
     targetExchange?: 'BINANCE' | 'OKX';
+    reduceOnly?: boolean;
+    tagId?: string;
   }) => Promise<boolean>;
   /** 将深度亏损的虚拟槽位单向移交至现有防爆仓/动态补仓队列 */
   handoffToAntiLiquidationEngine: (slot: VirtualPositionSlot) => void;
@@ -872,10 +878,12 @@ class CopySignalEngine {
     }
 
     if (!res.ok || !data || !data.success) {
-      const err: any = new Error(
-        data?.error ||
-          `请求 ${isOkx ? '欧易' : isBinanceLead ? '币安公域带单' : '币安'} 代理失败 (HTTP ${res.status})`
-      );
+      const rawErr = String(data?.error || '').trim();
+      const safeErr =
+        rawErr && !/^no message available$/i.test(rawErr)
+          ? rawErr
+          : `请求 ${isOkx ? '欧易' : isBinanceLead ? '币安公域带单' : '币安'} 代理失败 (HTTP ${res.status} · 阶段：拉取公开持仓)，请核对带单 ID 或公开持仓设置`;
+      const err: any = new Error(safeErr);
       err.okxProbeTrace = okxProbeTrace;
       throw err;
     }

@@ -6,6 +6,9 @@ export interface KLine {
     low: number;
     close: number;
     volume: number;
+    quoteVolume?: number;
+    takerBuyBaseVolume?: number;
+    takerBuyQuoteVolume?: number;
 }
 
 export type UnifiedKline = KLine;

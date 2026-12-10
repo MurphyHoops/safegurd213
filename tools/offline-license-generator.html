@@ -1,0 +1,1036 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>带单侦察兵 · 卖家专用《离线发码器》</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b14;
+      --card: #0f172a;
+      --card-inner: #0b1220;
+      --border: #1e293b;
+      --border-focus: #38bdf8;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #06b6d4;
+      --accent-2: #6366f1;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 52%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 920px;
+      margin: 0 auto 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .header {
+      background: linear-gradient(135deg, rgba(15, 23, 42, 0.96), rgba(30, 27, 75, 0.88));
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      border-radius: 16px;
+      padding: 18px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .header h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      color: #fff;
+    }
+    .header p {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 700;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      color: #6ee7b7;
+    }
+    .card {
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      color: #fff;
+    }
+    .step-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 800;
+      margin-right: 8px;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #7dd3fc;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 700px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      body { padding: 10px; }
+    }
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+    }
+    input[type="text"],
+    input[type="number"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--card-inner);
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: #f8fafc;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    select {
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--border-focus);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 82px;
+      word-break: break-all;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      color: #fff;
+      background: #1e293b;
+      transition: filter 0.15s, transform 0.08s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    button:hover { filter: brightness(1.12); }
+    button:active { transform: scale(0.98); }
+    .btn-primary {
+      background: linear-gradient(135deg, #06b6d4, #4f46e5);
+      padding: 12px 18px;
+      font-size: 14px;
+      width: 100%;
+    }
+    .btn-emerald {
+      background: #059669;
+    }
+    .btn-amber {
+      background: #d97706;
+    }
+    .btn-ghost {
+      background: #0b1220;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      padding: 6px 10px;
+      font-size: 11px;
+    }
+    .btn-ghost.active {
+      background: rgba(6, 182, 212, 0.2);
+      border-color: #06b6d4;
+      color: #67e8f9;
+    }
+    .checkbox-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 10px;
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .checkbox-card input {
+      margin-top: 2px;
+      width: 16px;
+      height: 16px;
+      accent-color: #f59e0b;
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .notice {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12px;
+      display: none;
+    }
+    .notice.show { display: block; }
+    .notice.ok {
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      color: #a7f3d0;
+    }
+    .notice.err {
+      background: rgba(244, 63, 94, 0.15);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      color: #fecdd3;
+    }
+    .notice.warn {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fde68a;
+    }
+    .mono-small {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>带单侦察兵 · 卖家专用《离线发码器》</h1>
+        <p>单页纯本地运行（支持手机/电脑直接打开，无需连网、不经任何中转服务器，私钥永不出本机）</p>
+      </div>
+      <div class="badge">Ed25519 离线非对称签名 · S5 协议</div>
+    </div>
+
+    <!-- Step 1: Ed25519 Keypair -->
+    <div class="card">
+      <h2 class="card-title">
+        <span><span class="step-pill">1</span>Ed25519 签名私钥与公钥管理</span>
+        <div class="btn-row">
+          <button type="button" class="btn-amber" id="btnGenKeypair">首次一键生成配套公私钥对</button>
+          <button type="button" class="btn-ghost" id="btnSavePrivLocal">记住私钥到本机浏览器</button>
+          <button type="button" class="btn-ghost" id="btnClearPrivLocal">清空缓存</button>
+        </div>
+      </h2>
+
+      <div>
+        <label class="field-label" for="privKeyInput">卖家 Ed25519 私钥（支持 PKCS8 PEM 或 64 位十六进制种子，绝勿泄露给买家）</label>
+        <textarea id="privKeyInput" placeholder="点击右上角“首次一键生成配套公私钥对”，或粘贴您保存的 -----BEGIN PRIVATE KEY----- ..."></textarea>
+        <div class="hint" id="derivedPubHint">尚未加载有效私钥</div>
+      </div>
+
+      <div id="pubKeyBox" style="display:none;">
+        <label class="field-label" for="pubKeyOutput">
+          配套 Ed25519 公钥（SPKI PEM · 请配置到软件服务端环境变量 SCOUT_LICENSE_PUBLIC_KEY_PEM 或 scoutEntitlements.ts）
+        </label>
+        <textarea id="pubKeyOutput" readonly style="min-height:72px; color:#6ee7b7;"></textarea>
+        <div class="btn-row" style="margin-top:6px;">
+          <button type="button" class="btn-ghost" id="btnCopyPub">复制公钥 PEM</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 2: Customer License Form -->
+    <div class="card">
+      <h2 class="card-title">
+        <span><span class="step-pill">2</span>填写客户订单与授权参数</span>
+        <button type="button" class="btn-ghost" id="btnNewReqNo">生成新单号</button>
+      </h2>
+
+      <div class="grid-2">
+        <div>
+          <label class="field-label" for="machineIdInput">客户设备机器码 (machineId)</label>
+          <input type="text" id="machineIdInput" placeholder="例如：M5-A1B2-C3D4-E5F6" />
+          <div class="hint">由客户在软件“升级/激活弹窗”或申请邮件中提供，一机一码强绑定</div>
+        </div>
+        <div>
+          <label class="field-label" for="requestNoInput">订单 / 申请单号 (requestNo)</label>
+          <input type="text" id="requestNoInput" placeholder="例如：REQ-20261205-001" />
+          <div class="hint">填写客户邮箱中的申请单号，方便对账与防重放追溯</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <label class="field-label" for="tierSelect">授权版本档位 (tier)</label>
+          <select id="tierSelect">
+            <option value="BASIC">普通版 (BASIC · 29U · 模拟8路 / 实盘2路 / 小号1路)</option>
+            <option value="INTERMEDIATE">中级版 (INTERMEDIATE · 69U · 模拟12路 / 实盘5路 / 小号3路)</option>
+            <option value="ADVANCED" selected>高级版 (ADVANCED · 129U · 模拟20路 / 实盘12路 / 小号8路 · 含防爆仓)</option>
+            <option value="VIP">尊享版 (VIP · 299U · 模拟40路 / 实盘30路 / 小号无限 · 含防爆仓)</option>
+            <option value="INSTITUTION">机构版 (INSTITUTION · 699U起 · 全槽位无限 · 含防爆仓)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="daysInput">授权有效天数 (durationDays)</label>
+          <div class="btn-row" style="margin-bottom:6px;">
+            <button type="button" class="btn-ghost day-preset" data-days="7">7天</button>
+            <button type="button" class="btn-ghost day-preset active" data-days="30">30天</button>
+            <button type="button" class="btn-ghost day-preset" data-days="90">90天</button>
+            <button type="button" class="btn-ghost day-preset" data-days="365">365天</button>
+          </div>
+          <input type="number" id="daysInput" min="1" max="3650" value="30" />
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <label class="checkbox-card" for="antiLiqCheckbox">
+          <input type="checkbox" id="antiLiqCheckbox" />
+          <div>
+            <div style="font-weight:800; color:#fde68a;">是否单独包含防爆仓模块 (antiLiqAddon)</div>
+            <div class="hint" id="antiLiqHint" style="color:#cbd5e1;">
+              普通版/中级版单独加购防爆仓 (+19U/+29U) 时请勾选；高级版及以上已默认包含。
+            </div>
+          </div>
+        </label>
+
+        <div>
+          <label class="field-label" for="rebateUidInput">交易所返佣 UID / 备注（选填）</label>
+          <input type="text" id="rebateUidInput" placeholder="选填：如 OKX-12345678 / 续费优惠备注" />
+          <div class="hint">会写入离线授权载荷摘要，便于核对返佣渠道客户身份</div>
+        </div>
+      </div>
+
+      <button type="button" class="btn-primary" id="btnGenerateToken">生成唯一专属授权码 (Ed25519 离线签名)</button>
+      <div id="statusNotice" class="notice"></div>
+    </div>
+
+    <!-- Step 3: Output Token & Customer Reply Template -->
+    <div class="card">
+      <h2 class="card-title">
+        <span><span class="step-pill">3</span>签发结果与 QQ 邮箱回复文案</span>
+        <span class="mono-small" id="verifyBadge"></span>
+      </h2>
+
+      <div>
+        <label class="field-label" for="tokenOutput">客户专属离线授权码 (S5.&lt;payload&gt;.&lt;signature&gt;)</label>
+        <textarea id="tokenOutput" readonly placeholder="点击上方“生成唯一专属授权码”后在此输出..."></textarea>
+        <div class="btn-row" style="margin-top:8px;">
+          <button type="button" class="btn-emerald" id="btnCopyToken">一键复制授权码</button>
+          <button type="button" class="btn-amber" id="btnCopyMail">复制回复邮件文案</button>
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label" for="mailOutput">QQ 邮箱回复模板预览（含激活指引与档位说明）</label>
+        <textarea id="mailOutput" readonly style="min-height:165px; font-family:inherit;"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // Pure-JS BigInt SHA-512 & RFC 8032 Ed25519 (Zero external dependencies,
+      // works identically in file://, HTTP LAN mobile browsers, and desktop)
+      // =========================================================================
+      var MASK64 = 0xffffffffffffffffn;
+      var SHA512_K = [
+        0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+        0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+        0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+        0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+        0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+        0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+        0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+        0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+        0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+        0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+        0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+        0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+        0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+        0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+        0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+        0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+        0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+        0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+        0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+        0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n
+      ];
+      var SHA512_IV = [
+        0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+        0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n
+      ];
+
+      function rotr64(x, n) {
+        return ((x >> BigInt(n)) | (x << BigInt(64 - n))) & MASK64;
+      }
+
+      function sha512(bytes) {
+        var len = bytes.length;
+        var bitLen = BigInt(len) * 8n;
+        var padLen = ((len + 16 + 127) >> 7) << 7;
+        if (padLen < len + 17) padLen += 128;
+        var padded = new Uint8Array(padLen);
+        padded.set(bytes, 0);
+        padded[len] = 0x80;
+        for (var i = 0; i < 8; i++) {
+          padded[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+        }
+
+        var H = SHA512_IV.slice();
+        var W = new Array(80);
+
+        for (var off = 0; off < padLen; off += 128) {
+          for (var t = 0; t < 16; t++) {
+            var idx = off + t * 8;
+            W[t] =
+              (BigInt(padded[idx]) << 56n) |
+              (BigInt(padded[idx + 1]) << 48n) |
+              (BigInt(padded[idx + 2]) << 40n) |
+              (BigInt(padded[idx + 3]) << 32n) |
+              (BigInt(padded[idx + 4]) << 24n) |
+              (BigInt(padded[idx + 5]) << 16n) |
+              (BigInt(padded[idx + 6]) << 8n) |
+              BigInt(padded[idx + 7]);
+          }
+          for (var t2 = 16; t2 < 80; t2++) {
+            var s0 = rotr64(W[t2 - 15], 1) ^ rotr64(W[t2 - 15], 8) ^ (W[t2 - 15] >> 7n);
+            var s1 = rotr64(W[t2 - 2], 19) ^ rotr64(W[t2 - 2], 61) ^ (W[t2 - 2] >> 6n);
+            W[t2] = (W[t2 - 16] + s0 + W[t2 - 7] + s1) & MASK64;
+          }
+
+          var a = H[0], b = H[1], c = H[2], d = H[3];
+          var e = H[4], f = H[5], g = H[6], h = H[7];
+
+          for (var j = 0; j < 80; j++) {
+            var S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            var ch = (e & f) ^ ((~e & MASK64) & g);
+            var temp1 = (h + S1 + ch + SHA512_K[j] + W[j]) & MASK64;
+            var S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            var maj = (a & b) ^ (a & c) ^ (b & c);
+            var temp2 = (S0 + maj) & MASK64;
+
+            h = g; g = f; f = e;
+            e = (d + temp1) & MASK64;
+            d = c; c = b; b = a;
+            a = (temp1 + temp2) & MASK64;
+          }
+
+          H[0] = (H[0] + a) & MASK64;
+          H[1] = (H[1] + b) & MASK64;
+          H[2] = (H[2] + c) & MASK64;
+          H[3] = (H[3] + d) & MASK64;
+          H[4] = (H[4] + e) & MASK64;
+          H[5] = (H[5] + f) & MASK64;
+          H[6] = (H[6] + g) & MASK64;
+          H[7] = (H[7] + h) & MASK64;
+        }
+
+        var out = new Uint8Array(64);
+        for (var k = 0; k < 8; k++) {
+          for (var bIdx = 0; bIdx < 8; bIdx++) {
+            out[k * 8 + (7 - bIdx)] = Number((H[k] >> BigInt(bIdx * 8)) & 0xffn);
+          }
+        }
+        return out;
+      }
+
+      // Ed25519 Constants (RFC 8032)
+      var P = (1n << 255n) - 19n;
+      var L = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+      function mod(a, m) {
+        var r = a % m;
+        return r >= 0n ? r : r + m;
+      }
+
+      function modPow(base, exp, m) {
+        var res = 1n;
+        var b = mod(base, m);
+        var e = exp;
+        while (e > 0n) {
+          if (e & 1n) res = (res * b) % m;
+          b = (b * b) % m;
+          e >>= 1n;
+        }
+        return res;
+      }
+
+      function modInv(a, m) {
+        return modPow(a, m - 2n, m);
+      }
+
+      var D = mod(-121665n * modInv(121666n, P), P);
+      var D2 = mod(2n * D, P);
+      var SQRT_M1 = modPow(2n, (P - 1n) >> 2n, P);
+      var BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+      var BY = 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
+      var BASE_POINT = { x: BX, y: BY, z: 1n, t: mod(BX * BY, P) };
+      var ZERO_POINT = { x: 0n, y: 1n, z: 1n, t: 0n };
+
+      function pointAdd(p1, p2) {
+        var A = mod((p1.y - p1.x) * (p2.y - p2.x), P);
+        var B = mod((p1.y + p1.x) * (p2.y + p2.x), P);
+        var C = mod(p1.t * D2 * p2.t, P);
+        var Dp = mod(2n * p1.z * p2.z, P);
+        var E = mod(B - A, P);
+        var F = mod(Dp - C, P);
+        var G = mod(Dp + C, P);
+        var H = mod(B + A, P);
+        return {
+          x: mod(E * F, P),
+          y: mod(G * H, P),
+          z: mod(F * G, P),
+          t: mod(E * H, P)
+        };
+      }
+
+      function pointDouble(p1) {
+        var A = mod(p1.x * p1.x, P);
+        var B = mod(p1.y * p1.y, P);
+        var C = mod(2n * p1.z * p1.z, P);
+        var H = mod(A + B, P);
+        var xPy = mod(p1.x + p1.y, P);
+        var E = mod(H - mod(xPy * xPy, P), P);
+        var G = mod(A - B, P);
+        var F = mod(C + G, P);
+        return {
+          x: mod(E * F, P),
+          y: mod(G * H, P),
+          z: mod(F * G, P),
+          t: mod(E * H, P)
+        };
+      }
+
+      function scalarMult(pt, scalar) {
+        var q = ZERO_POINT;
+        var p = pt;
+        var s = scalar;
+        while (s > 0n) {
+          if (s & 1n) q = pointAdd(q, p);
+          p = pointDouble(p);
+          s >>= 1n;
+        }
+        return q;
+      }
+
+      function leBytesToBigInt(bytes) {
+        var res = 0n;
+        for (var i = bytes.length - 1; i >= 0; i--) {
+          res = (res << 8n) | BigInt(bytes[i]);
+        }
+        return res;
+      }
+
+      function bigIntToLeBytes32(num) {
+        var out = new Uint8Array(32);
+        var n = mod(num, 1n << 256n);
+        for (var i = 0; i < 32; i++) {
+          out[i] = Number(n & 0xffn);
+          n >>= 8n;
+        }
+        return out;
+      }
+
+      function encodePoint(pt) {
+        var zi = modInv(pt.z, P);
+        var x = mod(pt.x * zi, P);
+        var y = mod(pt.y * zi, P);
+        var bytes = bigIntToLeBytes32(y);
+        if (x & 1n) bytes[31] |= 0x80;
+        return bytes;
+      }
+
+      function decodePoint(bytes) {
+        if (bytes.length !== 32) return null;
+        var yBytes = new Uint8Array(bytes);
+        var xSign = (yBytes[31] & 0x80) !== 0;
+        yBytes[31] &= 0x7f;
+        var y = leBytesToBigInt(yBytes);
+        if (y >= P) return null;
+
+        var y2 = mod(y * y, P);
+        var u = mod(y2 - 1n, P);
+        var v = mod(D * y2 + 1n, P);
+        var v3 = mod(v * v * v, P);
+        var v7 = mod(v3 * v3 * v, P);
+        var uv7 = mod(u * v7, P);
+        var x = mod(u * v3 * modPow(uv7, (P - 5n) >> 3n, P), P);
+
+        var vx2 = mod(v * x * x, P);
+        if (vx2 !== u) {
+          if (vx2 === mod(-u, P)) {
+            x = mod(x * SQRT_M1, P);
+          } else {
+            return null;
+          }
+        }
+        if (x === 0n && xSign) return null;
+        if ((x & 1n) !== (xSign ? 1n : 0n)) {
+          x = mod(P - x, P);
+        }
+        return { x: x, y: y, z: 1n, t: mod(x * y, P) };
+      }
+
+      function clampScalar(hashPrefix32) {
+        var c = new Uint8Array(hashPrefix32);
+        c[0] &= 248;
+        c[31] &= 127;
+        c[31] |= 64;
+        return leBytesToBigInt(c);
+      }
+
+      function ed25519GetPublicKey(seed32) {
+        var h = sha512(seed32);
+        var a = clampScalar(h.slice(0, 32));
+        return encodePoint(scalarMult(BASE_POINT, a));
+      }
+
+      function concatBytes() {
+        var total = 0;
+        for (var i = 0; i < arguments.length; i++) total += arguments[i].length;
+        var out = new Uint8Array(total);
+        var off = 0;
+        for (var j = 0; j < arguments.length; j++) {
+          out.set(arguments[j], off);
+          off += arguments[j].length;
+        }
+        return out;
+      }
+
+      function ed25519Sign(msgBytes, seed32) {
+        var h = sha512(seed32);
+        var a = clampScalar(h.slice(0, 32));
+        var prefix = h.slice(32, 64);
+        var A = encodePoint(scalarMult(BASE_POINT, a));
+
+        var r = mod(leBytesToBigInt(sha512(concatBytes(prefix, msgBytes))), L);
+        var R = encodePoint(scalarMult(BASE_POINT, r));
+        var k = mod(leBytesToBigInt(sha512(concatBytes(R, A, msgBytes))), L);
+        var S = mod(r + k * a, L);
+        return concatBytes(R, bigIntToLeBytes32(S));
+      }
+
+      function ed25519Verify(msgBytes, sigBytes, pubBytes) {
+        if (sigBytes.length !== 64 || pubBytes.length !== 32) return false;
+        var R = decodePoint(sigBytes.slice(0, 32));
+        var A = decodePoint(pubBytes);
+        if (!R || !A) return false;
+        var S = leBytesToBigInt(sigBytes.slice(32, 64));
+        if (S >= L) return false;
+
+        var k = mod(leBytesToBigInt(sha512(concatBytes(sigBytes.slice(0, 32), pubBytes, msgBytes))), L);
+        var lhs = encodePoint(scalarMult(BASE_POINT, S));
+        var rhs = encodePoint(pointAdd(R, scalarMult(A, k)));
+        for (var i = 0; i < 32; i++) {
+          if (lhs[i] !== rhs[i]) return false;
+        }
+        return true;
+      }
+
+      // =========================================================================
+      // Encoding Helpers (PEM SPKI / PKCS8 + Base64URL + UTF-8)
+      // =========================================================================
+      var SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+      var PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+
+      function bytesToBase64(bytes) {
+        var bin = '';
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
+      }
+
+      function base64ToBytes(b64) {
+        var clean = b64.replace(/[\r\n\s]/g, '');
+        var bin = atob(clean);
+        var out = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+
+      function bytesToBase64Url(bytes) {
+        return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      }
+
+      function utf8ToBytes(str) {
+        return new TextEncoder().encode(str);
+      }
+
+      function formatPem(label, derBytes) {
+        var b64 = bytesToBase64(derBytes);
+        var lines = b64.match(/.{1,64}/g) || [b64];
+        return '-----BEGIN ' + label + '-----\n' + lines.join('\n') + '\n-----END ' + label + '-----';
+      }
+
+      function parsePrivateSeedFromInput(raw) {
+        var text = String(raw || '').trim();
+        if (!text) return null;
+
+        if (/^[0-9a-fA-F]{64}$/.test(text)) {
+          var hexOut = new Uint8Array(32);
+          for (var i = 0; i < 32; i++) hexOut[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+          return hexOut;
+        }
+
+        if (text.indexOf('BEGIN PRIVATE KEY') !== -1) {
+          var body = text
+            .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+            .replace(/-----END PRIVATE KEY-----/g, '')
+            .replace(/\s+/g, '');
+          var der = base64ToBytes(body);
+          if (der.length >= 48) {
+            return der.slice(der.length - 32);
+          }
+          throw new Error('PKCS8 私钥长度无效');
+        }
+
+        // Also allow raw base64 32-byte seed or 48-byte DER
+        var rawBytes = base64ToBytes(text);
+        if (rawBytes.length === 32) return rawBytes;
+        if (rawBytes.length >= 48) return rawBytes.slice(rawBytes.length - 32);
+        throw new Error('私钥格式无法识别，请输入 PKCS8 PEM 或 64 位 hex');
+      }
+
+      function getSecureRandom32() {
+        var buf = new Uint8Array(32);
+        if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+          window.crypto.getRandomValues(buf);
+          return buf;
+        }
+        throw new Error('当前浏览器不支持安全随机数生成器 crypto.getRandomValues');
+      }
+
+      // =========================================================================
+      // UI State & Interactions
+      // =========================================================================
+      var STORAGE_PRIV_KEY = 'SCOUT_SELLER_OFFLINE_PRIV_V1';
+      var TIER_LABELS = {
+        BASIC: '普通版 (29U)',
+        INTERMEDIATE: '中级版 (69U)',
+        ADVANCED: '高级版 (129U)',
+        VIP: '尊享版 (299U)',
+        INSTITUTION: '机构版 (699U起)'
+      };
+      var TIER_INCLUDED_ANTI_LIQ = {
+        BASIC: false,
+        INTERMEDIATE: false,
+        ADVANCED: true,
+        VIP: true,
+        INSTITUTION: true
+      };
+
+      var elPriv = document.getElementById('privKeyInput');
+      var elPubBox = document.getElementById('pubKeyBox');
+      var elPub = document.getElementById('pubKeyOutput');
+      var elPubHint = document.getElementById('derivedPubHint');
+      var elMachineId = document.getElementById('machineIdInput');
+      var elRequestNo = document.getElementById('requestNoInput');
+      var elTier = document.getElementById('tierSelect');
+      var elDays = document.getElementById('daysInput');
+      var elAntiLiq = document.getElementById('antiLiqCheckbox');
+      var elAntiLiqHint = document.getElementById('antiLiqHint');
+      var elRebateUid = document.getElementById('rebateUidInput');
+      var elNotice = document.getElementById('statusNotice');
+      var elToken = document.getElementById('tokenOutput');
+      var elMail = document.getElementById('mailOutput');
+      var elVerifyBadge = document.getElementById('verifyBadge');
+
+      function showNotice(type, text) {
+        elNotice.className = 'notice show ' + type;
+        elNotice.textContent = text;
+      }
+
+      function refreshDerivedPubKey() {
+        try {
+          var seed = parsePrivateSeedFromInput(elPriv.value);
+          if (!seed) {
+            elPubBox.style.display = 'none';
+            elPubHint.textContent = '尚未加载有效私钥';
+            return null;
+          }
+          var pub = ed25519GetPublicKey(seed);
+          var spkiPem = formatPem('PUBLIC KEY', concatBytes(SPKI_PREFIX, pub));
+          elPub.value = spkiPem;
+          elPubBox.style.display = 'block';
+          elPubHint.textContent = '已就绪 · 配套公钥指纹: ' + bytesToBase64Url(pub).slice(0, 16) + '...';
+          return { seed: seed, pub: pub, spkiPem: spkiPem };
+        } catch (err) {
+          elPubBox.style.display = 'none';
+          elPubHint.textContent = '私钥解析失败: ' + (err && err.message ? err.message : '格式错误');
+          return null;
+        }
+      }
+
+      function updateAntiLiqHint() {
+        var tier = elTier.value;
+        if (TIER_INCLUDED_ANTI_LIQ[tier]) {
+          elAntiLiqHint.textContent = '当前所选【' + TIER_LABELS[tier] + '】已默认自带全自动防爆仓保护模块。';
+        } else {
+          elAntiLiqHint.textContent = '普通版/中级版未默认含防爆仓；若买家单独加购了防爆仓模块，请勾选此项。';
+        }
+      }
+
+      function genUniqueReqNo() {
+        var d = new Date();
+        var pad = function (n) { return String(n).padStart(2, '0'); };
+        var stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+        var rnd = Math.floor(1000 + Math.random() * 9000);
+        elRequestNo.value = 'REQ-' + stamp + '-' + rnd;
+      }
+
+      function copyText(text, okMsg) {
+        if (!text) {
+          showNotice('warn', '没有可复制的内容，请先生成');
+          return;
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            showNotice('ok', okMsg);
+          }).catch(function () {
+            fallbackCopy(text, okMsg);
+          });
+        } else {
+          fallbackCopy(text, okMsg);
+        }
+      }
+
+      function fallbackCopy(text, okMsg) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          showNotice('ok', okMsg);
+        } catch (_) {
+          showNotice('warn', '浏览器限制自动复制，请长按文本框全选复制');
+        }
+        document.body.removeChild(ta);
+      }
+
+      // Wire events
+      elPriv.addEventListener('input', refreshDerivedPubKey);
+      elTier.addEventListener('change', updateAntiLiqHint);
+
+      document.querySelectorAll('.day-preset').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var d = btn.getAttribute('data-days');
+          elDays.value = d;
+          document.querySelectorAll('.day-preset').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+        });
+      });
+
+      document.getElementById('btnNewReqNo').addEventListener('click', genUniqueReqNo);
+
+      document.getElementById('btnGenKeypair').addEventListener('click', function () {
+        try {
+          var seed = getSecureRandom32();
+          var privPem = formatPem('PRIVATE KEY', concatBytes(PKCS8_PREFIX, seed));
+          elPriv.value = privPem;
+          refreshDerivedPubKey();
+          showNotice('ok', '已生成全新 Ed25519 公私钥对！请妥善保存私钥，并将下方公钥配置到软件环境变量 SCOUT_LICENSE_PUBLIC_KEY_PEM 中。');
+        } catch (err) {
+          showNotice('err', err && err.message ? err.message : '生成密钥对失败');
+        }
+      });
+
+      document.getElementById('btnSavePrivLocal').addEventListener('click', function () {
+        var pair = refreshDerivedPubKey();
+        if (!pair) {
+          showNotice('err', '请先生成或填入有效私钥后再保存');
+          return;
+        }
+        try {
+          localStorage.setItem(STORAGE_PRIV_KEY, elPriv.value.trim());
+          showNotice('ok', '已保存私钥到当前浏览器 localStorage（仅本机可用）');
+        } catch (_) {
+          showNotice('warn', '浏览器隐私模式限制了 localStorage 存储');
+        }
+      });
+
+      document.getElementById('btnClearPrivLocal').addEventListener('click', function () {
+        try { localStorage.removeItem(STORAGE_PRIV_KEY); } catch (_) {}
+        elPriv.value = '';
+        refreshDerivedPubKey();
+        showNotice('ok', '已清空私钥输入与本地缓存');
+      });
+
+      document.getElementById('btnCopyPub').addEventListener('click', function () {
+        copyText(elPub.value.trim(), '已复制配套 Ed25519 公钥 PEM');
+      });
+
+      document.getElementById('btnCopyToken').addEventListener('click', function () {
+        copyText(elToken.value.trim(), '已复制 S5 专属离线授权码');
+      });
+
+      document.getElementById('btnCopyMail').addEventListener('click', function () {
+        copyText(elMail.value.trim(), '已复制 QQ 邮箱完整回复文案');
+      });
+
+      document.getElementById('btnGenerateToken').addEventListener('click', function () {
+        var pair = refreshDerivedPubKey();
+        if (!pair) {
+          showNotice('err', '请先生成或填入有效的 Ed25519 私钥');
+          return;
+        }
+
+        var machineId = String(elMachineId.value || '').trim().toUpperCase();
+        if (!machineId || machineId.length < 6) {
+          showNotice('err', '请填写有效的客户机器码 (例如 M5-XXXX-XXXX-XXXX)');
+          return;
+        }
+        elMachineId.value = machineId;
+
+        var durationDays = Math.floor(Number(elDays.value) || 0);
+        if (!Number.isFinite(durationDays) || durationDays <= 0 || durationDays > 3650) {
+          showNotice('err', '有效天数必须为 1 ~ 3650 之间的整数');
+          return;
+        }
+
+        var tier = elTier.value;
+        var antiLiqAddon = Boolean(elAntiLiq.checked);
+        var requestNo = String(elRequestNo.value || '').trim();
+        var rebateUid = String(elRebateUid.value || '').trim();
+
+        var now = Date.now();
+        var expiresAt = now + durationDays * 24 * 60 * 60 * 1000;
+        var licenseId = 'LIC-' + bytesToBase64Url(sha512(utf8ToBytes(machineId + ':' + now + ':' + requestNo))).slice(0, 10).toUpperCase();
+
+        var payload = {
+          v: 1,
+          licenseId: licenseId,
+          tier: tier,
+          machineId: machineId,
+          expiresAt: expiresAt,
+          issuedAt: now,
+          durationDays: durationDays,
+          antiLiqAddon: antiLiqAddon
+        };
+        if (requestNo) payload.requestNo = requestNo;
+        if (rebateUid) payload.rebateUid = rebateUid;
+
+        var payloadBytes = utf8ToBytes(JSON.stringify(payload));
+        var payloadB64 = bytesToBase64Url(payloadBytes);
+        var sigBytes = ed25519Sign(payloadBytes, pair.seed);
+        var sigB64 = bytesToBase64Url(sigBytes);
+
+        // 自检离线验签
+        var selfOk = ed25519Verify(payloadBytes, sigBytes, pair.pub);
+        if (!selfOk) {
+          elVerifyBadge.textContent = '本地自检异常';
+          elVerifyBadge.style.color = '#f43f5e';
+          showNotice('err', '签名自检未通过，请检查私钥格式');
+          return;
+        }
+
+        var token = 'S5.' + payloadB64 + '.' + sigB64;
+        elToken.value = token;
+        elVerifyBadge.textContent = 'Ed25519 本地签名自检通过';
+        elVerifyBadge.style.color = '#6ee7b7';
+
+        var hasAntiLiq = Boolean(TIER_INCLUDED_ANTI_LIQ[tier] || antiLiqAddon);
+        var expDateStr = new Date(expiresAt).toLocaleString('zh-CN', { hour12: false });
+        var mailLines = [
+          '您好，感谢支持！您的带单侦察兵专属授权码已签发，详情如下：',
+          '',
+          '【授权明细】',
+          '- 开通版本：' + (TIER_LABELS[tier] || tier),
+          '- 有效时长：' + durationDays + ' 天（本次签发截止至 ' + expDateStr + '；若原授权未到期，软件将自动累加剩余天数）',
+          '- 防爆仓模块：' + (hasAntiLiq ? '已开通（支持防爆仓单向接管与解套护航）' : '未开通（按基础独立止盈止损运行）'),
+          '- 绑定机器码：' + machineId,
+          requestNo ? ('- 对应申请单号：' + requestNo) : null,
+          rebateUid ? ('- 返佣/备注信息：' + rebateUid) : null,
+          '',
+          '【您的唯一专属授权码（请完整复制下方一行）】',
+          token,
+          '',
+          '【激活步骤】',
+          '1. 打开交易终端 -> 进入「侦察兵配置中心」-> 点击右上角「立即升级 / 激活」',
+          '2. 在「步骤 3：粘贴离线授权码即时激活」输入框中粘贴上方授权码',
+          '3. 点击「立即离线验证激活」，权限即时生效，无需重启软件。',
+          '',
+          '注意：该授权码仅绑定您的设备机器码，请妥善保管勿转发他人。祝交易长虹！'
+        ].filter(function (line) { return line !== null; });
+
+        elMail.value = mailLines.join('\n');
+        showNotice('ok', '专属离线授权码生成并自检通过！可直接复制授权码或下方 QQ 邮箱回复文案发给客户。');
+      });
+
+      // Expose testable crypto API on window for automated CLI verification
+      window.__SCOUT_OFFLINE_KEYGEN__ = {
+        sha512: sha512,
+        ed25519GetPublicKey: ed25519GetPublicKey,
+        ed25519Sign: ed25519Sign,
+        ed25519Verify: ed25519Verify,
+        SPKI_PREFIX: SPKI_PREFIX,
+        PKCS8_PREFIX: PKCS8_PREFIX,
+        formatPem: formatPem,
+        concatBytes: concatBytes,
+        bytesToBase64Url: bytesToBase64Url,
+        utf8ToBytes: utf8ToBytes
+      };
+
+      // Init
+      try {
+        var saved = localStorage.getItem(STORAGE_PRIV_KEY);
+        if (saved) {
+          elPriv.value = saved;
+          refreshDerivedPubKey();
+        }
+      } catch (_) {}
+      genUniqueReqNo();
+      updateAntiLiqHint();
+    })();
+  </script>
+</body>
+</html>

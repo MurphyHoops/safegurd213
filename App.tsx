@@ -30,7 +30,18 @@ import IpOutageAlertModal from './components/IpOutageAlertModal';
 import { startHeartbeatWatchdog, recordFlightAction, recordFlightActionThrottled, getFlightBuffer } from './services/flightRecorder';
 import { startClientForensicProbe } from './services/clientForensicProbe';
 import { CrashRecoveryModal, CrashDumpRecord } from './components/CrashRecoveryModal';
-import { WifiOff, RefreshCw, ShieldAlert, Activity, Loader2, Zap, Clock, AlertTriangle, Trash2 } from 'lucide-react'; 
+import { RefreshCw, ShieldAlert, Loader2, Zap, Trash2 } from 'lucide-react';
+import {
+    getIpWhitelist,
+    isIpInWhitelist,
+    recordOrRefreshIp,
+    canTriggerIpAlert,
+    markIpAlertTriggered,
+    hydrateIpWhitelistFromServer,
+    syncIpWhitelistToServer,
+    SKIPPED_IP_SESSION_KEY,
+    IP_WHITELIST_UPDATED_EVENT
+} from './services/ipWhitelistService';
 import { 
     setBinanceLogSink, 
     installBinanceFetchInterceptor, 
@@ -48,8 +59,9 @@ const fetch = binanceFetch;
 import { DEFAULT_SETTINGS } from './config/defaultSettings';
 
 import { deepMerge, loadState, saveState, saveStateDebounced } from './utils/persistence';
-import { copySignalEngine } from './src/copySignal/copySignalEngine';
+import { copySignalEngine, MainAccountBridgeAdapter } from './src/copySignal/copySignalEngine';
 import { copySignalStore } from './src/copySignal/copySignalStore';
+import { scoutLiveConsumer } from './src/copySignal/scoutLiveConsumer';
 
 const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
     if (prev.length !== next.length) return false;
@@ -422,6 +434,23 @@ const AppContent: React.FC = () => {
             }
         };
     }, []);
+
+    // 🛡️ [7x24 内存与长跑定时清扫守护]: 每 2 分钟清理过期开仓保护锁并限制系统事件长度，防止长跑膨胀
+    useEffect(() => {
+        const housekeepingTimer = setInterval(() => {
+            try {
+                const now = Date.now();
+                recentlyOpenedPositionsRef.current.forEach((ts, key) => {
+                    if (now - ts > 10 * 60 * 1000) {
+                        recentlyOpenedPositionsRef.current.delete(key);
+                    }
+                });
+                setSystemEvents(prev => (prev.length > 100 ? prev.slice(0, 100) : prev));
+            } catch (_) {}
+        }, 120000);
+        return () => clearInterval(housekeepingTimer);
+    }, []);
+
     useEffect(() => {
         const timer = setInterval(() => {
             if (logsPendingRef.current.length > 0) {
@@ -474,10 +503,16 @@ const AppContent: React.FC = () => {
     const [fuseAlertData, setFuseAlertData] = useState<FuseAlertData | null>(null);
     const [ipChangeAlertData, setIpChangeAlertData] = useState<IpChangeAlertData | null>(null);
     const [currentServerIp, setCurrentServerIp] = useState<string>('');
-    const skippedIpRef = useRef<string>(typeof window !== 'undefined' ? (sessionStorage.getItem('SAVIOR_SKIPPED_IP') || '') : '');
+    const [ipWhitelistState, setIpWhitelistState] = useState<string[]>(() => getIpWhitelist());
+    const [unconfirmedNewIp, setUnconfirmedNewIp] = useState<string>('');
+    const skippedIpRef = useRef<string>(typeof window !== 'undefined' ? (sessionStorage.getItem(SKIPPED_IP_SESSION_KEY) || '') : '');
 
-    const lastConfirmedIp = localStorage.getItem('SAVIOR_LAST_CONFIRMED_IP') || '';
-    const isIpUnconfirmed = Boolean(currentServerIp && lastConfirmedIp && currentServerIp.trim() !== lastConfirmedIp.trim());
+    const isBinanceRealMode = Boolean(settings.system.realTrading && (settings.system.activeExchange || 'BINANCE') !== 'OKX');
+    const isIpUnconfirmed = Boolean(
+        isBinanceRealMode &&
+        currentServerIp &&
+        (unconfirmedNewIp === currentServerIp || (ipWhitelistState.length > 0 && !isIpInWhitelist(currentServerIp)))
+    );
 
     // --- FUSE ALERT EVENT LISTENER ---
     useEffect(() => {
@@ -492,11 +527,34 @@ const AppContent: React.FC = () => {
         };
     }, []);
 
-    // --- IP CHANGE MONITOR & ALERTS ---
+    // --- SYNC 35-IP LRU WHITELIST & MODE FLAG WITH SERVER ---
     useEffect(() => {
-        const LAST_CONFIRMED_IP_KEY = 'SAVIOR_LAST_CONFIRMED_IP';
-        const SKIPPED_IP_KEY = 'SAVIOR_SKIPPED_IP';
+        const onWhitelistUpdated = (e: any) => {
+            const nextPool = Array.isArray(e?.detail?.pool) ? e.detail.pool : getIpWhitelist();
+            setIpWhitelistState(nextPool);
+            if (nextPool.length === 0) {
+                setUnconfirmedNewIp('');
+            }
+        };
+        window.addEventListener(IP_WHITELIST_UPDATED_EVENT, onWhitelistUpdated);
+        hydrateIpWhitelistFromServer().then((merged) => {
+            setIpWhitelistState(merged);
+            syncIpWhitelistToServer(
+                merged,
+                Boolean(settingsRef.current.system.realTrading && (settingsRef.current.system.activeExchange || 'BINANCE') !== 'OKX')
+            );
+        });
+        return () => {
+            window.removeEventListener(IP_WHITELIST_UPDATED_EVENT, onWhitelistUpdated);
+        };
+    }, []);
 
+    useEffect(() => {
+        syncIpWhitelistToServer(ipWhitelistState, isBinanceRealMode);
+    }, [isBinanceRealMode, ipWhitelistState]);
+
+    // --- IP CHANGE MONITOR & ALERTS (ROLLING 35-IP LRU + REAL-TRADING GATE + 60s DEBOUNCE) ---
+    useEffect(() => {
         const checkServerIp = async () => {
             try {
                 const res = await fetch('/api/server-ip');
@@ -505,55 +563,65 @@ const AppContent: React.FC = () => {
                 if (data && data.success && data.ip) {
                     const currentIp = String(data.ip).trim();
                     setCurrentServerIp(currentIp);
-                    const lastConfirmed = localStorage.getItem(LAST_CONFIRMED_IP_KEY);
 
-                    if (!lastConfirmed) {
-                        // 首次运行初始化记忆基准
-                        localStorage.setItem(LAST_CONFIRMED_IP_KEY, currentIp);
-                    } else if (lastConfirmed !== currentIp) {
-                        // 🔒 业务规则：当系统处于模拟盘运行时（realTrading 为 false），或主平台处于欧易（OKX 实盘/模拟盘）时，自动屏蔽币安 IP 变化告警弹窗
-                        const sys = settingsRef.current.system;
-                        const isReal = sys.realTrading;
-                        const isOkxBypass = (sys.activeExchange || 'BINANCE') === 'OKX';
-                        if (!isReal || isOkxBypass) {
-                            return;
-                        }
+                    const lruRes = recordOrRefreshIp(currentIp);
+                    if (!lruRes.valid) return;
 
-                        // 检查用户是否在此会话中已主动点击了“跳过/暂不修改”
-                        let skipped = skippedIpRef.current;
-                        try {
-                            if (!skipped) {
-                                skipped = sessionStorage.getItem(SKIPPED_IP_KEY) || '';
-                                skippedIpRef.current = skipped;
-                            }
-                        } catch (_) {}
-
-                        if (skipped && skipped.trim() === currentIp) {
-                            // 核心拦截：当前检测到的出口 IP 与用户主动跳过的 IP 一致，静默放行，绝对禁止再次弹出该提示框与重复语音骚扰！
-                            return;
-                        }
-
-                        // 发现出口 IP 发生变动且为全新未跳过的 IP，执行提醒！
-                        setIpChangeAlertData({
-                            oldIp: lastConfirmed,
-                            newIp: currentIp
-                        });
-                        audioService.speak('提示：服务器出口 IP 发生变动，模拟盘可直接运行，如需实盘请更新币安白名单！', true);
-                        handleLog('WARNING', `⚠️ 【出口 IP 变动提示】原出口 IP [${lastConfirmed}] 已变为 [${currentIp}]！模拟运行不受限制；开启实盘交易前请在币安后台更新白名单。`);
+                    // 命中历史 35 个 IP 白名单池或首次静默初始化：LRU 自动刷新，绝不报警
+                    if (!lruRes.isNew) {
+                        setUnconfirmedNewIp(prev => (prev && prev !== currentIp && isIpInWhitelist(currentIp) ? '' : prev));
+                        return;
                     }
+
+                    // 🔒 业务铁律：仅在“币安实盘”下检测到全新未知 IP 才弹窗/语音告警；模拟盘或 OKX 模式保持 100% 静默
+                    const sys = settingsRef.current.system;
+                    const isReal = sys.realTrading;
+                    const isOkxBypass = (sys.activeExchange || 'BINANCE') === 'OKX';
+                    if (!isReal || isOkxBypass) {
+                        return;
+                    }
+
+                    setUnconfirmedNewIp(currentIp);
+
+                    // 检查用户是否在此会话中已主动点击了“跳过/暂不修改”
+                    let skipped = skippedIpRef.current;
+                    try {
+                        if (!skipped) {
+                            skipped = sessionStorage.getItem(SKIPPED_IP_SESSION_KEY) || '';
+                            skippedIpRef.current = skipped;
+                        }
+                    } catch (_) {}
+
+                    if (skipped && skipped.trim() === currentIp) {
+                        return;
+                    }
+
+                    // 60 秒告警防抖：防止同 IP 或短时频繁波动导致弹窗与语音轰炸
+                    if (!canTriggerIpAlert(currentIp, 60000)) {
+                        return;
+                    }
+                    markIpAlertTriggered(currentIp);
+
+                    const oldIpLabel = lruRes.previousLatestIp || '未记录/初始IP';
+                    setIpChangeAlertData({
+                        oldIp: oldIpLabel,
+                        newIp: currentIp
+                    });
+                    audioService.speak('提示：检测到全新服务器出口 IP，请确认币安实盘 API 白名单已收录！', true);
+                    handleLog(
+                        'WARNING',
+                        `⚠️ 【全新出口 IP 提示】当前出口 IP [${currentIp}] 不在最近 35 个历史白名单池中（上一活跃 IP: ${oldIpLabel}${lruRes.evictedIp ? `，已淘汰最旧 IP: ${lruRes.evictedIp}` : ''}），开启/继续币安实盘请确认白名单！`
+                    );
                 }
             } catch (e) {
                 // 静默容错
             }
         };
 
-        // 立即执行一次
         checkServerIp();
-
-        // 每 30 秒轮询一次出口 IP 状态
         const ipCheckInterval = setInterval(checkServerIp, 30000);
 
-        // 监听全局币安 API -2015 错误事件（如有即时捕获透传）
+        // 监听全局币安 API -2015 错误事件（仅在币安实盘开启且超过 60s 防抖周期时提示）
         const handleIpEvent = (e: any) => {
             const sys = settingsRef.current.system;
             if (!sys.realTrading || (sys.activeExchange || 'BINANCE') === 'OKX') {
@@ -561,22 +629,25 @@ const AppContent: React.FC = () => {
             }
             if (e.detail?.newIp) {
                 const newIp = String(e.detail.newIp).trim();
-                const currentConfirmed = localStorage.getItem(LAST_CONFIRMED_IP_KEY) || '';
                 let skipped = skippedIpRef.current;
                 try {
                     if (!skipped) {
-                        skipped = sessionStorage.getItem(SKIPPED_IP_KEY) || '';
+                        skipped = sessionStorage.getItem(SKIPPED_IP_SESSION_KEY) || '';
                         skippedIpRef.current = skipped;
                     }
                 } catch (_) {}
 
-                if (newIp !== currentConfirmed && newIp !== skipped) {
-                    setIpChangeAlertData({
-                        oldIp: currentConfirmed,
-                        newIp: newIp
-                    });
-                    audioService.speak('提示：服务器出口 IP 已发生变动！', true);
-                }
+                if (newIp === skipped) return;
+                if (!canTriggerIpAlert(newIp, 60000)) return;
+                markIpAlertTriggered(newIp);
+                setUnconfirmedNewIp(newIp);
+
+                const lruRes = recordOrRefreshIp(newIp);
+                setIpChangeAlertData({
+                    oldIp: lruRes.previousLatestIp || getIpWhitelist()[0] || '未确认',
+                    newIp
+                });
+                audioService.speak('提示：检测到币安 API 白名单校验告警，请确认最新出口 IP！', true);
             }
         };
         window.addEventListener('savior_ip_change_alert', handleIpEvent);
@@ -827,7 +898,7 @@ const AppContent: React.FC = () => {
                 if (isIpUnconfirmed) {
                     alert(`⚠️ 实盘下单拦截: 当前服务器出口 IP [${currentServerIp}] 未在币安 API 白名单中确认加白！禁止发送真实资金订单。请先配置 IP 白名单。`);
                     handleLog("DANGER", `⚠️ 实盘下单失败: 出口 IP [${currentServerIp}] 未确认加白`, true);
-                    setIpChangeAlertData({ oldIp: lastConfirmedIp || '未确认', newIp: currentServerIp });
+                    setIpChangeAlertData({ oldIp: ipWhitelistState[0] || '未确认', newIp: currentServerIp });
                     return;
                 }
                 const apiKey = settingsRef.current.system.binanceApiKey;
@@ -1233,9 +1304,10 @@ const AppContent: React.FC = () => {
                     }
                 }, 12000);
                 
-                // If we are reconnecting after a drop, just log it once
+                // If we are reconnecting after a drop, just log it once & trigger real-trading snapshot sync
                 if (hasConnectedOnce) {
                     console.log('🔄 Server is back online. WebSocket reconnected.');
+                    triggerNetworkRecoverySnapshotSyncRef.current('交易引擎WS重连');
                 }
                 
                 hasConnectedOnce = true;
@@ -1252,6 +1324,8 @@ const AppContent: React.FC = () => {
                     const data = JSON.parse(event.data);
                     if (data.type === 'SYSTEM') {
                         console.log('Server message:', data.message);
+                    } else if (data.type === 'BINANCE_USER_STREAM_RECOVERED') {
+                        triggerNetworkRecoverySnapshotSyncRef.current('币安用户流重连');
                     } else if (data.type === 'BINANCE_ORDER_TRADE_UPDATE' && data.data) {
                         // 实盘已启用专属 UserStream WS 监听时，避免两条 WS 对同一事件重复触发 UI 派发与日志写入
                         const hasDedicatedStream = Boolean(settingsRef.current?.system?.realTrading && settingsRef.current?.system?.binanceApiKey);
@@ -1543,8 +1617,62 @@ const AppContent: React.FC = () => {
         activePositionsRef.current = combinedPositions;
     }, [settings, account, positions, logs, tradeLogs, systemEvents, realPrices, isSimulating, showScanner, combinedPositions]);
 
+    const lastNetworkRecoverySyncRef = useRef<number>(0);
+    const isNetworkRecoverySyncInFlightRef = useRef<boolean>(false);
+    const triggerNetworkRecoverySnapshotSyncRef = useRef<(source: string) => void>(() => {});
+
+    // 🛡️ [断网/休眠恢复自动对齐持仓与账户快照]：仅在真实实盘模式下触发，内置 5 秒防抖与在途锁，绝不绕过平仓防复活锁
+    const triggerNetworkRecoverySnapshotSync = useCallback((source: string) => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        const sys = settingsRef.current?.system;
+        if (!sys || !sys.realTrading) return;
+
+        const hasBinanceLive = Boolean(sys.binanceApiKey && sys.binanceApiSecret);
+        const hasOkxLive = Boolean(sys.okxApiKey && sys.okxApiSecret && sys.okxPassphrase && !sys.okxSimulated);
+        if (!hasBinanceLive && !hasOkxLive) return;
+
+        const now = Date.now();
+        if (isNetworkRecoverySyncInFlightRef.current) return;
+        if (now - lastNetworkRecoverySyncRef.current < 5000) return;
+
+        lastNetworkRecoverySyncRef.current = now;
+        isNetworkRecoverySyncInFlightRef.current = true;
+
+        (async () => {
+            try {
+                const tasks: Promise<boolean>[] = [];
+                if (hasBinanceLive && typeof (window as any).triggerApiSync === 'function') {
+                    tasks.push(Promise.resolve((window as any).triggerApiSync(true)).then((ok) => ok === true));
+                }
+                if (hasOkxLive && typeof (window as any).triggerOkxSync === 'function') {
+                    tasks.push(Promise.resolve((window as any).triggerOkxSync(true)).then((ok) => ok === true));
+                }
+                if (tasks.length === 0) return;
+
+                const results = await Promise.all(tasks);
+                if (results.some(Boolean)) {
+                    const msg = `网络已恢复（${source}），已完成实盘持仓与账户快照对齐`;
+                    handleLog('SUCCESS', `🔄 ${msg}`);
+                    simulatorRef.current?.addLog('SUCCESS', `🔄 ${msg}`);
+                }
+            } catch (_) {
+                // 静默容错，绝不影响主循环与核心交易引擎
+            } finally {
+                isNetworkRecoverySyncInFlightRef.current = false;
+            }
+        })();
+    }, [handleLog]);
+
     useEffect(() => {
-        const handleOnline = () => { setIsOnline(true); handleLog('SUCCESS', '本地互联网已连接'); };
+        triggerNetworkRecoverySnapshotSyncRef.current = triggerNetworkRecoverySnapshotSync;
+    }, [triggerNetworkRecoverySnapshotSync]);
+
+    useEffect(() => {
+        const handleOnline = () => {
+            setIsOnline(true);
+            handleLog('SUCCESS', '本地互联网已连接');
+            triggerNetworkRecoverySnapshotSyncRef.current('本地网络恢复');
+        };
         const handleOffline = () => { setIsOnline(false); handleLog('DANGER', '本地互联网已断开，请检查网线或路由器'); };
         window.addEventListener('online', handleOnline);
         window.addEventListener('offline', handleOffline);
@@ -1716,6 +1844,7 @@ const AppContent: React.FC = () => {
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog('SUCCESS', recoverSuccessMsg);
                 }
+                triggerNetworkRecoverySnapshotSyncRef.current('看门狗热重启恢复');
                 
                 audioService.speak("系统卡停已自动修复", true);
             }
@@ -1747,6 +1876,9 @@ const AppContent: React.FC = () => {
                     if (simulatorRef.current) {
                         simulatorRef.current.addLog('INFO', resumeMsg);
                     }
+                }
+                if (bgDurationMs > 15000) {
+                    triggerNetworkRecoverySnapshotSyncRef.current('休眠/后台唤醒');
                 }
                 
                 // Force timer start just in case it was stopped
@@ -1884,7 +2016,7 @@ const AppContent: React.FC = () => {
             });
 
             setSystemEvents(prev => {
-                const incoming = newEvents || [];
+                const incoming = (newEvents || []).slice(0, 100);
                 if (prev.length === incoming.length && (prev.length === 0 || prev[0].id === incoming[0]?.id)) return prev;
                 return incoming;
             });
@@ -1973,6 +2105,7 @@ const AppContent: React.FC = () => {
         let reconnectTimer: any = null;
         let pingTimer: any = null;
         let isClosed = false;
+        let hasConnectedUserStreamOnce = false;
 
         const connectStreamWs = () => {
             if (isClosed) return;
@@ -1983,6 +2116,10 @@ const AppContent: React.FC = () => {
 
                 ws.onopen = () => {
                     console.log("⚡ [Binance UserStream WS] Connected to backend real-time stream");
+                    if (hasConnectedUserStreamOnce) {
+                        triggerNetworkRecoverySnapshotSyncRef.current('币安UserStream重连');
+                    }
+                    hasConnectedUserStreamOnce = true;
                     try {
                         ws?.send(JSON.stringify({ type: "REGISTER_BINANCE_API", apiKey }));
                     } catch (e) {}
@@ -1999,6 +2136,10 @@ const AppContent: React.FC = () => {
                         const msg = JSON.parse(event.data);
                         if (msg.type === "PONG") {
                             // Backend heartbeat alive
+                            return;
+                        }
+                        if (msg.type === "BINANCE_USER_STREAM_RECOVERED") {
+                            triggerNetworkRecoverySnapshotSyncRef.current('币安用户流重连');
                             return;
                         }
                         if (msg.type === "BINANCE_ORDER_TRADE_UPDATE" && msg.data) {
@@ -2106,9 +2247,9 @@ const AppContent: React.FC = () => {
         let lastUserTradesFetchTime = 0;
 
         const fetchRealState = async (silent = true, force = false) => {
-            if (isSyncing && !force) return;
+            if (isSyncing && !force) return { success: false };
             if (Date.now() < rateLimitBackoffUntil && !force) {
-                return;
+                return { success: false };
             }
 
             isSyncing = true;
@@ -2133,7 +2274,7 @@ const AppContent: React.FC = () => {
                     }
                     if (text.trim().startsWith('<') || text.toLowerCase().includes('doctype html')) {
                         console.warn("[Binance Background Sync] Received HTML error page instead of JSON. Server might be restarting or unresponsive.");
-                        return;
+                        return { success: false };
                     }
                     let data: any = null;
                     try {
@@ -2164,7 +2305,7 @@ const AppContent: React.FC = () => {
                                 marginBalance: balance,
                                 totalBalance: balance,
                                 maintenanceMargin: realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0),
-                                marginRatio: realPositions.length > 0 ? (realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) / balance * 100) : 0
+                                marginRatio: (realPositions.length > 0 && balance > 0) ? (realPositions.reduce((sum: number, p: any) => sum + (p.maintMargin || 0), 0) / balance * 100) : 0
                             } : {})
                         }));
                         
@@ -2237,9 +2378,10 @@ const AppContent: React.FC = () => {
                         }
 
                         // --- AUTO TRANSFER TRIGGER ---
-                        const autoTransferEnabled = settings.system.enableAutoTransfer;
-                        const threshold = settings.system.autoTransferThreshold || 1000;
-                        const amount = settings.system.autoTransferAmount || 200;
+                        const latestSystem = settingsRef.current?.system;
+                        const autoTransferEnabled = !!latestSystem?.enableAutoTransfer;
+                        const threshold = latestSystem?.autoTransferThreshold || 1000;
+                        const amount = latestSystem?.autoTransferAmount || 200;
                         
                         if (autoTransferEnabled && typeof balance === 'number' && balance > threshold) {
                             const now = Date.now();
@@ -2401,17 +2543,27 @@ const AppContent: React.FC = () => {
         (window as any).fetchInstantTradeRecords = triggerInstantTradeFetch;
 
         let syncDebounceTimer: any = null;
+        let syncPendingResolvers: Array<(ok: boolean) => void> = [];
+        const resolveSyncWaiters = (ok: boolean) => {
+            const waiters = syncPendingResolvers.splice(0, syncPendingResolvers.length);
+            waiters.forEach(resolve => resolve(ok));
+        };
         // Expose a global function to trigger sync with primary WS & debounced REST fallback
-        (window as any).triggerApiSync = async (force = false, targetSymbol?: string) => {
+        (window as any).triggerApiSync = (force = false, targetSymbol?: string): Promise<boolean> => {
             if (targetSymbol) {
                 triggerInstantTradeFetch(targetSymbol);
             }
             if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
             // 当指定了单币 targetSymbol 时，避免使用 force=true 强制穿透 15 个币种的全量历史流水缓存，保护 IP 权重
             const effectiveForce = targetSymbol ? false : force;
-            syncDebounceTimer = setTimeout(() => {
-                fetchRealState(true, effectiveForce);
-            }, targetSymbol ? 800 : 1000);
+            return new Promise<boolean>((resolve) => {
+                syncPendingResolvers.push(resolve);
+                syncDebounceTimer = setTimeout(async () => {
+                    syncDebounceTimer = null;
+                    const res = await fetchRealState(true, effectiveForce);
+                    resolveSyncWaiters(Boolean(res && res.success && !res.silentSkip));
+                }, targetSymbol ? 800 : 1000);
+            });
         };
 
         // Initial instant sync (100ms)
@@ -2428,6 +2580,7 @@ const AppContent: React.FC = () => {
             clearTimeout(timer);
             clearInterval(interval);
             if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+            resolveSyncWaiters(false);
             for (const [, t] of activePollingSymbols.entries()) {
                 clearTimeout(t);
             }
@@ -2452,8 +2605,8 @@ const AppContent: React.FC = () => {
 
         let isSyncingOkx = false;
 
-        const fetchOkxState = async () => {
-            if (isSyncingOkx) return;
+        const fetchOkxState = async (): Promise<boolean> => {
+            if (isSyncingOkx) return false;
             isSyncingOkx = true;
             try {
                 const controller = new AbortController();
@@ -2470,9 +2623,9 @@ const AppContent: React.FC = () => {
                     signal: controller.signal
                 });
                 clearTimeout(timeout);
-                if (!resp.ok) return;
+                if (!resp.ok) return false;
                 const data = await resp.json().catch(() => null);
-                if (!data || !data.success) return;
+                if (!data || !data.success) return false;
 
                 const okxBalance = typeof data.marginBalance === 'number' ? data.marginBalance : 0;
                 const okxAvailable = typeof data.availableBalance === 'number' ? data.availableBalance : okxBalance;
@@ -2523,19 +2676,31 @@ const AppContent: React.FC = () => {
                     setBinanceRealPositions(enriched);
                     setPositions(enriched);
                 }
+                return true;
             } catch (_) {
                 // Silent background catch for OKX polling
+                return false;
             } finally {
                 isSyncingOkx = false;
             }
         };
 
         let okxSyncTimer: any = null;
-        (window as any).triggerOkxSync = (immediate = false) => {
+        let okxSyncPendingResolvers: Array<(ok: boolean) => void> = [];
+        const resolveOkxSyncWaiters = (ok: boolean) => {
+            const waiters = okxSyncPendingResolvers.splice(0, okxSyncPendingResolvers.length);
+            waiters.forEach(resolve => resolve(ok));
+        };
+        (window as any).triggerOkxSync = (immediate = false): Promise<boolean> => {
             if (okxSyncTimer) clearTimeout(okxSyncTimer);
-            okxSyncTimer = setTimeout(() => {
-                fetchOkxState();
-            }, immediate ? 400 : 1200);
+            return new Promise<boolean>((resolve) => {
+                okxSyncPendingResolvers.push(resolve);
+                okxSyncTimer = setTimeout(async () => {
+                    okxSyncTimer = null;
+                    const ok = await fetchOkxState();
+                    resolveOkxSyncWaiters(Boolean(ok));
+                }, immediate ? 400 : 1200);
+            });
         };
 
         const initTimer = setTimeout(() => {
@@ -2549,6 +2714,7 @@ const AppContent: React.FC = () => {
             clearTimeout(initTimer);
             clearInterval(interval);
             if (okxSyncTimer) clearTimeout(okxSyncTimer);
+            resolveOkxSyncWaiters(false);
             delete (window as any).triggerOkxSync;
         };
     }, [
@@ -2590,14 +2756,22 @@ const AppContent: React.FC = () => {
             const prevRealTrading = settings.system.realTrading;
             const isOkxMode = (settings.system.activeExchange || 'BINANCE') === 'OKX';
 
-            if (nextRealTrading && isIpUnconfirmed && !isOkxMode) {
-                alert(`⚠️ 实盘开启拦截: 检测到当前服务器出口 IP [${currentServerIp}] 未在币安 API 白名单中确认加白 (原 IP: ${lastConfirmedIp || '未确认'})。\n\n模拟运行不受任何限制可正常运行；为了保障真实资金安全，禁止在 IP 未加白时开启实盘。请先更新 IP 白名单或确认最新 IP！`);
-                handleLog('DANGER', `⚠️ 阻止开启实盘: 当前出口 IP [${currentServerIp}] 未在币安白名单中确认加白！`, true);
+            const isIpBlockedForLive = Boolean(
+                currentServerIp &&
+                (unconfirmedNewIp === currentServerIp || (ipWhitelistState.length > 0 && !isIpInWhitelist(currentServerIp)))
+            );
+            if (nextRealTrading && isIpBlockedForLive && !isOkxMode) {
+                const latestKnownIp = ipWhitelistState[0] || '未确认';
+                alert(`⚠️ 实盘开启拦截: 检测到当前服务器出口 IP [${currentServerIp}] 尚未在币安 API 白名单中确认加白 (最近记录 IP: ${latestKnownIp})。\n\n模拟运行不受任何限制可正常运行；为了保障真实资金安全，禁止在未确认新 IP 时直接开启实盘。请先更新 IP 白名单或确认最新 IP！`);
+                handleLog('DANGER', `⚠️ 阻止开启实盘: 当前出口 IP [${currentServerIp}] 尚未确认加白！`, true);
                 setIpChangeAlertData({
-                    oldIp: lastConfirmedIp || '未确认',
+                    oldIp: latestKnownIp,
                     newIp: currentServerIp
                 });
                 return;
+            }
+            if (nextRealTrading && !isOkxMode && currentServerIp && ipWhitelistState.length === 0) {
+                recordOrRefreshIp(currentServerIp);
             }
 
             if (prevRealTrading !== nextRealTrading) {
@@ -5009,7 +5183,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             } catch (_) {}
         })();
 
-        copySignalEngine.registerAdapter({
+        const sharedScoutBridgeAdapter: MainAccountBridgeAdapter = {
             getMarkPrice: (symbol: string) => {
                 const cleanSym = normalizeSymbol(symbol);
                 return priceRegistry.getPrice(cleanSym) || priceBufferRef.current[cleanSym];
@@ -5252,7 +5426,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     }
                 }
             }
-        });
+        };
+        copySignalEngine.registerAdapter(sharedScoutBridgeAdapter);
+        scoutLiveConsumer.registerAdapter(sharedScoutBridgeAdapter);
     }, []);
 
     const handleBatchClose = useCallback(async () => {
@@ -6393,6 +6569,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             } else if (networkStatus === 'healthy' && prevNetworkStatusRef.current === 'disconnected') {
                 handleLog('SUCCESS', '行情连接已恢复正常');
                 audioService.speak("网络已恢复", true);
+                triggerNetworkRecoverySnapshotSyncRef.current('行情网络重连');
             }
             prevNetworkStatusRef.current = networkStatus;
         }
@@ -6782,14 +6959,14 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 />
             )}
 
-            {/* 🛡️ IP 未加白-仅限模拟状态栏轻量提醒与点击复现入口（主平台为欧易时自动屏蔽） */}
-            {isIpUnconfirmed && !ipChangeAlertData && (settings.system.activeExchange || 'BINANCE') !== 'OKX' && (
+            {/* 🛡️ IP 未加白提醒与复现入口（仅在币安实盘模式下显示，模拟盘与欧易模式完全静默） */}
+            {isIpUnconfirmed && !ipChangeAlertData && isBinanceRealMode && (
                 <div className="fixed top-3 right-20 z-[9990] animate-in fade-in duration-300">
                     <button
                         type="button"
                         onClick={() => {
                             setIpChangeAlertData({
-                                oldIp: lastConfirmedIp || '未确认',
+                                oldIp: ipWhitelistState[0] || '未确认',
                                 newIp: currentServerIp
                             });
                         }}
@@ -6797,7 +6974,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         title="点击查看 IP 变动信息并配置币安出口 IP 白名单"
                     >
                         <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping shrink-0" />
-                        <span>⚠️ IP未加白-仅限模拟</span>
+                        <span>⚠️ IP未确认 ({ipWhitelistState.length}/35)</span>
                     </button>
                 </div>
             )}
@@ -6809,7 +6986,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         const ipToSkip = (typeof skippedIp === 'string' && skippedIp.trim()) ? skippedIp.trim() : (ipChangeAlertData?.newIp ? ipChangeAlertData.newIp.trim() : '');
                         if (ipToSkip) {
                             try {
-                                sessionStorage.setItem('SAVIOR_SKIPPED_IP', ipToSkip);
+                                sessionStorage.setItem(SKIPPED_IP_SESSION_KEY, ipToSkip);
                             } catch (_) {}
                             skippedIpRef.current = ipToSkip;
                             handleLog('INFO', `已暂缓出口 IP [${ipToSkip}] 白名单更新提醒，本会话内不再重复弹窗`);
@@ -6818,20 +6995,31 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     }}
                     onAcknowledge={(newIp) => {
                         const validIp = String(newIp).trim();
-                        localStorage.setItem('SAVIOR_LAST_CONFIRMED_IP', validIp);
+                        const res = recordOrRefreshIp(validIp);
+                        syncIpWhitelistToServer(res.pool, isBinanceRealMode);
+                        setUnconfirmedNewIp('');
                         try {
-                            sessionStorage.removeItem('SAVIOR_SKIPPED_IP');
+                            sessionStorage.removeItem(SKIPPED_IP_SESSION_KEY);
                         } catch (_) {}
                         skippedIpRef.current = '';
                         setIpChangeAlertData(null);
-                        handleLog('SUCCESS', `已确认并保存最新服务器出口 IP [${validIp}] 为基准`);
-                        audioService.speak('已确认更新出口IP', true);
+                        handleLog('SUCCESS', `已确认并将出口 IP [${validIp}] 收录至滚动 35 个历史白名单池 (${res.count}/35)`);
+                        audioService.speak('已确认更新出口IP白名单', true);
+                    }}
+                    onWhitelistCleared={() => {
+                        setUnconfirmedNewIp('');
+                        skippedIpRef.current = '';
+                        syncIpWhitelistToServer([], isBinanceRealMode);
+                        handleLog('INFO', '已清空滚动历史 IP 白名单池 (0/35)');
                     }}
                 />
             )}
 
             {/* 🛡️ 全局 IP 漂移受控锁与断网熔断热自愈悬浮面板 (非阻断模式，支持跳过进入主界面) */}
-            <IpOutageAlertModal onClose={() => setIpChangeAlertData(null)} />
+            <IpOutageAlertModal
+                isRealTradingBinance={isBinanceRealMode}
+                onClose={() => setIpChangeAlertData(null)}
+            />
 
             {/* 🛡️ 启动自检与灾难恢复弹窗 (Crash Recovery & Telemetry Modal) */}
             {crashRecoveryData && (

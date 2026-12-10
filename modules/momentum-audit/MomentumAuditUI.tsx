@@ -19,10 +19,12 @@ interface Props {
     onLog?: (type: any, message: string) => void;
     strategyId?: string;
     isBackground?: boolean;
+    isActive?: boolean;
+    onList4Snapshot?: (items: ScannerItem[], config: List4Config) => void;
 }
 
 const DEFAULT_CONFIG: List4Config = { 
-    autoExecute: true, 
+    autoExecute: false, 
     midlineThreshold: 80, 
     breakoutThreshold: 10, // 进攻突破线默认10%
     maxBreakoutDeviation: 100, // 突破偏离上限默认 100% (以信号K线振幅为基准)
@@ -201,7 +203,7 @@ const getAnchoredCandleTimeSec = (item: any): number => {
   return validSec;
 };
 
-export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData, executeTradeSafe, list3Config, realPrices, activePositions, onRemoveSignal, actionConfig, onLog, strategyId, isBackground = false }) => {
+export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData, executeTradeSafe, list3Config, realPrices, activePositions, onRemoveSignal, actionConfig, onLog, strategyId, isBackground = false, isActive = true, onList4Snapshot }) => {
     
     // PASS list3Config TO HOOK
     const { config, setConfig, list4, removeSymbol, clearItems } = useMomentumAudit(candidates, DEFAULT_CONFIG, list3Config, realPrices, activePositions, onRemoveSignal, strategyId);
@@ -220,17 +222,29 @@ export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData,
     const configRef = useRef(config);
     const realPricesRef = useRef(realPrices);
     const actionConfigRef = useRef(actionConfig);
-    
-    useEffect(() => { list4Ref.current = list4; }, [list4]);
-    useEffect(() => { activePositionsRef.current = activePositions; }, [activePositions]);
-    useEffect(() => { executeTradeSafeRef.current = executeTradeSafe; }, [executeTradeSafe]);
-    useEffect(() => { onLogRef.current = onLog; }, [onLog]);
-    useEffect(() => { configRef.current = config; }, [config]);
-    useEffect(() => { realPricesRef.current = realPrices; }, [realPrices]);
-    useEffect(() => { actionConfigRef.current = actionConfig; }, [actionConfig]);
+    const list3ConfigRef = useRef(list3Config);
+    const isActiveRef = useRef(isActive);
+    const onList4SnapshotRef = useRef(onList4Snapshot);
+
+    // Render-phase synchronous ref updates eliminate race conditions with high-frequency WS ticks
+    list4Ref.current = list4;
+    activePositionsRef.current = activePositions;
+    executeTradeSafeRef.current = executeTradeSafe;
+    onLogRef.current = onLog;
+    configRef.current = config;
+    realPricesRef.current = realPrices;
+    actionConfigRef.current = actionConfig;
+    list3ConfigRef.current = list3Config;
+    isActiveRef.current = isActive;
+    onList4SnapshotRef.current = onList4Snapshot;
 
     // 🔒 [列表4核心驱动] 极速判定并执行开仓逻辑
     const checkAndExecuteList4Trades = useRef(() => {
+        // 策略停用时绝不触发自动开仓
+        if (isActiveRef.current === false) {
+            return;
+        }
+
         // 阻断刚重启瞬间 positions 尚未同步完成时的首屏竞态开仓
         if (Date.now() - mountTimeRef.current < 2500) {
             return;
@@ -238,10 +252,11 @@ export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData,
 
         const curConfig = configRef.current;
         const curActionConfig = actionConfigRef.current;
-        const isMasterAutoOn = curActionConfig?.autoExecute ?? true;
+        const curList3Config = list3ConfigRef.current;
+        const isMasterAutoOn = curActionConfig ? curActionConfig.autoExecute !== false : true;
         
-        // 必须开启列表4自身的自动开仓开关 (默认为 true)
-        if (curConfig.autoExecute === false || !isMasterAutoOn) {
+        // 必须同时开启列表3「自动策略开仓」与列表4「自动执行开仓」(严格校验 === true，Fail-Closed)
+        if (curConfig.autoExecute !== true || curList3Config?.autoSimOpen !== true || !isMasterAutoOn) {
             return;
         }
 
@@ -421,12 +436,15 @@ export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData,
     });
 
     // --- 极速双保险驱动体系 ---
-    // 1. WebSocket 价格直通监听
+    // 1. WebSocket 价格直通监听 & 2. 500ms 兜底安全脉冲（仅在策略激活且列表3/列表4均开启自动开仓时启用）
     useEffect(() => {
+        if (!isActive || config.autoExecute !== true || list3Config?.autoSimOpen !== true) {
+            return;
+        }
+
         const unsubscribe = priceRegistry.registerListener(() => {
             checkAndExecuteList4Trades.current();
         });
-        // 2. 500ms 兜底安全脉冲
         const pulseTimer = setInterval(() => {
             checkAndExecuteList4Trades.current();
         }, 500);
@@ -435,12 +453,27 @@ export const MomentumAuditModule: React.FC<Props> = ({ candidates, setChartData,
             unsubscribe();
             clearInterval(pulseTimer);
         };
-    }, []);
+    }, [isActive, config.autoExecute, list3Config?.autoSimOpen]);
 
     // 3. 当 list4 列表刷新、持仓更新或开关变动时同步核验
     useEffect(() => {
         checkAndExecuteList4Trades.current();
-    }, [list4, activePositions, config.autoExecute, config.directionFilter, actionConfig?.autoExecute]);
+    }, [list4, activePositions, config.autoExecute, list3Config?.autoSimOpen, config.directionFilter, actionConfig?.autoExecute, isActive]);
+
+    // 🔍 只读列表4快照同步（仅用于单币漏斗卡点透视，不影响任何交易逻辑）
+    const lastList4SnapSigRef = useRef<string>('');
+    useEffect(() => {
+        if (isBackground || !onList4SnapshotRef.current) return;
+        const listSig = (list4 || []).map(item =>
+            `${item.symbol}_${item.tf}_${item.direction}_${item.momentum?.status || ''}_${item.fuseBlocked ? 1 : 0}_${item.fuseReason || ''}_${(item as any)._consumed ? 1 : 0}`
+        ).join('|');
+        const cfgSig = `${config?.autoExecute ? 1 : 0}_${config?.directionFilter || 'BOTH'}_${config?.enableAntiChase ? 1 : 0}_${config?.enableRev3K ? 1 : 0}_${config?.enableThrust ? 1 : 0}_${config?.enableAutoDirGuard ? 1 : 0}_${config?.breakoutThreshold ?? 10}_${config?.midlineThreshold ?? 80}`;
+        const fullSig = `${cfgSig}::${listSig}`;
+        if (fullSig !== lastList4SnapSigRef.current) {
+            lastList4SnapSigRef.current = fullSig;
+            onList4SnapshotRef.current(list4, config);
+        }
+    }, [isBackground, list4, config]);
 
     if (isBackground) {
         return null;

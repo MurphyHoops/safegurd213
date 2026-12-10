@@ -8,6 +8,8 @@ import { PositionSide } from '../../../types';
 import { AlertTriangle, CheckCircle2, Trash2, Zap } from 'lucide-react';
 import { getCoinChineseName } from '../../../services/coinNames';
 import { eventBus } from '../../../core/EventBus';
+import { TriggerSourceBadges } from '../../../components/TriggerSourceBadges';
+import { resolveTriggerSourcesFromList3Result } from '../../../services/triggerSourceUtils';
 
 interface Props {
     item: ScannerItem;
@@ -70,11 +72,14 @@ export const List3Item: React.FC<Props> = ({ item, results, setChartData, execut
                 symbol: item.symbol, 
                 tf: res.tf, 
                 signals: res.structure?.signalTime ? [{ time: res.structure.signalTime, type: res.direction }] : [],
+                direction: res.direction,
+                side: res.direction,
                 currentPrice: item.price,
                 source: 'list3',
                 isPreWait: false,
                 showAuditLines: true,
-                extraLines: getList3ExtraLines(res)
+                extraLines: getList3ExtraLines(res),
+                triggerSources: resolveTriggerSourcesFromList3Result(res, item),
             });
         }
     };
@@ -162,6 +167,7 @@ export const List3Item: React.FC<Props> = ({ item, results, setChartData, execut
                     ];
 
                     const sigStars = badges.filter(b => b.passed).length;
+                    const chipSources = resolveTriggerSourcesFromList3Result(res, item);
 
                     return (
                         <div 
@@ -172,21 +178,28 @@ export const List3Item: React.FC<Props> = ({ item, results, setChartData, execut
                                     symbol: item.symbol, 
                                     tf: res.tf, 
                                     signals: res.structure?.signalTime ? [{ time: res.structure.signalTime, type: res.direction }] : [],
+                                    direction: res.direction,
+                                    side: res.direction,
                                     currentPrice: item.price,
                                     source: 'list3',
                                     isPreWait: false,
                                     showAuditLines: true,
-                                    extraLines: getList3ExtraLines(res)
+                                    extraLines: getList3ExtraLines(res),
+                                    triggerSources: chipSources,
                                 });
                             }}
                             className={`relative overflow-hidden flex flex-col items-center justify-between border rounded cursor-pointer transition-all px-1.5 py-1 min-w-[50px] ${isL ? 'bg-emerald-900/20 border-emerald-500/30 hover:bg-emerald-900/40' : 'bg-red-900/20 border-red-500/30 hover:bg-red-900/40'}`}
                             title={`RSI: ${res.structure.rsi.toFixed(1)} | ⭐${sigStars}星达成: ${badges.filter(b => b.passed).map(b => b.label).join('、') || '常规'}`}
                         >
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1 flex-wrap justify-center">
                                 <span className="text-[9px] font-bold text-white">{res.tf}</span>
                                 <span className={`text-[8px] font-bold ${isL ? 'text-emerald-400' : 'text-red-400'}`}>{isL ? '↑' : '↓'}</span>
                                 <span className="text-[8px] font-bold text-amber-300">⭐{sigStars}</span>
                             </div>
+
+                            {chipSources.length > 0 && (
+                                <TriggerSourceBadges sources={chipSources} variant="xs" className="mt-0.5 justify-center" />
+                            )}
 
                             {/* Badges Bar */}
                             <div className="flex gap-0.5 mt-0.5">

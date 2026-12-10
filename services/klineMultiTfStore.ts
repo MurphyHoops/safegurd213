@@ -1,6 +1,6 @@
 // 🔒 智能交易系统 - 高性能定长环形内存库与幂等 EMA 隔离引擎
 import { UnifiedKline } from '../types';
-import { normalizeSymbol, formatToBinanceSymbol } from './symbolUtils';
+import { normalizeSymbol } from './symbolUtils';
 
 export interface EmaState {
   closedEma: number;           // 已收盘基准 EMA (静态只读)
@@ -373,5 +373,20 @@ export const klineMultiTfStore = {
         if (--countToRemove <= 0) break;
       }
     }
+  },
+
+  purgeByMemoryPressure(level: 'MODERATE' | 'HIGH'): number {
+    const cap = level === 'HIGH' ? 80 : 150;
+    if (symbolTfBufferMap.size <= cap) return 0;
+    let removed = 0;
+    let countToRemove = symbolTfBufferMap.size - cap;
+    for (const key of symbolTfBufferMap.keys()) {
+      if (protectedPositionKeys.has(key)) continue;
+      symbolTfBufferMap.delete(key);
+      symbolTfEmaMap.delete(key);
+      removed++;
+      if (--countToRemove <= 0) break;
+    }
+    return removed;
   }
 };
