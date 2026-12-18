@@ -19,7 +19,7 @@ export interface WsKlineUpdate {
 type KlineCallback = (update: WsKlineUpdate) => void;
 
 const BATCH_SIZE = 80;          // 批量打包订阅大小 (50~100)
-const STREAMS_PER_SOCKET = 400; // 单 Socket 最大承载 stream 数
+const STREAMS_PER_SOCKET = 180; // 单 Socket 最大承载 stream 数（币安合约官方单连接上限 200，留安全余量）
 
 interface ShardSocket {
   id: number;
@@ -31,6 +31,7 @@ interface ShardSocket {
   pingTimer?: any;
   reconnectTimer?: any;
   handshakeTimer?: any;
+  onopenPaceTimer?: any;
   lastMessageAt?: number;
   reconnectAttempts: number;
   createdTime: number;
@@ -510,6 +511,10 @@ class WebSocketShardManager {
       clearTimeout(shard.handshakeTimer);
       shard.handshakeTimer = undefined;
     }
+    if (shard.onopenPaceTimer) {
+      clearTimeout(shard.onopenPaceTimer);
+      shard.onopenPaceTimer = undefined;
+    }
   }
 
   /**
@@ -595,20 +600,41 @@ class WebSocketShardManager {
 
         if (shard.streams.size > 0 && ws.readyState === WebSocket.OPEN) {
           const streamArray = Array.from(shard.streams);
+          const batches: string[][] = [];
           for (let i = 0; i < streamArray.length; i += BATCH_SIZE) {
-            const batch = streamArray.slice(i, i + BATCH_SIZE);
+            batches.push(streamArray.slice(i, i + BATCH_SIZE));
+          }
+          let batchIdx = 0;
+          const sendNextBatch = () => {
+            if (shard.ws !== ws || !shard.connected || ws.readyState !== WebSocket.OPEN) {
+              shard.onopenPaceTimer = undefined;
+              return;
+            }
+            if (batchIdx >= batches.length) {
+              shard.onopenPaceTimer = undefined;
+              return;
+            }
+            const batch = batches[batchIdx++];
             try {
               ws.send(JSON.stringify({
                 method: 'SUBSCRIBE',
                 params: batch,
-                id: Date.now() + i
+                id: Date.now() + batchIdx
               }));
             } catch (_) {
+              shard.onopenPaceTimer = undefined;
               shard.connected = false;
               this.scheduleShardReconnect(shard);
               return;
             }
-          }
+            if (batchIdx < batches.length) {
+              shard.onopenPaceTimer = setTimeout(sendNextBatch, 250);
+            } else {
+              shard.onopenPaceTimer = undefined;
+            }
+          };
+          sendNextBatch();
+
           if (isReconnect) {
             this.reconnectListeners.forEach(cb => {
               try { cb(streamArray); } catch (_) {}

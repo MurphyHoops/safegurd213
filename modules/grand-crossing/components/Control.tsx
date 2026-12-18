@@ -245,6 +245,7 @@ export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, sca
                         <GoldenSurgeCard
                             config={goldenSurgeConfig}
                             onChange={handleGoldenSurgeChange}
+                            strategyId={strategyId}
                         />
 
                         {/* 🐜 蚂蚁建仓专属参数面板（开启后展开） */}

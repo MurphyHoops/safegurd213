@@ -58,6 +58,52 @@ const TIMEFRAME_REGEX = /^(\d+)(m|h|d)$/i;
 
 export const GOLDEN_SURGE_CONFIG_EVENT = 'SAVIOR_GOLDEN_SURGE_CONFIG_CHANGED';
 export const GOLDEN_SURGE_EXTERNAL_DIRECTION_EVENT = 'SAVIOR_GOLDEN_SURGE_EXTERNAL_DIRECTION_CHANGED';
+export const GOLDEN_SURGE_STATUS_EVENT = 'SAVIOR_GOLDEN_SURGE_STATUS_CHANGED';
+
+export interface GoldenSurgeRuntimeStatus {
+  strategyId: string;
+  enabled: boolean;
+  runnerActive: boolean;
+  globalOpenEnabled: boolean;
+  candidateCount: number;
+  readyPairCount: number;
+  totalPairCount: number;
+  wsFrameCount: number;
+  restSeededCount: number;
+  maxAbsChangePct: number | null;
+  maxChangeSymbol: string | null;
+  lastRejectReason: string | null;
+  stateLabel: string;
+  updatedAt: number;
+}
+
+const runtimeStatusByStrategy = new Map<string, GoldenSurgeRuntimeStatus>();
+
+export function publishGoldenSurgeRuntimeStatus(
+  strategyId: string | undefined,
+  status: GoldenSurgeRuntimeStatus
+): void {
+  const cleanId = (strategyId || 'strat-1').trim() || 'strat-1';
+  runtimeStatusByStrategy.set(cleanId, status);
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent(GOLDEN_SURGE_STATUS_EVENT, {
+          detail: { strategyId: cleanId, status },
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function readGoldenSurgeRuntimeStatus(
+  strategyId?: string
+): GoldenSurgeRuntimeStatus | null {
+  const cleanId = (strategyId || 'strat-1').trim() || 'strat-1';
+  return runtimeStatusByStrategy.get(cleanId) ?? null;
+}
 
 export const DEFAULT_GOLDEN_SURGE_CONFIG: GoldenSurgeConfig = {
   enabled: false,

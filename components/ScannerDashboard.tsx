@@ -32,6 +32,24 @@ import {
   readExternalFilterDirection,
 } from "../services/goldenSurgeEngine";
 
+const buildFixedFallbackCandidates = (
+  customSymbolsRaw: string | undefined,
+  priceMap: Record<string, number>
+): ScannerItem[] => {
+  if (!customSymbolsRaw || typeof customSymbolsRaw !== 'string') return [];
+  const seen = new Set<string>();
+  const out: ScannerItem[] = [];
+  for (const token of customSymbolsRaw.split(/[,，\s]+/)) {
+    const norm = normalizeSymbol(token);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    const binanceSym = formatToBinanceSymbol(norm);
+    const prc = priceMap[norm] ?? priceMap[binanceSym] ?? 0;
+    out.push({ symbol: binanceSym, price: prc });
+  }
+  return out;
+};
+
 // 1. 冷却锁与已开/已平仓持久化缓存结构：防止刷新或重启程序后 List 1 InstantOpen 重新自动开仓
 const PANIC_COOLDOWN_STORAGE_KEY = 'SAFREGUARD_PANIC_COOLDOWN_MAP';
 const COOLDOWN_CONFIG_STORAGE_KEY = 'SAFREGUARD_COOLDOWN_CONFIG';
@@ -3923,14 +3941,24 @@ const ScannerDashboardInner: React.FC<
           : 'ALL')
       : readExternalFilterDirection(selectedStrategyId);
 
+  const goldenSurgeCandidates = useMemo(() => {
+    if (list1Candidates.length > 0) return list1Candidates;
+    if (scanConfig?.useCustomOnly) {
+      return buildFixedFallbackCandidates(scanConfig.customSymbols, currentPrices);
+    }
+    return list1Candidates;
+  }, [list1Candidates, scanConfig?.useCustomOnly, scanConfig?.customSymbols, currentPrices]);
+
   useGoldenSurgeRunner({
     strategyId: selectedStrategyId,
-    runnerActive: Boolean(isVisible && scannerMode !== 'BACKTEST' && !isUnconfigured),
+    runnerActive: Boolean(scannerMode !== 'BACKTEST' && !isUnconfigured),
     isGlobalOpenEnabled: isGoldenSurgeGlobalOpenEnabled,
     externalDirection: goldenSurgeExternalDirection,
-    candidates: list1Candidates,
+    candidates: goldenSurgeCandidates,
     activePositions: filteredPositions,
     currentPrices,
+    directMode,
+    onLog,
     isBlockedByRiskOrCooldown: isGoldenSurgeBlocked,
     onTriggerOpen: handleGoldenSurgeOpen,
   });
@@ -5370,13 +5398,23 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
     [wrappedExecuteTradeSafe]
   );
 
+  const bgGoldenSurgeCandidates = useMemo(() => {
+    if (list1Candidates.length > 0) return list1Candidates;
+    if (scanConfig?.useCustomOnly) {
+      return buildFixedFallbackCandidates(scanConfig.customSymbols, currentPrices);
+    }
+    return list1Candidates;
+  }, [list1Candidates, scanConfig?.useCustomOnly, scanConfig?.customSymbols, currentPrices]);
+
   useGoldenSurgeRunner({
     strategyId,
-    runnerActive: Boolean(active && !isBacktest),
+    runnerActive: Boolean(active && !isBacktest && strategyId !== selectedStrategyId),
     isGlobalOpenEnabled: Boolean(strategyEnabled && (actionConfig?.enabled ?? true) && (actionConfig?.autoExecute ?? true)),
-    candidates: list1Candidates,
+    candidates: bgGoldenSurgeCandidates,
     activePositions: filteredPositions,
     currentPrices,
+    directMode,
+    onLog,
     isBlockedByRiskOrCooldown: isBgGoldenSurgeBlocked,
     onTriggerOpen: handleBgGoldenSurgeOpen,
   });

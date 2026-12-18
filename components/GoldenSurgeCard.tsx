@@ -2,14 +2,18 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DEFAULT_TIMEFRAMES,
+  GOLDEN_SURGE_STATUS_EVENT,
   GoldenSurgeConfig,
+  GoldenSurgeRuntimeStatus,
   normalizeTimeframe,
+  readGoldenSurgeRuntimeStatus,
   sanitizeThresholdPct,
 } from '../services/goldenSurgeEngine';
 
 interface GoldenSurgeCardProps {
   config: GoldenSurgeConfig;
   onChange: (next: GoldenSurgeConfig) => void;
+  strategyId?: string;
   /** 可选：自定义图标（未传时使用默认图标，方便与其它4张卡片图标风格对齐） */
   icon?: React.ReactNode;
 }
@@ -17,13 +21,29 @@ interface GoldenSurgeCardProps {
 export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
   config,
   onChange,
+  strategyId,
   icon,
 }) => {
+  const cleanStrategyId = (strategyId || 'strat-1').trim() || 'strat-1';
   const [modalOpen, setModalOpen] = useState(false);
   const [draftConfig, setDraftConfig] = useState<GoldenSurgeConfig>(config);
   const [thresholdInput, setThresholdInput] = useState(String(config.thresholdPct ?? 3));
   const [customTfInput, setCustomTfInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<GoldenSurgeRuntimeStatus | null>(() =>
+    readGoldenSurgeRuntimeStatus(cleanStrategyId)
+  );
+
+  useEffect(() => {
+    setRuntimeStatus(readGoldenSurgeRuntimeStatus(cleanStrategyId));
+    const onStatus = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail || (detail.strategyId || 'strat-1') !== cleanStrategyId) return;
+      setRuntimeStatus(detail.status ?? readGoldenSurgeRuntimeStatus(cleanStrategyId));
+    };
+    window.addEventListener(GOLDEN_SURGE_STATUS_EVENT, onStatus);
+    return () => window.removeEventListener(GOLDEN_SURGE_STATUS_EVENT, onStatus);
+  }, [cleanStrategyId]);
 
   useEffect(() => {
     if (modalOpen) {
@@ -98,6 +118,18 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
 
   const tfSummary =
     config.timeframes.length > 0 ? config.timeframes.join('/') : '未选周期';
+
+  const compactStatusText = (() => {
+    if (!config.enabled || !runtimeStatus) return null;
+    if (runtimeStatus.candidateCount === 0 || !runtimeStatus.globalOpenEnabled || !runtimeStatus.runnerActive) {
+      return runtimeStatus.stateLabel;
+    }
+    const maxStr =
+      runtimeStatus.maxAbsChangePct !== null && runtimeStatus.maxChangeSymbol
+        ? ` · 峰值 ${runtimeStatus.maxChangeSymbol} ${runtimeStatus.maxAbsChangePct >= 0 ? '+' : ''}${runtimeStatus.maxAbsChangePct.toFixed(2)}%`
+        : '';
+    return `${runtimeStatus.stateLabel} · ${runtimeStatus.candidateCount}币(K线 ${runtimeStatus.readyPairCount}/${runtimeStatus.totalPairCount})${maxStr}`;
+  })();
 
   const modalNode =
     modalOpen && typeof document !== 'undefined'
@@ -254,6 +286,28 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
                 </div>
               </div>
 
+              {runtimeStatus && config.enabled && (
+                <div className="mt-3 rounded border border-slate-800 bg-slate-950/70 px-2.5 py-2 text-[11px] text-slate-300 space-y-0.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-amber-300 font-medium">运行状态：{runtimeStatus.stateLabel}</span>
+                    <span className="text-slate-400">
+                      WS {runtimeStatus.wsFrameCount} · REST补齐 {runtimeStatus.restSeededCount}
+                    </span>
+                  </div>
+                  <div className="text-slate-400">
+                    监听 {runtimeStatus.candidateCount} 币 · 当前K线就绪 {runtimeStatus.readyPairCount}/{runtimeStatus.totalPairCount}
+                    {runtimeStatus.maxAbsChangePct !== null && runtimeStatus.maxChangeSymbol
+                      ? ` · 近1分钟峰值 ${runtimeStatus.maxChangeSymbol} ${runtimeStatus.maxAbsChangePct >= 0 ? '+' : ''}${runtimeStatus.maxAbsChangePct.toFixed(2)}%`
+                      : ''}
+                  </div>
+                  {runtimeStatus.lastRejectReason && (
+                    <div className="text-amber-400/90 truncate">
+                      最近拦截：{runtimeStatus.lastRejectReason}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {errorMsg && (
                 <div className="mt-2 text-xs text-rose-400">{errorMsg}</div>
               )}
@@ -312,6 +366,11 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
             <div className="truncate text-xs italic text-slate-400">
               ±{config.thresholdPct}% · {tfSummary} · 点击设置
             </div>
+            {compactStatusText && (
+              <div className="truncate text-[11px] text-emerald-400/90 mt-0.5">
+                {compactStatusText}
+              </div>
+            )}
           </div>
         </div>
 
