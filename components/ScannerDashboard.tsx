@@ -15,6 +15,8 @@ import {
   Download,
   Settings,
   Filter,
+  Trash2,
+  Clock,
 } from "lucide-react";
 import { audioService } from "../services/audioService";
 import { getVolume8am } from "../services/volume8amService";
@@ -23,13 +25,46 @@ import { fetchWithFallback } from "../services/apiService";
 import { klineMultiTfStore } from "../services/klineMultiTfStore";
 import { logSignalOccurrence } from "../services/binanceLogger";
 import { l234DataStore } from "../services/l234DataStore";
+import { useGoldenSurgeRunner } from "../hooks/useGoldenSurgeRunner";
+import {
+  ExternalFilterDirection,
+  getGoldenSurgeConfigStorageKey,
+  readExternalFilterDirection,
+} from "../services/goldenSurgeEngine";
 
 // 1. 冷却锁与已开/已平仓持久化缓存结构：防止刷新或重启程序后 List 1 InstantOpen 重新自动开仓
 const PANIC_COOLDOWN_STORAGE_KEY = 'SAFREGUARD_PANIC_COOLDOWN_MAP';
+const COOLDOWN_CONFIG_STORAGE_KEY = 'SAFREGUARD_COOLDOWN_CONFIG';
 const LIST1_OPENED_STORAGE_KEY = 'SCANNER_LIST1_OPENED_SYMBOLS';
 const LIST1_CLOSED_TIMES_STORAGE_KEY = 'SCANNER_LIST1_CLOSED_TIMES';
-const COOLDOWN_DURATION_MS = 30 * 60 * 1000; // 清仓后冷却 30 分钟
+const DEFAULT_PANIC_COOLDOWN_MINUTES = 30; // 一键清仓/恐慌卖出默认冷却 30 分钟
+const DEFAULT_NORMAL_COOLDOWN_MINUTES = 5; // 普通平仓/止盈平仓默认冷却 5 分钟
+const COOLDOWN_LOG_THROTTLE_MS = 30 * 1000; // 同币冷却拦截日志 30 秒节流
 const CLOSED_MEMORY_DURATION_MS = 12 * 60 * 60 * 1000; // 已平仓/已开仓记忆保持 12 小时
+
+interface CloseCooldownConfig {
+  panicMinutes: number;
+  normalMinutes: number;
+}
+
+const getInitialCooldownConfig = (): CloseCooldownConfig => {
+  try {
+    const raw = localStorage.getItem(COOLDOWN_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const panicMin = Number(parsed?.panicMinutes);
+      const normalMin = Number(parsed?.normalMinutes);
+      return {
+        panicMinutes: Number.isFinite(panicMin) && panicMin >= 0 ? panicMin : DEFAULT_PANIC_COOLDOWN_MINUTES,
+        normalMinutes: Number.isFinite(normalMin) && normalMin >= 0 ? normalMin : DEFAULT_NORMAL_COOLDOWN_MINUTES,
+      };
+    }
+  } catch {}
+  return {
+    panicMinutes: DEFAULT_PANIC_COOLDOWN_MINUTES,
+    normalMinutes: DEFAULT_NORMAL_COOLDOWN_MINUTES,
+  };
+};
 
 // 从本地存储恢复冷却状态，防止刷新页面后立即复开
 const getInitialCooldownMap = (): Map<string, number> => {
@@ -180,7 +215,11 @@ const MemoizedStructureAuditModule = React.memo(StructureAuditModule, (prev, nex
          prev.directMode === next.directMode &&
          prev.strategyId === next.strategyId &&
          prev.isBackground === next.isBackground &&
-         prev.actionConfig === next.actionConfig;
+         prev.isActive === next.isActive &&
+         prev.actionConfig === next.actionConfig &&
+         prev.executeTradeSafe === next.executeTradeSafe &&
+         prev.onResultsUpdate === next.onResultsUpdate &&
+         prev.onConfigUpdate === next.onConfigUpdate;
 });
 const MemoizedMomentumAuditModule = React.memo(MomentumAuditModule, (prev, next) => {
   return prev.candidates === next.candidates && 
@@ -189,7 +228,11 @@ const MemoizedMomentumAuditModule = React.memo(MomentumAuditModule, (prev, next)
          prev.strategyId === next.strategyId &&
          prev.isBackground === next.isBackground &&
          prev.isActive === next.isActive &&
-         prev.actionConfig === next.actionConfig;
+         prev.actionConfig === next.actionConfig &&
+         prev.executeTradeSafe === next.executeTradeSafe &&
+         prev.onRemoveSignal === next.onRemoveSignal &&
+         prev.onList4Snapshot === next.onList4Snapshot &&
+         prev.onLog === next.onLog;
 });
 
 // --- MIRRORED MODULES ---
@@ -1492,7 +1535,7 @@ interface Props {
     signalCandle?: any,
     entryEmas?: any,
     extraProps?: Partial<Position>,
-  ) => void;
+  ) => void | boolean | Promise<boolean | void>;
   onClosePosition: (symbol: string, side: PositionSide) => void;
   realPrices: Record<string, number>;
   activePositions: Position[];
@@ -1581,24 +1624,6 @@ const sanitizeLegacyStrategiesAndAutoOpenDefaults = () => {
               return { ...s, active: false, unconfigured: true };
             }
           }
-
-          try {
-            const rawL3 = localStorage.getItem(`SCANNER_LIST3_CONFIG_${s.id}`) ||
-                          (s.id === 'strat-1' ? localStorage.getItem('SCANNER_LIST3_CONFIG') : null);
-            const rawL4 = localStorage.getItem(`SCANNER_LIST4_CONFIG_${s.id}`) ||
-                          (s.id === 'strat-1' ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
-            if (rawL3 && rawL4) {
-              const pL3 = JSON.parse(rawL3);
-              const pL4 = JSON.parse(rawL4);
-              if (pL3 && pL3.autoSimOpen === false && pL4 && pL4.autoExecute === true) {
-                const fixedL4 = JSON.stringify({ ...pL4, autoExecute: false });
-                localStorage.setItem(`SCANNER_LIST4_CONFIG_${s.id}`, fixedL4);
-                if (s.id === 'strat-1') {
-                  localStorage.setItem('SCANNER_LIST4_CONFIG', fixedL4);
-                }
-              }
-            }
-          } catch {}
 
           return s;
         });
@@ -1769,6 +1794,20 @@ const ScannerDashboardInner: React.FC<
     symbol?: string;
   }>({ isOpen: false });
 
+  const [cooldownConfig, setCooldownConfig] = useState<CloseCooldownConfig>(() => getInitialCooldownConfig());
+  const cooldownConfigRef = useRef<CloseCooldownConfig>(cooldownConfig);
+  cooldownConfigRef.current = cooldownConfig;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COOLDOWN_CONFIG_STORAGE_KEY, JSON.stringify(cooldownConfig));
+    } catch {}
+  }, [cooldownConfig]);
+
+  const [showCooldownPopover, setShowCooldownPopover] = useState<boolean>(false);
+  const cooldownPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [activeCooldownCount, setActiveCooldownCount] = useState<number>(() => getInitialCooldownMap().size);
+
   useEffect(() => {
     const unsub = eventBus.subscribe('OPEN_FUNNEL_INSPECTOR', (payload: { symbol?: string } | undefined) => {
       setFunnelInspectorState({ isOpen: true, symbol: payload?.symbol });
@@ -1852,6 +1891,7 @@ const ScannerDashboardInner: React.FC<
     setList3Config(null);
     setList4ResultsSnapshot([]);
     setList4ConfigSnapshot(null);
+    list4ConfigSnapshotStrategyIdRef.current = null;
   }, [setSelectedStrategyId]);
 
   handleSelectStrategyRef.current = handleSelectStrategy;
@@ -1937,6 +1977,7 @@ const ScannerDashboardInner: React.FC<
     const list3Config = getStoredJSON(`SCANNER_LIST3_CONFIG_${id}`);
     const list4Config = getStoredJSON(`SCANNER_LIST4_CONFIG_${id}`);
     const list6Config = getStoredJSON(`SCANNER_ACTION_CONFIG_${id}`);
+    const goldenSurgeConfig = getStoredJSON(getGoldenSurgeConfigStorageKey(id));
 
     const exportData = {
       version: "1.0",
@@ -1949,7 +1990,8 @@ const ScannerDashboardInner: React.FC<
         SCANNER_LIST2_CONFIG: list2Config,
         SCANNER_LIST3_CONFIG: list3Config,
         SCANNER_LIST4_CONFIG: list4Config,
-        SCANNER_ACTION_CONFIG: list6Config
+        SCANNER_ACTION_CONFIG: list6Config,
+        GOLDEN_SURGE_CONFIG: goldenSurgeConfig
       }
     };
 
@@ -1991,6 +2033,7 @@ const ScannerDashboardInner: React.FC<
           saveToStorage(`SCANNER_LIST3_CONFIG_${id}`, data.configs.SCANNER_LIST3_CONFIG);
           saveToStorage(`SCANNER_LIST4_CONFIG_${id}`, data.configs.SCANNER_LIST4_CONFIG);
           saveToStorage(`SCANNER_ACTION_CONFIG_${id}`, data.configs.SCANNER_ACTION_CONFIG);
+          saveToStorage(getGoldenSurgeConfigStorageKey(id), data.configs.GOLDEN_SURGE_CONFIG);
 
           // Mark strategy as configured when config is imported successfully
           setStrategies((prev) =>
@@ -2532,20 +2575,25 @@ const ScannerDashboardInner: React.FC<
   const [list3Config, setList3Config] = useState<List3Config | null>(null);
   const [list2AllResults, setList2AllResults] = useState<ScannerItem[]>([]);
   const [list2ConfigSnapshot, setList2ConfigSnapshot] = useState<List2Config | null>(null);
+  const list2ConfigSnapshotStrategyIdRef = useRef<string | null>(null);
   const [list4ResultsSnapshot, setList4ResultsSnapshot] = useState<ScannerItem[]>([]);
   const [list4ConfigSnapshot, setList4ConfigSnapshot] = useState<List4Config | null>(null);
 
   const handleAllList2Update = useCallback((items: ScannerItem[], cfg: List2Config) => {
+    list2ConfigSnapshotStrategyIdRef.current = selectedStrategyIdRef.current;
     setList2AllResults(items);
     setList2ConfigSnapshot(cfg);
   }, []);
 
   const handleList4Snapshot = useCallback((items: ScannerItem[], cfg: List4Config) => {
+    list4ConfigSnapshotStrategyIdRef.current = selectedStrategyIdRef.current;
     setList4ResultsSnapshot(items);
     setList4ConfigSnapshot(cfg);
   }, []);
 
   const handleList3ConfigUpdate = useCallback((newConfig: List3Config | null) => {
+    list3ConfigSnapshotStrategyIdRef.current = selectedStrategyIdRef.current;
+    list3ConfigSnapshotRef.current = newConfig;
     setList3Config(prev => {
       if (JSON.stringify(prev) === JSON.stringify(newConfig)) return prev;
       return newConfig;
@@ -2683,39 +2731,155 @@ const ScannerDashboardInner: React.FC<
   const currentPricesRef = useRef<Record<string, number>>({});
   const scanConfigRef = useRef<ScanConfig | null>(null);
   const list1CandidatesRef = useRef<ScannerItem[]>([]);
-  const list3ConfigRef = useRef<List3Config | null>(null);
+  const list3ConfigSnapshotRef = useRef<List3Config | null>(null);
+  const list3ConfigSnapshotStrategyIdRef = useRef<string | null>(null);
   const list4ConfigSnapshotRef = useRef<List4Config | null>(null);
+  const list4ConfigSnapshotStrategyIdRef = useRef<string | null>(null);
+  const selectedStrategyIdRef = useRef<string>(selectedStrategyId);
+  const isVisibleRef = useRef<boolean>(isVisible);
   const activeModeRef = useRef<"24H" | "8AM">("24H");
   // 🔒 [调度执行器防并发重复开仓在途保护表]
   const inFlightTradeSymbolsRef = useRef<Map<string, number>>(new Map());
   // 🔒 [一键清仓/手动平仓防自动复开硬锁黑名单]
   const panicSoldSymbolsRef = useRef<Set<string>>(new Set());
-  // 🔒 [一键清仓/手动平仓 30 分钟持久化冷却锁 (存入 localStorage 防刷新复开)]
+  // 🔒 [一键清仓/手动平仓 持久化冷却锁 (存入 localStorage 防刷新复开)]
   const panicCooldownMapRef = useRef<Map<string, number>>(getInitialCooldownMap());
+  // 🛡️ [同币冷却拦截 30 秒日志节流表]
+  const cooldownRejectLogThrottleRef = useRef<Map<string, { lastLogAt: number; suppressedCount: number }>>(new Map());
 
-  const setSymbolCooldown = useCallback((symbol: string) => {
+  const syncCooldownEntries = useCallback(() => {
+    const now = Date.now();
+    let changed = false;
+    panicCooldownMapRef.current.forEach((expireAt, key) => {
+      if (expireAt <= now) {
+        panicCooldownMapRef.current.delete(key);
+        cooldownRejectLogThrottleRef.current.delete(key);
+        changed = true;
+      }
+    });
+    if (changed) {
+      try {
+        if (panicCooldownMapRef.current.size === 0) {
+          localStorage.removeItem(PANIC_COOLDOWN_STORAGE_KEY);
+        } else {
+          const obj: Record<string, number> = {};
+          panicCooldownMapRef.current.forEach((val, key) => {
+            if (val > now) obj[key] = val;
+          });
+          localStorage.setItem(PANIC_COOLDOWN_STORAGE_KEY, JSON.stringify(obj));
+        }
+      } catch {}
+    }
+    setActiveCooldownCount(panicCooldownMapRef.current.size);
+    return panicCooldownMapRef.current.size;
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      syncCooldownEntries();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [syncCooldownEntries]);
+
+  useEffect(() => {
+    if (!showCooldownPopover) return;
+    syncCooldownEntries();
+    const handleClickOutside = (e: MouseEvent) => {
+      if (cooldownPopoverRef.current && !cooldownPopoverRef.current.contains(e.target as Node)) {
+        setShowCooldownPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showCooldownPopover, syncCooldownEntries]);
+
+  const setSymbolCooldown = useCallback((symbol: string, reasonType: 'PANIC' | 'NORMAL' = 'NORMAL') => {
     const normSym = normalizeSymbol(symbol);
-    const expireAt = Date.now() + COOLDOWN_DURATION_MS;
+    const cfg = cooldownConfigRef.current;
+    const minutes = reasonType === 'PANIC'
+      ? (Number.isFinite(cfg.panicMinutes) && cfg.panicMinutes >= 0 ? cfg.panicMinutes : DEFAULT_PANIC_COOLDOWN_MINUTES)
+      : (Number.isFinite(cfg.normalMinutes) && cfg.normalMinutes >= 0 ? cfg.normalMinutes : DEFAULT_NORMAL_COOLDOWN_MINUTES);
+    if (minutes <= 0) {
+      return;
+    }
+    const now = Date.now();
+    const durationMs = minutes * 60 * 1000;
+    const existingExpireAt = panicCooldownMapRef.current.get(normSym) || 0;
+    const expireAt = Math.max(existingExpireAt, now + durationMs);
     panicCooldownMapRef.current.set(normSym, expireAt);
     panicSoldSymbolsRef.current.add(normSym);
     try {
       const obj: Record<string, number> = {};
       panicCooldownMapRef.current.forEach((val, key) => {
-        if (val > Date.now()) obj[key] = val;
+        if (val > now) obj[key] = val;
       });
       localStorage.setItem(PANIC_COOLDOWN_STORAGE_KEY, JSON.stringify(obj));
     } catch {}
+    setActiveCooldownCount(panicCooldownMapRef.current.size);
+    try { window.dispatchEvent(new CustomEvent('SAVIOR_COOLDOWN_UPDATED')); } catch {}
   }, []);
 
-  const lockAndPurgeClosedSymbols = useCallback((symbols: string[]) => {
+  const clearPanicCooldowns = useCallback((targetSymbols?: string[]) => {
+    const now = Date.now();
+    const removedSyms: string[] = [];
+    if (Array.isArray(targetSymbols) && targetSymbols.length > 0) {
+      targetSymbols.forEach((sym) => {
+        const normSym = normalizeSymbol(sym);
+        if (!normSym) return;
+        panicCooldownMapRef.current.delete(normSym);
+        panicSoldSymbolsRef.current.delete(normSym);
+        cooldownRejectLogThrottleRef.current.delete(normSym);
+        removedSyms.push(normSym);
+      });
+    } else {
+      panicCooldownMapRef.current.clear();
+      panicSoldSymbolsRef.current.clear();
+      cooldownRejectLogThrottleRef.current.clear();
+    }
+
+    try {
+      if (panicCooldownMapRef.current.size === 0) {
+        localStorage.removeItem(PANIC_COOLDOWN_STORAGE_KEY);
+      } else {
+        const obj: Record<string, number> = {};
+        panicCooldownMapRef.current.forEach((val, key) => {
+          if (val > now) obj[key] = val;
+        });
+        localStorage.setItem(PANIC_COOLDOWN_STORAGE_KEY, JSON.stringify(obj));
+      }
+    } catch {}
+
+    setActiveCooldownCount(panicCooldownMapRef.current.size);
+    try { window.dispatchEvent(new CustomEvent('SAVIOR_COOLDOWN_UPDATED')); } catch {}
+    if (onLog) {
+      onLog(
+        "INFO",
+        removedSyms.length > 0
+          ? `🧹 [手动解除冷却] 已清除 ${removedSyms.join(', ')} 的平仓冷却保护（内存与本地存储已同步清理）。`
+          : `🧹 [手动解除冷却] 已一键清空全部平仓冷却记录（内存与本地存储已同步清理）。`
+      );
+    }
+  }, [onLog]);
+
+  useEffect(() => {
+    const handleClearCooldownEvent = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      const syms = Array.isArray(detail?.symbols) ? detail.symbols : undefined;
+      clearPanicCooldowns(syms);
+    };
+    window.addEventListener('SAVIOR_CLEAR_COOLDOWN', handleClearCooldownEvent);
+    return () => window.removeEventListener('SAVIOR_CLEAR_COOLDOWN', handleClearCooldownEvent);
+  }, [clearPanicCooldowns]);
+
+  const lockAndPurgeClosedSymbols = useCallback((symbols: string[], reasonType: 'PANIC' | 'NORMAL' = 'NORMAL') => {
     if (!symbols || symbols.length === 0) return;
 
     const closedSet = new Set(symbols.map(s => normalizeSymbol(s)));
 
     symbols.forEach((sym) => {
       const cleanSym = normalizeSymbol(sym);
-      // 1. 设置 30 分钟 Panic Cooldown 护城河
-      setSymbolCooldown(cleanSym);
+      // 1. 按平仓场景写入对应时长冷却（一键清仓默认30m / 普通与止盈平仓默认5m）
+      setSymbolCooldown(cleanSym, reasonType);
       // 2. 解绑行情订阅
       l234DataStore.unregisterSymbol(cleanSym);
       // 3. 彻底打标记并作废 List 4 本地存储中的 TRIGGERED 结果
@@ -2758,8 +2922,10 @@ const ScannerDashboardInner: React.FC<
   currentPricesRef.current = currentPrices;
   scanConfigRef.current = scanConfig;
   list1CandidatesRef.current = list1Candidates;
-  list3ConfigRef.current = list3Config;
+  list3ConfigSnapshotRef.current = list3Config;
   list4ConfigSnapshotRef.current = list4ConfigSnapshot;
+  selectedStrategyIdRef.current = selectedStrategyId;
+  isVisibleRef.current = isVisible;
   activeModeRef.current = activeMode;
 
   const executeTradeSafe = useCallback(
@@ -2873,7 +3039,8 @@ const ScannerDashboardInner: React.FC<
 
       const isManual = reason?.includes("Manual") || reason?.includes("MANUAL") || reason?.includes("手动") || reason?.includes("快速开仓") || Boolean((extraProps as any)?.isManual);
       const isList4 = reason.includes("列表4");
-      const isAuto = (reason.includes("Auto") || isList4) && !reason.includes("List1 Auto");
+      const isList3 = reason.includes("列表3");
+      const isAuto = (reason.includes("Auto") || isList4 || isList3) && !reason.includes("List1 Auto");
 
       // 🛡️ [策略启停硬门禁] 未开启/未配置的策略严禁在后台或前台自动开仓
       const targetStrategyObj = (strategiesRef.current || []).find(s => s.id === targetStratId);
@@ -2917,10 +3084,44 @@ const ScannerDashboardInner: React.FC<
         }
       }
 
-      // 🛡️ [列表3 + 列表4开仓开关硬门禁 (Fail-Closed)] 必须同时满足持久化的列表3「自动策略开仓」与列表4「自动执行开仓」均明确为 true
+      // 🛡️ [列表3开仓开关独立硬门禁 (Fail-Closed)] 仅校验当前策略对应的列表3「自动策略开仓」为 true，不与列表4联动，且保留列表6资金/持仓风控
+      if (isList3 && !isManual) {
+        let list3AutoEnabled = false;
+        try {
+          const rawL3 = localStorage.getItem(`SCANNER_LIST3_CONFIG_${targetStratId}`) ||
+                        ((targetStratId === 'strat-1' || scannerMode === 'BACKTEST') ? localStorage.getItem('SCANNER_LIST3_CONFIG') : null);
+          if (rawL3) {
+            const parsedL3 = JSON.parse(rawL3);
+            if (parsedL3 && parsedL3.autoSimOpen === true) {
+              list3AutoEnabled = true;
+            }
+          }
+          if (
+            scannerMode !== "BACKTEST" &&
+            isVisibleRef.current &&
+            targetStratId === selectedStrategyId &&
+            list3ConfigSnapshotStrategyIdRef.current === targetStratId &&
+            list3ConfigSnapshotRef.current
+          ) {
+            list3AutoEnabled = list3ConfigSnapshotRef.current.autoSimOpen === true;
+          }
+        } catch {}
+
+        if (!list3AutoEnabled) {
+          if (onLog) {
+            onLog(
+              "WARNING",
+              `🛡️ [列表3开关拦截] 策略「${targetStrategyObj?.name || targetStratId}」的列表3「自动策略开仓」开关处于关闭状态，拦截 ${cleanSymbol} 自动开仓。`,
+            );
+          }
+          console.warn(`[Trade Reject] List 3 (${list3AutoEnabled}) auto-open is OFF for strategy ${targetStratId} (${cleanSymbol})`);
+          return false;
+        }
+      }
+
+      // 🛡️ [列表4开仓开关独立硬门禁 (Fail-Closed)] 仅校验当前策略对应的列表4「自动执行开仓」为 true，不再受列表3开关拦截
       if (isList4 && !isManual) {
         let list4AutoEnabled = false;
-        let list3AutoEnabled = scannerMode === "BACKTEST";
         try {
           const rawL4 = localStorage.getItem(`SCANNER_LIST4_CONFIG_${targetStratId}`) ||
                         ((targetStratId === 'strat-1' || scannerMode === 'BACKTEST') ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
@@ -2932,42 +3133,29 @@ const ScannerDashboardInner: React.FC<
           }
           if (
             scannerMode !== "BACKTEST" &&
+            isVisibleRef.current &&
             targetStratId === selectedStrategyId &&
+            list4ConfigSnapshotStrategyIdRef.current === targetStratId &&
             list4ConfigSnapshotRef.current &&
             list4ConfigSnapshotRef.current.autoExecute !== true
           ) {
             list4AutoEnabled = false;
           }
-
-          if (scannerMode !== "BACKTEST") {
-            if (targetStratId === selectedStrategyId && list3ConfigRef.current) {
-              list3AutoEnabled = list3ConfigRef.current.autoSimOpen === true;
-            } else {
-              const rawL3 = localStorage.getItem(`SCANNER_LIST3_CONFIG_${targetStratId}`) ||
-                            (targetStratId === 'strat-1' ? localStorage.getItem('SCANNER_LIST3_CONFIG') : null);
-              if (rawL3) {
-                const parsedL3 = JSON.parse(rawL3);
-                if (parsedL3 && parsedL3.autoSimOpen === true) {
-                  list3AutoEnabled = true;
-                }
-              }
-            }
-          }
         } catch {}
 
-        if (!list4AutoEnabled || !list3AutoEnabled) {
+        if (!list4AutoEnabled) {
           if (onLog) {
             onLog(
               "WARNING",
-              `🛡️ [列表3/列表4开关拦截] 策略「${targetStrategyObj?.name || targetStratId}」的开仓开关未完全开启 (列表3:${list3AutoEnabled ? '开' : '关'} / 列表4:${list4AutoEnabled ? '开' : '关'})，拦截 ${cleanSymbol} 自动开仓。`,
+              `🛡️ [列表4开关拦截] 策略「${targetStrategyObj?.name || targetStratId}」的列表4「自动执行开仓」开关处于关闭状态，拦截 ${cleanSymbol} 自动开仓。`,
             );
           }
-          console.warn(`[Trade Reject] List 3 (${list3AutoEnabled}) or List 4 (${list4AutoEnabled}) auto-open is OFF for strategy ${targetStratId} (${cleanSymbol})`);
+          console.warn(`[Trade Reject] List 4 (${list4AutoEnabled}) auto-open is OFF for strategy ${targetStratId} (${cleanSymbol})`);
           return false;
         }
       }
 
-      if (!config.enabled && !isManual && !isList4) {
+      if (!config.enabled && !isManual && !isList4 && !isList3) {
         if (onLog)
           onLog(
             "WARNING",
@@ -2977,7 +3165,7 @@ const ScannerDashboardInner: React.FC<
         return false;
       }
 
-      if (isAuto && !isList4 && !config.autoExecute) {
+      if (isAuto && !isList4 && !isList3 && !config.autoExecute) {
         if (onLog)
           onLog(
             "WARNING",
@@ -3005,20 +3193,45 @@ const ScannerDashboardInner: React.FC<
         } catch {}
       }
 
-      // 🛡️ [一键清仓/手动平仓 30 分钟持久化护城河门禁]
+      // 🛡️ [一键清仓/普通平仓 持久化护城河门禁 + 30秒日志节流]
       const cooldownExpireAt = panicCooldownMapRef.current.get(cleanSymbol);
       const now = Date.now();
 
       if (!isManual && !(extraProps as any)?.isReopened) {
         if (cooldownExpireAt && cooldownExpireAt > now) {
           const remainingMin = Math.ceil((cooldownExpireAt - now) / 60000);
-          if (onLog) {
-            onLog(
-              "WARNING",
-              `🛡️ [一键清仓护城河拦截] ${cleanSymbol} 处于平仓冷却期中 (剩余约 ${remainingMin} 分钟)，自动策略禁止再次开仓！`
-            );
+          const throttleRec = cooldownRejectLogThrottleRef.current.get(cleanSymbol);
+          if (!throttleRec) {
+            cooldownRejectLogThrottleRef.current.set(cleanSymbol, { lastLogAt: now, suppressedCount: 0 });
+            if (onLog) {
+              onLog(
+                "WARNING",
+                `🛡️ [平仓冷却护城河拦截] ${cleanSymbol} 处于平仓冷却期中 (剩余约 ${remainingMin} 分钟)，自动策略禁止再次开仓！`
+              );
+            }
+            console.warn(`[Trade Reject] Cooldown symbol blocked: ${cleanSymbol} (remain ~${remainingMin}m)`);
+          } else if (now - throttleRec.lastLogAt < COOLDOWN_LOG_THROTTLE_MS) {
+            throttleRec.suppressedCount += 1;
+          } else {
+            const folded = throttleRec.suppressedCount;
+            if (folded > 0) {
+              console.warn(`[Trade Reject] Cooldown throttle summary for ${cleanSymbol}: 过去 30 秒内已折叠 ${folded} 次重复冷却拦截`);
+              if (onLog) {
+                onLog(
+                  "WARNING",
+                  `🛡️ [冷却拦截汇总] ${cleanSymbol} 在过去 30 秒内已合并折叠 ${folded} 次多周期重复拦截。`
+                );
+              }
+            }
+            cooldownRejectLogThrottleRef.current.set(cleanSymbol, { lastLogAt: now, suppressedCount: 0 });
+            if (onLog) {
+              onLog(
+                "WARNING",
+                `🛡️ [平仓冷却护城河拦截] ${cleanSymbol} 处于平仓冷却期中 (剩余约 ${remainingMin} 分钟)，自动策略禁止再次开仓！`
+              );
+            }
+            console.warn(`[Trade Reject] Cooldown symbol blocked: ${cleanSymbol} (remain ~${remainingMin}m)`);
           }
-          console.warn(`[Trade Reject] Cooldown symbol blocked: ${cleanSymbol}`);
           return false;
         }
       }
@@ -3026,13 +3239,20 @@ const ScannerDashboardInner: React.FC<
       // 若为手动主动开仓，或冷却已过期，安全解除锁定
       if (isManual || (cooldownExpireAt && cooldownExpireAt <= now)) {
         panicCooldownMapRef.current.delete(cleanSymbol);
+        cooldownRejectLogThrottleRef.current.delete(cleanSymbol);
         try {
-          const obj: Record<string, number> = {};
-          panicCooldownMapRef.current.forEach((val, key) => {
-            if (val > Date.now()) obj[key] = val;
-          });
-          localStorage.setItem(PANIC_COOLDOWN_STORAGE_KEY, JSON.stringify(obj));
+          if (panicCooldownMapRef.current.size === 0) {
+            localStorage.removeItem(PANIC_COOLDOWN_STORAGE_KEY);
+          } else {
+            const obj: Record<string, number> = {};
+            panicCooldownMapRef.current.forEach((val, key) => {
+              if (val > Date.now()) obj[key] = val;
+            });
+            localStorage.setItem(PANIC_COOLDOWN_STORAGE_KEY, JSON.stringify(obj));
+          }
         } catch (_) {}
+        setActiveCooldownCount(panicCooldownMapRef.current.size);
+        try { window.dispatchEvent(new CustomEvent('SAVIOR_COOLDOWN_UPDATED')); } catch {}
       }
 
       const activePositions =
@@ -3248,16 +3468,36 @@ const ScannerDashboardInner: React.FC<
           amountUsdt: amount,
           reason: reason || '策略满足开仓条件'
         });
-        onOpenPosition(
-          cleanSymbol,
-          side,
-          amount,
-          price,
-          signalTf,
-          signalCandle,
-          entryEmas,
-          mergedExtraProps,
-        );
+        Promise.resolve(
+          onOpenPosition(
+            cleanSymbol,
+            side,
+            amount,
+            price,
+            signalTf,
+            signalCandle,
+            entryEmas,
+            mergedExtraProps,
+          )
+        )
+          .then((ok) => {
+            if (ok === false) {
+              inFlightTradeSymbolsRef.current.delete(cleanSymbol);
+              eventBus.emit('TRADE_OPEN_ASYNC_REJECTED', {
+                symbol: cleanSymbol,
+                strategyId: targetStratId,
+                reason,
+              });
+            }
+          })
+          .catch(() => {
+            inFlightTradeSymbolsRef.current.delete(cleanSymbol);
+            eventBus.emit('TRADE_OPEN_ASYNC_REJECTED', {
+              symbol: cleanSymbol,
+              strategyId: targetStratId,
+              reason,
+            });
+          });
         audioService.speak("自动开仓执行");
         if (onLog)
           onLog(
@@ -3293,7 +3533,8 @@ const ScannerDashboardInner: React.FC<
         });
         persistList1OpenedSet(list1OpenedSymbolsRef.current);
         persistList1ClosedTimes(list1ClosedTimeRef.current);
-        lockAndPurgeClosedSymbols(syms);
+        const reasonType: 'PANIC' | 'NORMAL' = detail?.reasonType === 'PANIC' ? 'PANIC' : 'NORMAL';
+        lockAndPurgeClosedSymbols(syms, reasonType);
       }
     };
     window.addEventListener('SAVIOR_POSITIONS_CLEARED', handleGlobalPositionsCleared);
@@ -3622,6 +3863,78 @@ const ScannerDashboardInner: React.FC<
     })();
   }, [list1CandidatesKey, scanConfigKey, filteredPositionsKey, executeTradeSafe, configSettledTick, wsRecheckTick, kline5mReadyTick]);
 
+  // 🪙 第5并列模式：【黄金涨跌幅瞬时开仓】独立实时K线监控与安全开仓接线（前后台策略可见时运行；最小化时交由 BackgroundStrategyRunner 接管）
+  const activeStrategyRecord = strategies.find((s) => s.id === selectedStrategyId);
+  const isGoldenSurgeGlobalOpenEnabled = Boolean(
+    (!activeStrategyRecord || (activeStrategyRecord.active !== false && !activeStrategyRecord.unconfigured)) &&
+      (actionConfig?.enabled ?? true) &&
+      (actionConfig?.autoExecute ?? true)
+  );
+  const isGoldenSurgeBlocked = useCallback((cleanSym: string) => {
+    const norm = normalizeSymbol(cleanSym);
+    const cooldownExpireAt = panicCooldownMapRef.current.get(norm);
+    if (cooldownExpireAt && cooldownExpireAt > Date.now()) return true;
+    const lastInFlight = inFlightTradeSymbolsRef.current.get(norm) || 0;
+    if (Date.now() - lastInFlight < 120000) return true;
+    if (activeBatchSymbolsRef.current.has(norm)) return true;
+    return false;
+  }, []);
+  const handleGoldenSurgeOpen = useCallback(
+    (payload: {
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      timeframe: string;
+      changePct: number;
+      thresholdPct: number;
+      openTime: number;
+      openPrice: number;
+      currentPrice: number;
+      reason: string;
+    }) => {
+      const posSide = payload.side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+      return executeTradeSafe(
+        payload.symbol,
+        posSide,
+        payload.currentPrice,
+        payload.reason,
+        payload.timeframe,
+        {
+          time: payload.openTime,
+          open: payload.openPrice,
+          close: payload.currentPrice,
+          high: Math.max(payload.openPrice, payload.currentPrice),
+          low: Math.min(payload.openPrice, payload.currentPrice),
+        },
+        undefined,
+        {
+          strategyId: selectedStrategyId,
+          strategyName: '黄金涨跌幅瞬时开仓',
+          customActionConfig: actionConfigRef.current || undefined,
+        } as Partial<Position>
+      );
+    },
+    [executeTradeSafe, selectedStrategyId]
+  );
+
+  const goldenSurgeExternalDirection: ExternalFilterDirection =
+    list2ConfigSnapshotStrategyIdRef.current === selectedStrategyId && list2ConfigSnapshot?.viewMode
+      ? ((list2ConfigSnapshot.viewMode === 'LONG' || list2ConfigSnapshot.viewMode === 'SHORT')
+          ? list2ConfigSnapshot.viewMode
+          : 'ALL')
+      : readExternalFilterDirection(selectedStrategyId);
+
+  useGoldenSurgeRunner({
+    strategyId: selectedStrategyId,
+    runnerActive: Boolean(isVisible && scannerMode !== 'BACKTEST' && !isUnconfigured),
+    isGlobalOpenEnabled: isGoldenSurgeGlobalOpenEnabled,
+    externalDirection: goldenSurgeExternalDirection,
+    candidates: list1Candidates,
+    activePositions: filteredPositions,
+    currentPrices,
+    isBlockedByRiskOrCooldown: isGoldenSurgeBlocked,
+    onTriggerOpen: handleGoldenSurgeOpen,
+  });
+
   const handleClosePositionInternal = useCallback(
     (symbol: string, side: PositionSide) => {
       const normSym = normalizeSymbol(symbol);
@@ -3630,7 +3943,7 @@ const ScannerDashboardInner: React.FC<
       list1ClosedTimeRef.current[normSym] = Date.now();
       persistList1OpenedSet(list1OpenedSymbolsRef.current);
       persistList1ClosedTimes(list1ClosedTimeRef.current);
-      lockAndPurgeClosedSymbols([normSym]);
+      lockAndPurgeClosedSymbols([normSym], 'NORMAL');
       if (scannerMode === "BACKTEST") {
         setPositions((prev) => {
           const pos = prev.find((p) => p.symbol === symbol && p.side === side);
@@ -3675,11 +3988,11 @@ const ScannerDashboardInner: React.FC<
     });
     persistList1OpenedSet(list1OpenedSymbolsRef.current);
     persistList1ClosedTimes(list1ClosedTimeRef.current);
-    lockAndPurgeClosedSymbols(syms);
+    lockAndPurgeClosedSymbols(syms, 'PANIC');
 
     if (scannerMode === "BACKTEST") {
       batchCloseAll();
-      if (onLog) onLog("SUCCESS", "[回测] 全部清仓执行完毕，已锁死二次自动复开");
+      if (onLog) onLog("SUCCESS", `[回测] 全部清仓执行完毕，已触发 ${cooldownConfigRef.current.panicMinutes} 分钟清仓冷却锁`);
     } else {
       if (onBatchClose) {
         onBatchClose();
@@ -3688,7 +4001,7 @@ const ScannerDashboardInner: React.FC<
           handleClosePositionInternal(p.symbol, p.side),
         );
       }
-      if (onLog) onLog("SUCCESS", "战术执行: 全部清仓 (PANIC SELL) - 触发全局平仓锁与 30 分钟持久化冷却，已硬性封锁二次自动开仓");
+      if (onLog) onLog("SUCCESS", `战术执行: 全部清仓 (PANIC SELL) - 已触发 ${cooldownConfigRef.current.panicMinutes} 分钟持久化冷却保护`);
     }
   }, [
     scannerMode,
@@ -3708,7 +4021,7 @@ const ScannerDashboardInner: React.FC<
       handleClosePositionInternal(p.symbol, p.side);
     });
     if (profitable.length > 0 && onLog)
-      onLog("INFO", `战术执行: 止盈落袋 (${profitable.length} 个仓位) - 已压入防二次复开保护与 30 分钟冷却`);
+      onLog("INFO", `战术执行: 止盈落袋 (${profitable.length} 个仓位) - 已压入 ${cooldownConfigRef.current.normalMinutes} 分钟短冷却保护`);
   }, [currentPositions, filteredPositions, handleClosePositionInternal, onLog]);
 
   const handleCutLosses = useCallback(() => {
@@ -3718,7 +4031,7 @@ const ScannerDashboardInner: React.FC<
       handleClosePositionInternal(p.symbol, p.side);
     });
     if (losing.length > 0 && onLog)
-      onLog("INFO", `战术执行: 一键止损 (${losing.length} 个仓位) - 已压入防二次复开保护与 30 分钟冷却`);
+      onLog("INFO", `战术执行: 一键止损 (${losing.length} 个仓位) - 已压入 ${cooldownConfigRef.current.normalMinutes} 分钟短冷却保护`);
   }, [currentPositions, filteredPositions, handleClosePositionInternal, onLog]);
 
   const handleCloseLongs = useCallback(() => {
@@ -3728,7 +4041,7 @@ const ScannerDashboardInner: React.FC<
       handleClosePositionInternal(p.symbol, p.side);
     });
     if (longs.length > 0 && onLog)
-      onLog("INFO", `战术执行: 平多 (${longs.length} 个仓位) - 已压入防二次复开保护与 30 分钟冷却`);
+      onLog("INFO", `战术执行: 平多 (${longs.length} 个仓位) - 已压入 ${cooldownConfigRef.current.normalMinutes} 分钟短冷却保护`);
   }, [currentPositions, filteredPositions, handleClosePositionInternal, onLog]);
 
   const handleCloseShorts = useCallback(() => {
@@ -3740,7 +4053,7 @@ const ScannerDashboardInner: React.FC<
       handleClosePositionInternal(p.symbol, p.side);
     });
     if (shorts.length > 0 && onLog)
-      onLog("INFO", `战术执行: 平空 (${shorts.length} 个仓位) - 已压入防二次复开保护与 30 分钟冷却`);
+      onLog("INFO", `战术执行: 平空 (${shorts.length} 个仓位) - 已压入 ${cooldownConfigRef.current.normalMinutes} 分钟短冷却保护`);
   }, [currentPositions, filteredPositions, handleClosePositionInternal, onLog]);
 
   const setScanConfig = useCallback(
@@ -3934,6 +4247,111 @@ const ScannerDashboardInner: React.FC<
               )}
             </div>
             <div className="flex items-center gap-3">
+              {/* 🧹 平仓冷却管理与一键清空入口 */}
+              <div className="relative shrink-0" ref={cooldownPopoverRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowCooldownPopover(prev => !prev)}
+                  className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs font-bold transition-all cursor-pointer border ${
+                    activeCooldownCount > 0
+                      ? 'bg-amber-950/70 hover:bg-amber-900/70 border-amber-500/50 text-amber-200 shadow-[0_0_8px_rgba(245,158,11,0.2)]'
+                      : 'bg-slate-800/80 hover:bg-slate-700/80 border-slate-700 text-slate-300'
+                  }`}
+                  title="管理平仓冷却时长（一键清仓 vs 普通平仓）并支持一键清空全部冷却"
+                >
+                  <Clock size={13} className={activeCooldownCount > 0 ? 'text-amber-400' : 'text-slate-400'} />
+                  <span>平仓冷却{activeCooldownCount > 0 ? ` (${activeCooldownCount})` : ''}</span>
+                </button>
+
+                {showCooldownPopover && (
+                  <div className="absolute right-0 mt-2 w-80 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-[9999] text-xs space-y-3">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                        <Clock size={13} className="text-amber-400" />
+                        <span>平仓冷却策略管理</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => clearPanicCooldowns()}
+                        disabled={activeCooldownCount === 0}
+                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-[11px] font-bold cursor-pointer disabled:cursor-not-allowed transition-colors"
+                      >
+                        <Trash2 size={11} />
+                        <span>清空全部 ({activeCooldownCount})</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2">
+                        <label className="block text-[10px] text-slate-400 font-bold mb-1">一键清仓冷却(分)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={Number.isNaN(cooldownConfig.panicMinutes) ? '' : cooldownConfig.panicMinutes}
+                          onChange={(e) => {
+                            const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
+                            setCooldownConfig(prev => ({ ...prev, panicMinutes: val }));
+                          }}
+                          className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-mono font-bold text-amber-300 outline-none focus:border-amber-500"
+                        />
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2">
+                        <label className="block text-[10px] text-slate-400 font-bold mb-1">普通/止盈冷却(分)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={Number.isNaN(cooldownConfig.normalMinutes) ? '' : cooldownConfig.normalMinutes}
+                          onChange={(e) => {
+                            const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
+                            setCooldownConfig(prev => ({ ...prev, normalMinutes: val }));
+                          }}
+                          className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-mono font-bold text-cyan-300 outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] text-slate-400 font-bold">当前冷却中的币种 ({activeCooldownCount})</div>
+                      {activeCooldownCount === 0 ? (
+                        <div className="text-[11px] text-slate-500 bg-slate-950/50 border border-slate-800/80 rounded-lg py-2.5 text-center">
+                          当前无任何币种处于平仓冷却期
+                        </div>
+                      ) : (
+                        <div className="max-h-36 overflow-y-auto space-y-1 custom-scrollbar pr-0.5">
+                          {Array.from(panicCooldownMapRef.current.entries())
+                            .filter(([_, expireAt]) => expireAt > Date.now())
+                            .sort((a, b) => b[1] - a[1])
+                            .map(([sym, expireAt]) => {
+                              const remainMin = Math.ceil((expireAt - Date.now()) / 60000);
+                              return (
+                                <div
+                                  key={sym}
+                                  className="flex items-center justify-between bg-slate-950/70 border border-slate-800 rounded px-2 py-1 text-[11px]"
+                                >
+                                  <span className="font-mono font-bold text-amber-200">{sym}</span>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-slate-400 font-mono">剩 {remainMin}m</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => clearPanicCooldowns([sym])}
+                                      className="text-rose-400 hover:text-rose-300 font-bold cursor-pointer px-1"
+                                      title={`立即解除 ${sym} 冷却`}
+                                    >
+                                      解除
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => setFunnelInspectorState({ isOpen: true })}
@@ -4151,6 +4569,7 @@ const ScannerDashboardInner: React.FC<
                     directMode={directMode}
                     actionConfig={actionConfig}
                     strategyId={selectedStrategyId}
+                    isActive={strategies.find(s => s.id === selectedStrategyId)?.active !== false}
                   />
                 )}
               </ErrorBoundary>
@@ -4910,6 +5329,58 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
 
   const isBacktest = mode === "BACKTEST";
 
+  const isBgGoldenSurgeBlocked = useCallback((cleanSym: string) => {
+    const norm = normalizeSymbol(cleanSym);
+    const cooldownExpireAt = getInitialCooldownMap().get(norm);
+    return Boolean(cooldownExpireAt && cooldownExpireAt > Date.now());
+  }, []);
+
+  const handleBgGoldenSurgeOpen = useCallback(
+    (payload: {
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      timeframe: string;
+      changePct: number;
+      thresholdPct: number;
+      openTime: number;
+      openPrice: number;
+      currentPrice: number;
+      reason: string;
+    }) => {
+      const posSide = payload.side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+      return wrappedExecuteTradeSafe(
+        payload.symbol,
+        posSide,
+        payload.currentPrice,
+        payload.reason,
+        payload.timeframe,
+        {
+          time: payload.openTime,
+          open: payload.openPrice,
+          close: payload.currentPrice,
+          high: Math.max(payload.openPrice, payload.currentPrice),
+          low: Math.min(payload.openPrice, payload.currentPrice),
+        },
+        undefined,
+        {
+          strategyName: '黄金涨跌幅瞬时开仓',
+        } as Partial<Position>
+      );
+    },
+    [wrappedExecuteTradeSafe]
+  );
+
+  useGoldenSurgeRunner({
+    strategyId,
+    runnerActive: Boolean(active && !isBacktest),
+    isGlobalOpenEnabled: Boolean(strategyEnabled && (actionConfig?.enabled ?? true) && (actionConfig?.autoExecute ?? true)),
+    candidates: list1Candidates,
+    activePositions: filteredPositions,
+    currentPrices,
+    isBlockedByRiskOrCooldown: isBgGoldenSurgeBlocked,
+    onTriggerOpen: handleBgGoldenSurgeOpen,
+  });
+
   return (
     <div style={{ display: 'none' }} className="hidden pointer-events-none w-0 h-0 opacity-0 select-none overflow-hidden">
       {/* 1. Market Scanner */}
@@ -4995,6 +5466,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
           actionConfig={actionConfig}
           strategyId={strategyId}
           isBackground={true}
+          isActive={strategyEnabled}
         />
       )}
 

@@ -37,6 +37,7 @@ interface Props {
     activePositions?: any[];
     onDiagnoseSingleSymbol?: (symbol: string, tf: string) => Promise<{ reportText: string; summaryPass: boolean }>;
     executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
+    strategyId?: string;
 }
 
 const TF_ORDER = ['1m', '3m', '5m', '10m', '15m', '30m', '1h', '2h', '4h', '8h', '1d', '3d'];
@@ -45,7 +46,7 @@ const getTfWeight = (tf: string) => {
     return idx !== -1 ? idx : 99;
 };
 
-const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, onRemoveItem, onClearItems, activePositions, onDiagnoseSingleSymbol, executeTradeSafe }) => {
+const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, onRemoveItem, onClearItems, activePositions, onDiagnoseSingleSymbol, executeTradeSafe, strategyId }) => {
     
     // Auto History Logger for List 2 (Grand Crossing) - track all active signals across all timeframes
     useAutoHistoryLogger('LIST2', allList2 || filteredList2 || []);
@@ -470,6 +471,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                 totalScanCount={totalScanCount}
                 list2Items={allList2 || filteredList2}
                 setChartData={setChartData}
+                strategyId={strategyId}
             />
             
             {/* Header & Filter Tabs */}

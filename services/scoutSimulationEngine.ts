@@ -20,12 +20,24 @@ import {
   ScoutMonitorTaskConfig,
   ScoutSizingMode,
   ScoutSourceExchange,
+  scoutSignalMonitor,
 } from './scoutSignalMonitor';
+import {
+  buildScoutSymbolIsolationKey,
+  generateCopyLotId,
+  parseScoutTargetKey,
+  type SameSymbolMultiTraderMode,
+} from '../src/copySignal/copySignalTypes';
 
 export type SimTrackType = 'BASELINE' | 'PROTECTED';
 
 export interface SimVirtualPosition {
   posId: string;
+  traderId?: string;
+  traderNickname?: string;
+  exchange?: ScoutSourceExchange;
+  lotId?: string;
+  isolationKey?: string;
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
   qty: number;
@@ -47,6 +59,10 @@ export interface SimVirtualPosition {
 export interface SimTradeRecord {
   tradeId: string;
   scoutId: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   track: SimTrackType;
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
@@ -162,6 +178,7 @@ export interface SimScoutReport {
   scoutName: string;
   exchange: ScoutSourceExchange;
   boundTraderNickname?: string;
+  sameSymbolMultiTraderMode?: SameSymbolMultiTraderMode;
   dualTrackCompareEnabled: boolean;
   totalSignalsProcessed: number;
   baseline: SimTrackSummary;
@@ -240,8 +257,9 @@ function createEmptyTrack(trackType: SimTrackType, initialCapitalUsdt: number): 
 }
 
 function toConfigSnapshot(cfg: ScoutMonitorTaskConfig): SimScoutConfigSnapshot {
+  const { parentScoutId } = parseScoutTargetKey(cfg.scoutId);
   return {
-    scoutId: cfg.scoutId,
+    scoutId: parentScoutId || cfg.scoutId,
     scoutName: cfg.scoutName,
     exchange: cfg.exchange,
     boundTraderNickname: cfg.boundTraderNickname,
@@ -268,10 +286,48 @@ function toConfigSnapshot(cfg: ScoutMonitorTaskConfig): SimScoutConfigSnapshot {
 class ScoutSimulationEngine {
   private ledgers = new Map<string, ScoutSimLedgerInternal>();
   private saveTimer: NodeJS.Timeout | null = null;
+  private changeListeners = new Set<() => void>();
+  private notifyTimer: NodeJS.Timeout | null = null;
   private isLoaded = false;
 
   constructor() {
     this.loadFromDisk();
+  }
+
+  public onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+      if (this.changeListeners.size === 0 && this.notifyTimer) {
+        clearTimeout(this.notifyTimer);
+        this.notifyTimer = null;
+      }
+    };
+  }
+
+  private notifyChange(immediate = false): void {
+    if (this.changeListeners.size === 0) return;
+    if (immediate) {
+      if (this.notifyTimer) {
+        clearTimeout(this.notifyTimer);
+        this.notifyTimer = null;
+      }
+      for (const listener of this.changeListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+      return;
+    }
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      for (const listener of this.changeListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+    }, 30);
   }
 
   private loadFromDisk(): void {
@@ -324,14 +380,19 @@ class ScoutSimulationEngine {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
     this.saveNow();
   }
 
   public registerOrUpdateScout(cfg: ScoutMonitorTaskConfig): void {
     const snap = toConfigSnapshot(cfg);
-    const existing = this.ledgers.get(cfg.scoutId);
+    const parentId = snap.scoutId;
+    const existing = this.ledgers.get(parentId);
     if (!existing) {
-      this.ledgers.set(cfg.scoutId, {
+      this.ledgers.set(parentId, {
         config: snap,
         baselineTrack: createEmptyTrack('BASELINE', snap.virtualCapitalUsdt),
         protectedTrack: createEmptyTrack('PROTECTED', snap.virtualCapitalUsdt),
@@ -343,7 +404,13 @@ class ScoutSimulationEngine {
       return;
     }
 
-    existing.config = snap;
+    const { isComposite } = parseScoutTargetKey(cfg.scoutId);
+    existing.config = {
+      ...snap,
+      boundTraderNickname: isComposite && existing.config.boundTraderNickname
+        ? existing.config.boundTraderNickname
+        : snap.boundTraderNickname,
+    };
     // 若尚无任何持仓或成交且虚拟本金被用户修改，则同步重置初始本金
     if (
       existing.baselineTrack.trades.length === 0 &&
@@ -361,7 +428,8 @@ class ScoutSimulationEngine {
 
   public resetScoutLedger(scoutId?: string): void {
     if (scoutId) {
-      const existing = this.ledgers.get(scoutId);
+      const parentId = parseScoutTargetKey(scoutId).parentScoutId || scoutId;
+      const existing = this.ledgers.get(parentId);
       if (existing) {
         const cap = existing.config.virtualCapitalUsdt;
         existing.baselineTrack = createEmptyTrack('BASELINE', cap);
@@ -379,6 +447,7 @@ class ScoutSimulationEngine {
       }
     }
     this.saveNow();
+    this.notifyChange(true);
   }
 
   /**
@@ -390,7 +459,9 @@ class ScoutSimulationEngine {
     }
 
     this.registerOrUpdateScout(rawConfig);
-    const ledger = this.ledgers.get(signal.scoutId);
+    const parentScoutId =
+      signal.parentScoutId || parseScoutTargetKey(signal.scoutId).parentScoutId || signal.scoutId;
+    const ledger = this.ledgers.get(parentScoutId);
     if (!ledger) return;
 
     const cfg = ledger.config;
@@ -404,15 +475,45 @@ class ScoutSimulationEngine {
     const targetQty = targetNotional / marketPrice;
     if (!Number.isFinite(targetQty) || targetQty <= 0) return;
 
-    // 1. 对照组（baselineTrack）：完全照搬带单员开加减平，无自主保护
-    this.applySignalToBaseline(ledger.baselineTrack, cfg, signal, marketPrice, targetQty);
+    const traderId =
+      signal.traderId ||
+      parseScoutTargetKey(signal.scoutId).targetTraderId ||
+      rawConfig.leadPortfolioId ||
+      'DEFAULT';
+    const traderNickname =
+      signal.traderNickname ||
+      rawConfig.boundTraderNickname ||
+      scoutSignalMonitor.getTargetMeta(signal.scoutId)?.traderNickname ||
+      traderId;
+    const isolationKey =
+      signal.isolationKey ||
+      buildScoutSymbolIsolationKey(parentScoutId, signal.exchange, traderId, signal.symbol);
+    const sameSymbolMode = scoutSignalMonitor.getScoutSameSymbolMode(parentScoutId);
 
-    // 2. 实验组（protectedTrack）：应用并发控制、仅首单、混合止盈/自主止损、防爆仓接管
-    this.applySignalToProtected(ledger.protectedTrack, cfg, signal, marketPrice, targetQty);
+    // 1. 对照组（baselineTrack）：按子仓位归属隔离照搬带单员开加减平
+    this.applySignalToBaseline(
+      ledger.baselineTrack,
+      cfg,
+      signal,
+      marketPrice,
+      targetQty,
+      { traderId, traderNickname, isolationKey, sameSymbolMode }
+    );
+
+    // 2. 实验组（protectedTrack）：应用并发控制、同币多带单模式、移动止盈与防爆仓接管
+    this.applySignalToProtected(
+      ledger.protectedTrack,
+      cfg,
+      signal,
+      marketPrice,
+      targetQty,
+      { traderId, traderNickname, isolationKey, sameSymbolMode }
+    );
 
     this.recomputeTrackMetrics(ledger.baselineTrack);
     this.recomputeTrackMetrics(ledger.protectedTrack);
     this.scheduleSave();
+    this.notifyChange(true);
   }
 
   private computeOrderNotional(signal: ScoutFilteredSignal, cfg: SimScoutConfigSnapshot): number {
@@ -461,16 +562,68 @@ class ScoutSimulationEngine {
     return fundingCost;
   }
 
+  private resolvePositionKeyForSignal(
+    track: SimTrackLedgerState,
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    traderId: string,
+    isExitOrReduce = false
+  ): { key: string; existing?: SimVirtualPosition } {
+    const cleanTrader = String(traderId || 'DEFAULT').trim() || 'DEFAULT';
+    const scopedKey = `${cleanTrader}::${symbol}_${side}`;
+    if (track.positions[scopedKey]) {
+      return { key: scopedKey, existing: track.positions[scopedKey] };
+    }
+    // 兼容历史未分带单员键的旧单仓位
+    const legacyKey = `${symbol}_${side}`;
+    const legacy = track.positions[legacyKey];
+    if (legacy && (!legacy.traderId || legacy.traderId === cleanTrader || legacy.traderId === 'DEFAULT')) {
+      return { key: legacyKey, existing: legacy };
+    }
+    // 平/减仓时兜底匹配同币同方向唯一持仓或 DEFAULT 归属仓位，防止 traderId 解析差异导致残留
+    if (isExitOrReduce) {
+      const matchingEntries = Object.entries(track.positions).filter(
+        ([, p]) => p && p.qty > 0 && p.symbol === symbol && p.positionSide === side
+      );
+      if (matchingEntries.length === 1) {
+        const [onlyKey, onlyPos] = matchingEntries[0];
+        if (cleanTrader === 'DEFAULT' || !onlyPos.traderId || onlyPos.traderId === 'DEFAULT') {
+          return { key: onlyKey, existing: onlyPos };
+        }
+      }
+    }
+    return { key: scopedKey, existing: undefined };
+  }
+
+  private hasOtherTraderOpenOnSymbol(
+    track: SimTrackLedgerState,
+    symbol: string,
+    traderId: string
+  ): SimVirtualPosition | undefined {
+    const cleanTrader = String(traderId || 'DEFAULT').trim() || 'DEFAULT';
+    return Object.values(track.positions).find(
+      (p) => p.symbol === symbol && p.qty > 0 && (p.traderId || 'DEFAULT') !== cleanTrader
+    );
+  }
+
   private openOrAddPosition(
     track: SimTrackLedgerState,
     cfg: SimScoutConfigSnapshot,
+    posKey: string,
     symbol: string,
     side: 'LONG' | 'SHORT',
     marketPrice: number,
     qty: number,
     action: 'OPEN' | 'ADD' | 'RESCUE_ADD',
     reason: string,
-    now: number
+    now: number,
+    meta?: {
+      traderId?: string;
+      traderNickname?: string;
+      exchange?: ScoutSourceExchange;
+      lotId?: string;
+      isolationKey?: string;
+    }
   ): void {
     const isBuy = side === 'LONG';
     const execPrice = this.computeSlippedPrice(marketPrice, isBuy, cfg.simSlippagePct);
@@ -482,14 +635,26 @@ class ScoutSimulationEngine {
     track.totalSlippageCostUsdt = round4(track.totalSlippageCostUsdt + slippageCost);
     track.realizedPnlUsdt = round4(track.realizedPnlUsdt - feeUsdt);
 
-    const key = `${symbol}_${side}`;
-    const existing = track.positions[key];
+    const existing = track.positions[posKey];
+    const traderId = meta?.traderId || existing?.traderId || 'DEFAULT';
+    const traderNickname = meta?.traderNickname || existing?.traderNickname || traderId;
+    const exchange = meta?.exchange || existing?.exchange || cfg.exchange;
+    const isolationKey =
+      meta?.isolationKey ||
+      existing?.isolationKey ||
+      buildScoutSymbolIsolationKey(cfg.scoutId, exchange, traderId, symbol);
+    const lotId = existing?.lotId || meta?.lotId || generateCopyLotId('SIMLOT');
 
     if (!existing) {
       const initialUnrealized =
         side === 'LONG' ? (marketPrice - execPrice) * qty : (execPrice - marketPrice) * qty;
-      track.positions[key] = {
+      track.positions[posKey] = {
         posId: `SIM_${track.trackType}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        traderId,
+        traderNickname,
+        exchange,
+        lotId,
+        isolationKey,
         symbol,
         positionSide: side,
         qty,
@@ -515,12 +680,20 @@ class ScoutSimulationEngine {
       existing.notionalUsdt = nextQty * weightedEntry;
       existing.currentMarkPrice = marketPrice;
       existing.openFeesUsdt = round4(existing.openFeesUsdt + feeUsdt);
+      if (!existing.lotId) existing.lotId = lotId;
+      if (!existing.isolationKey) existing.isolationKey = isolationKey;
+      if (!existing.traderId) existing.traderId = traderId;
+      if (!existing.traderNickname) existing.traderNickname = traderNickname;
       this.updatePositionMark(existing, marketPrice);
     }
 
     this.recordTrade(track, {
       tradeId: `TRD_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       scoutId: cfg.scoutId,
+      traderId,
+      traderNickname,
+      lotId,
+      isolationKey,
       track: track.trackType,
       symbol,
       positionSide: side,
@@ -541,6 +714,7 @@ class ScoutSimulationEngine {
   private closeOrReducePosition(
     track: SimTrackLedgerState,
     cfg: SimScoutConfigSnapshot,
+    posKey: string,
     symbol: string,
     side: 'LONG' | 'SHORT',
     marketPrice: number,
@@ -549,8 +723,7 @@ class ScoutSimulationEngine {
     reason: string,
     now: number
   ): void {
-    const key = `${symbol}_${side}`;
-    const pos = track.positions[key];
+    const pos = track.positions[posKey];
     if (!pos || pos.qty <= 0) return;
 
     const fundingSettled = this.settlePositionFunding(track, pos, now);
@@ -589,6 +762,10 @@ class ScoutSimulationEngine {
     this.recordTrade(track, {
       tradeId: `TRD_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       scoutId: cfg.scoutId,
+      traderId: pos.traderId,
+      traderNickname: pos.traderNickname,
+      lotId: pos.lotId,
+      isolationKey: pos.isolationKey,
       track: track.trackType,
       symbol,
       positionSide: side,
@@ -606,7 +783,7 @@ class ScoutSimulationEngine {
     });
 
     if (ratio >= 0.999 || pos.qty - closeQty <= 1e-8) {
-      delete track.positions[key];
+      delete track.positions[posKey];
     } else {
       pos.qty = pos.qty - closeQty;
       pos.notionalUsdt = pos.qty * pos.avgEntryPrice;
@@ -621,10 +798,25 @@ class ScoutSimulationEngine {
     cfg: SimScoutConfigSnapshot,
     signal: ScoutFilteredSignal,
     marketPrice: number,
-    targetQty: number
+    targetQty: number,
+    meta: {
+      traderId: string;
+      traderNickname: string;
+      isolationKey: string;
+      sameSymbolMode: SameSymbolMultiTraderMode;
+    }
   ): void {
-    const key = `${signal.symbol}_${signal.positionSide}`;
-    const existing = track.positions[key];
+    const { key, existing } = this.resolvePositionKeyForSignal(
+      track,
+      signal.symbol,
+      signal.positionSide,
+      meta.traderId,
+      signal.action === 'CLOSE' || signal.action === 'REDUCE'
+    );
+    if (meta.sameSymbolMode === 'FIRST_ONLY') {
+      const blocker = this.hasOtherTraderOpenOnSymbol(track, signal.symbol, meta.traderId);
+      if (blocker) return;
+    }
 
     if (signal.action === 'OPEN' || signal.action === 'ADD') {
       const equity = this.computeTrackEquity(track);
@@ -632,13 +824,22 @@ class ScoutSimulationEngine {
       this.openOrAddPosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         targetQty,
         signal.action,
-        signal.action === 'OPEN' ? '对照组同步跟开仓' : '对照组同步跟加仓',
-        signal.timestamp
+        signal.action === 'OPEN'
+          ? `对照组跟开仓 [${meta.traderNickname}]`
+          : `对照组跟加仓 [${meta.traderNickname}]`,
+        signal.timestamp,
+        {
+          traderId: meta.traderId,
+          traderNickname: meta.traderNickname,
+          exchange: signal.exchange,
+          isolationKey: meta.isolationKey,
+        }
       );
       return;
     }
@@ -648,12 +849,13 @@ class ScoutSimulationEngine {
       this.closeOrReducePosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         1,
         'CLOSE',
-        '对照组同步跟平仓',
+        `对照组同步平仓 [${meta.traderNickname}]`,
         signal.timestamp
       );
     } else if (signal.action === 'REDUCE') {
@@ -662,12 +864,13 @@ class ScoutSimulationEngine {
       this.closeOrReducePosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         fraction,
         'REDUCE',
-        '对照组同步跟减仓',
+        `对照组同步减仓 [${meta.traderNickname}]`,
         signal.timestamp
       );
     }
@@ -678,10 +881,25 @@ class ScoutSimulationEngine {
     cfg: SimScoutConfigSnapshot,
     signal: ScoutFilteredSignal,
     marketPrice: number,
-    targetQty: number
+    targetQty: number,
+    meta: {
+      traderId: string;
+      traderNickname: string;
+      isolationKey: string;
+      sameSymbolMode: SameSymbolMultiTraderMode;
+    }
   ): void {
-    const key = `${signal.symbol}_${signal.positionSide}`;
-    const existing = track.positions[key];
+    const { key, existing } = this.resolvePositionKeyForSignal(
+      track,
+      signal.symbol,
+      signal.positionSide,
+      meta.traderId,
+      signal.action === 'CLOSE' || signal.action === 'REDUCE'
+    );
+    if (meta.sameSymbolMode === 'FIRST_ONLY') {
+      const blocker = this.hasOtherTraderOpenOnSymbol(track, signal.symbol, meta.traderId);
+      if (blocker) return; // 同币仅开首位模式：首位未平前忽略其他带单员的开/加/减/平信号
+    }
 
     const currentExposureUsdt = Object.values(track.positions).reduce(
       (sum, p) => sum + Math.abs(p.notionalUsdt || p.qty * p.avgEntryPrice),
@@ -700,13 +918,20 @@ class ScoutSimulationEngine {
       this.openOrAddPosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         targetQty,
         'OPEN',
-        '护航组开仓建槽',
-        signal.timestamp
+        `护航组独立开仓 [${meta.traderNickname}]`,
+        signal.timestamp,
+        {
+          traderId: meta.traderId,
+          traderNickname: meta.traderNickname,
+          exchange: signal.exchange,
+          isolationKey: meta.isolationKey,
+        }
       );
       return;
     }
@@ -718,13 +943,20 @@ class ScoutSimulationEngine {
       this.openOrAddPosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         targetQty,
         'ADD',
-        '护航组可控加仓',
-        signal.timestamp
+        `护航组可控加仓 [${meta.traderNickname}]`,
+        signal.timestamp,
+        {
+          traderId: meta.traderId,
+          traderNickname: meta.traderNickname,
+          exchange: signal.exchange,
+          isolationKey: meta.isolationKey,
+        }
       );
       return;
     }
@@ -746,12 +978,15 @@ class ScoutSimulationEngine {
       this.closeOrReducePosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         1,
         'CLOSE',
-        cfg.exitStrategy === 'ASYMMETRIC_RESCUE' ? '混合策略盈利跟平' : '随信号同步平仓',
+        cfg.exitStrategy === 'ASYMMETRIC_RESCUE'
+          ? `混合策略盈利独立平仓 [${meta.traderNickname}]`
+          : `随信号独立平仓 [${meta.traderNickname}]`,
         signal.timestamp
       );
     } else if (signal.action === 'REDUCE') {
@@ -760,12 +995,13 @@ class ScoutSimulationEngine {
       this.closeOrReducePosition(
         track,
         cfg,
+        key,
         signal.symbol,
         signal.positionSide,
         marketPrice,
         fraction,
         'REDUCE',
-        '随信号减仓锁利',
+        `随信号独立减仓锁利 [${meta.traderNickname}]`,
         signal.timestamp
       );
     }
@@ -817,12 +1053,13 @@ class ScoutSimulationEngine {
         }
       }
       if (this.computeTrackEquity(ledger.baselineTrack) <= 0) {
-        const baselinePositions = Object.values(ledger.baselineTrack.positions);
-        if (baselinePositions.length > 0) {
-          for (const pos of baselinePositions) {
+        const baselineEntries = Object.entries(ledger.baselineTrack.positions);
+        if (baselineEntries.length > 0) {
+          for (const [posKey, pos] of baselineEntries) {
             this.closeOrReducePosition(
               ledger.baselineTrack,
               cfg,
+              posKey,
               pos.symbol,
               pos.positionSide,
               pos.currentMarkPrice || pos.avgEntryPrice,
@@ -838,7 +1075,7 @@ class ScoutSimulationEngine {
       }
 
       // 2. 更新实验组（护航组）持仓市值 + 移动止盈 + 模拟防爆仓接管
-      for (const pos of Object.values(ledger.protectedTrack.positions)) {
+      for (const [posKey, pos] of Object.entries(ledger.protectedTrack.positions)) {
         const px = priceLookup(pos.symbol);
         const markPx = px && px > 0 ? px : pos.currentMarkPrice;
         if (!markPx || markPx <= 0) continue;
@@ -858,6 +1095,7 @@ class ScoutSimulationEngine {
           this.closeOrReducePosition(
             ledger.protectedTrack,
             cfg,
+            posKey,
             pos.symbol,
             pos.positionSide,
             markPx,
@@ -876,6 +1114,7 @@ class ScoutSimulationEngine {
           this.closeOrReducePosition(
             ledger.protectedTrack,
             cfg,
+            posKey,
             pos.symbol,
             pos.positionSide,
             markPx,
@@ -902,13 +1141,21 @@ class ScoutSimulationEngine {
               this.openOrAddPosition(
                 ledger.protectedTrack,
                 cfg,
+                posKey,
                 pos.symbol,
                 pos.positionSide,
                 markPx,
                 cushionQty,
                 'RESCUE_ADD',
                 '防爆仓接管保护摊平',
-                now
+                now,
+                {
+                  traderId: pos.traderId,
+                  traderNickname: pos.traderNickname,
+                  exchange: pos.exchange,
+                  lotId: pos.lotId,
+                  isolationKey: pos.isolationKey,
+                }
               );
             }
             changed = true;
@@ -921,6 +1168,7 @@ class ScoutSimulationEngine {
               this.closeOrReducePosition(
                 ledger.protectedTrack,
                 cfg,
+                posKey,
                 pos.symbol,
                 pos.positionSide,
                 markPx,
@@ -945,13 +1193,21 @@ class ScoutSimulationEngine {
                 this.openOrAddPosition(
                   ledger.protectedTrack,
                   cfg,
+                  posKey,
                   pos.symbol,
                   pos.positionSide,
                   markPx,
                   pos.qty * 0.4,
                   'RESCUE_ADD',
                   '防爆仓二次护盘缓冲',
-                  now
+                  now,
+                  {
+                    traderId: pos.traderId,
+                    traderNickname: pos.traderNickname,
+                    exchange: pos.exchange,
+                    lotId: pos.lotId,
+                    isolationKey: pos.isolationKey,
+                  }
                 );
                 changed = true;
               }
@@ -962,6 +1218,7 @@ class ScoutSimulationEngine {
           this.closeOrReducePosition(
             ledger.protectedTrack,
             cfg,
+            posKey,
             pos.symbol,
             pos.positionSide,
             markPx,
@@ -985,10 +1242,11 @@ class ScoutSimulationEngine {
         Object.keys(ledger.protectedTrack.positions).length > 0
       ) {
         ledger.protectedTrack.fusedStopTriggered = true;
-        for (const pos of Object.values(ledger.protectedTrack.positions)) {
+        for (const [posKey, pos] of Object.entries(ledger.protectedTrack.positions)) {
           this.closeOrReducePosition(
             ledger.protectedTrack,
             cfg,
+            posKey,
             pos.symbol,
             pos.positionSide,
             pos.currentMarkPrice || pos.avgEntryPrice,
@@ -1009,6 +1267,7 @@ class ScoutSimulationEngine {
 
     if (changed) {
       this.scheduleSave();
+      this.notifyChange();
     }
   }
 
@@ -1118,6 +1377,7 @@ class ScoutSimulationEngine {
       scoutName: ledger.config.scoutName,
       exchange: ledger.config.exchange,
       boundTraderNickname: ledger.config.boundTraderNickname,
+      sameSymbolMultiTraderMode: scoutSignalMonitor.getScoutSameSymbolMode(ledger.config.scoutId),
       dualTrackCompareEnabled: ledger.config.dualTrackCompareEnabled,
       totalSignalsProcessed: ledger.totalSignalsProcessed,
       baseline,
@@ -1193,8 +1453,11 @@ class ScoutSimulationEngine {
       ...item,
     }));
 
+    const normalizedActiveId = activeScoutId
+      ? parseScoutTargetKey(activeScoutId).parentScoutId || activeScoutId
+      : undefined;
     const activeReport =
-      (activeScoutId && reportsByScout[activeScoutId]) ||
+      (normalizedActiveId && reportsByScout[normalizedActiveId]) ||
       (leaderboard[0] ? reportsByScout[leaderboard[0].scoutId] : null);
 
     return {

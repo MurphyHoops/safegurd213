@@ -10,6 +10,9 @@
  * - 统一标准化输出含 isPositionPublic、量化指标、AI 诊断标签与一针见血评语
  */
 
+import axios from 'axios';
+import { getOkxTransportAgent } from './scoutPrivateWsManager';
+
 export type LeadTraderExchange = 'OKX' | 'BINANCE';
 export type SearchExchangeFilter = 'ALL' | LeadTraderExchange;
 export type SearchPeriod = '7D' | '30D' | '90D' | '180D';
@@ -78,6 +81,9 @@ export interface StandardizedLeadTrader {
   leadTraderEquity: number | null;
   aiTags: string[];
   aiSummary: string;
+  isPrivate?: boolean;
+  inviteCode?: string;
+  privateDetectReason?: string;
 }
 
 export interface LeadTraderSearchMeta {
@@ -145,8 +151,9 @@ interface OkxStatsCacheEntry {
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟（300s）榜单与详情强缓存
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟详情/统计缓存
 const MAX_CACHE_ENTRIES = 80;
-const BINANCE_THROTTLE_MS = 2700; // 全局单车道串行请求最小间隔 2.7 秒（>= 2500ms）
-const BINANCE_THROTTLE_JITTER_MS = 350; // 0~350ms 随机抖动，规避机械频率风控
+const BINANCE_THROTTLE_MS = 3000; // 全局单车道串行请求最小间隔 3.0 秒
+const BINANCE_THROTTLE_JITTER_MS = 500; // 0~500ms 随机抖动，规避机械频率风控
+const BINANCE_DIRECT_POS_CACHE_TTL_MS = 5000; // 公开带单持仓短时共享缓存 5 秒，防多处同时查询撞击 90801003
 const BINANCE_COOLDOWN_STEPS_MS = [60_000, 120_000]; // 90801003 / HTTP 429 指数退避冷却阶梯（60s -> 120s）
 const MAX_BINANCE_DETAIL_ENRICH_PER_CALL = 6; // 单次列表最多串行补全 6 条未缓存详情，避免突发请求过密
 const UPSTREAM_TIMEOUT_MS = 9000;
@@ -175,6 +182,8 @@ const directTraderIdCache = new Map<
 >();
 const directTraderInflight = new Map<string, Promise<StandardizedLeadTrader | null>>();
 const binanceDetailInflight = new Map<string, Promise<BinanceLeadDetailResult>>();
+const directPositionsCache = new Map<string, { result: BinanceDirectPositionsResult; expiresAt: number }>();
+const directPositionsInflight = new Map<string, Promise<BinanceDirectPositionsResult>>();
 const searchInflight = new Map<string, Promise<LeadTraderSearchResult>>();
 
 let lastBinanceRequestAt = 0;
@@ -601,17 +610,48 @@ async function fetchJsonWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { ...init, signal: controller.signal });
-    const rawText = await resp.text().catch(() => '');
+    const rawHeaders: Record<string, string> = {};
+    if (init.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((v, k) => {
+          rawHeaders[k] = v;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [k, v] of init.headers) {
+          rawHeaders[k] = v;
+        }
+      } else {
+        Object.assign(rawHeaders, init.headers as Record<string, string>);
+      }
+    }
+    const axRes = await axios.request({
+      url,
+      method: (init.method as any) || 'GET',
+      headers: rawHeaders,
+      ...(init.body !== undefined ? { data: init.body } : {}),
+      timeout: timeoutMs,
+      signal: controller.signal,
+      httpsAgent: getOkxTransportAgent(),
+      proxy: false as const,
+      validateStatus: () => true,
+      responseType: 'text',
+      transformResponse: [(d) => d],
+    });
+    const rawText = typeof axRes.data === 'string' ? axRes.data : JSON.stringify(axRes.data ?? '');
     let data: any = null;
     try {
       data = JSON.parse(rawText);
     } catch {
       data = null;
     }
-    return { ok: resp.ok, status: resp.status, data, rawText };
+    return {
+      ok: axRes.status >= 200 && axRes.status < 300,
+      status: axRes.status,
+      data,
+      rawText,
+    };
   } catch (err: any) {
-    if (err?.name === 'AbortError') {
+    if (controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ECONNABORTED') {
       throw new Error(`上游请求超时 (${Math.round(timeoutMs / 1000)}s)`);
     }
     throw err;
@@ -1307,6 +1347,11 @@ function mapBinanceItem(
     calmarRatio,
   });
 
+  const isPrivatePortfolio = portfolioType === 'PRIVATE';
+  const privateDetectReason = isPrivatePortfolio
+    ? '币安项目类型为私域带单 (PRIVATE)，仅限受邀跟单查看'
+    : undefined;
+
   return {
     exchange: 'BINANCE',
     traderId,
@@ -1331,6 +1376,7 @@ function mapBinanceItem(
     leadTraderEquity,
     aiTags,
     aiSummary,
+    ...(isPrivatePortfolio ? { isPrivate: true, privateDetectReason } : {}),
   };
 }
 
@@ -2875,8 +2921,7 @@ interface LastSuccessPositionsEntry {
   fetchedAt: number;
 }
 
-const POSITIONS_CACHE_TTL_MS = 30 * 1000; // 30 秒持仓缓存复用（30000ms）
-const POSITIONS_FORCE_REFRESH_MIN_GAP_MS = 15 * 1000; // 手动点击“刷新”在 15 秒内仍优先复用缓存防频控
+const POSITIONS_CACHE_TTL_MS = 4 * 1000; // 4 秒短时持仓缓存合并，防止 30 秒陈旧缓存滞留已平仓位
 const LAST_POSITIONS_RETAIN_MS = 30 * 60 * 1000; // 冷却兜底保留最近 30 分钟内最后一次成功持仓快照
 const positionsCache = new Map<string, PositionsCacheEntry>();
 const lastSuccessPositionsMap = new Map<string, LastSuccessPositionsEntry>();
@@ -2911,16 +2956,17 @@ async function fetchOkxPublicPositions(
 ): Promise<LeadTraderPositionsResult> {
   const fetchedAt = Date.now();
   try {
-    const url = `https://www.okx.com/api/v5/copytrading/public-current-subpositions?instType=SWAP&uniqueCode=${encodeURIComponent(
+    let usedPayload: any = null;
+    const ecoUrl = `https://www.okx.com/priapi/v5/ecotrade/public/trader/position-detail?uniqueName=${encodeURIComponent(
       traderId
-    )}`;
-    const res = await fetchJsonWithTimeout(
-      url,
+    )}&instType=SWAP`;
+    const ecoRes = await fetchJsonWithTimeout(
+      ecoUrl,
       { method: 'GET', headers: OKX_PUBLIC_HEADERS },
-      7000
-    );
+      6000
+    ).catch(() => null);
 
-    if (res.status === 429 || String(res.data?.code) === '50011') {
+    if (ecoRes?.status === 429 || String(ecoRes?.data?.code) === '50011') {
       const msg = '欧易公开持仓接口触发限流 (50011)，请稍候 5 秒后点击刷新重试';
       return {
         success: false,
@@ -2935,10 +2981,47 @@ async function fetchOkxPublicPositions(
       };
     }
 
-    if (!res.ok || !res.data || (res.data.code !== '0' && res.data.code !== 0)) {
-      const msg = res.data?.msg || res.data?.message || `HTTP ${res.status}`;
+    if (ecoRes?.ok && ecoRes?.data && (ecoRes.data.code === '0' || ecoRes.data.code === 0) && Array.isArray(ecoRes.data.data) && ecoRes.data.data.length > 0) {
+      usedPayload = ecoRes.data;
+    }
+
+    let res: { ok: boolean; status: number; data: any } | null = null;
+    if (!usedPayload) {
+      const url = `https://www.okx.com/api/v5/copytrading/public-current-subpositions?instType=SWAP&uniqueCode=${encodeURIComponent(
+        traderId
+      )}`;
+      res = await fetchJsonWithTimeout(
+        url,
+        { method: 'GET', headers: OKX_PUBLIC_HEADERS },
+        7000
+      );
+
+      if (res.status === 429 || String(res.data?.code) === '50011') {
+        const msg = '欧易公开持仓接口触发限流 (50011)，请稍候 5 秒后点击刷新重试';
+        return {
+          success: false,
+          status: 'error',
+          exchange: 'OKX',
+          traderId,
+          positions: [],
+          fromCache: false,
+          fetchedAt,
+          errorMessage: msg,
+          error: msg,
+        };
+      }
+
+      if (res.ok && res.data && (res.data.code === '0' || res.data.code === 0)) {
+        usedPayload = res.data;
+      } else if (ecoRes?.ok && ecoRes?.data && (ecoRes.data.code === '0' || ecoRes.data.code === 0)) {
+        usedPayload = ecoRes.data;
+      }
+    }
+
+    if (!usedPayload) {
+      const msg = res?.data?.msg || res?.data?.message || `HTTP ${res?.status || 'ERR'}`;
       const isHidden =
-        String(res.data?.code || '') === '51008' ||
+        String(res?.data?.code || '') === '51008' ||
         /private|hidden|not public|未公开|隐藏/i.test(String(msg));
       const formatted = isHidden
         ? `该带单员未公开实时持仓（${msg}）`
@@ -2956,7 +3039,7 @@ async function fetchOkxPublicPositions(
       };
     }
 
-    const rawRows: any[] = Array.isArray(res.data?.data) ? res.data.data : [];
+    const rawRows: any[] = Array.isArray(usedPayload?.data) ? usedPayload.data : [];
     const positions: StandardizedLeadPosition[] = [];
     let hasPartialMaskedRow = false;
 
@@ -2983,11 +3066,21 @@ async function fetchOkxPublicPositions(
       const rawMark = parseNullableNumeric(row.markPx);
       const entryPrice = rawEntry !== null && rawEntry > 0 ? rawEntry : null;
       const markPrice = rawMark !== null && rawMark > 0 ? rawMark : null;
-      const unrealizedPnl = round2(parseNumeric(row.upl, 0));
-      const roePercent = round2(parseNumeric(row.uplRatio, 0) * 100);
+      const unrealizedPnl = round2(parseNumeric(row.upl ?? row.pnl, 0));
+      const rawRoeRatio = parseNumeric(row.uplRatio ?? row.pnlRatio, 0);
       const rawMargin = parseNumeric(row.margin ?? row.imr, 0);
+      const rawNotional = parseNumeric(row.notionalUsd, 0);
+      // 严格遵循真实价差比例铁律（优先按浮盈亏/名义价值计算，其次按收益比除以杠杆还原）
+      const roePercent =
+        rawNotional > 0 && unrealizedPnl !== 0
+          ? round2((unrealizedPnl / rawNotional) * 100)
+          : round2((rawRoeRatio / Math.max(1, leverage)) * 100);
       const marginOrSize =
-        rawMargin > 0 ? round2(rawMargin) : round2(Math.abs(rawSubPos));
+        rawMargin > 0
+          ? round2(rawMargin)
+          : rawNotional > 0
+            ? round2(rawNotional)
+            : round2(Math.abs(rawSubPos));
       const rawOpenTime = Math.floor(parseNumeric(row.openTime ?? row.cTime, 0));
 
       positions.push({
@@ -3041,6 +3134,9 @@ export interface BinanceDirectPositionItem {
   leverage: number;
   roePercent: number;
   marginOrSize: number;
+  marginMode?: 'CROSS' | 'ISOLATED';
+  liquidationPrice?: number;
+  notionalUsdt?: number;
   updateTime: number;
   openTime: number | null;
 }
@@ -3357,7 +3453,7 @@ export async function fetchBinanceLeadPortfolioDetailDirect(
 
 export async function fetchBinancePublicLeadPositionsDirect(
   portfolioId: string,
-  options?: { throttle?: boolean; mergeBySide?: boolean; timeoutMs?: number }
+  options?: { throttle?: boolean; mergeBySide?: boolean; timeoutMs?: number; forceRefresh?: boolean }
 ): Promise<BinanceDirectPositionsResult> {
   const cleanId = String(portfolioId || '').trim();
   const fetchedAt = Date.now();
@@ -3370,6 +3466,15 @@ export async function fetchBinancePublicLeadPositionsDirect(
       fetchedAt,
       error: '缺少带单员 ID (portfolioId)，无法拉取币安公开持仓',
     };
+  }
+
+  const reqKey = `${cleanId}:${options?.mergeBySide ? 'M' : 'R'}`;
+  pruneMapByExpiry(directPositionsCache, 120);
+  if (!options?.forceRefresh) {
+    const cached = directPositionsCache.get(reqKey);
+    if (cached && cached.expiresAt > fetchedAt) {
+      return cached.result;
+    }
   }
 
   const cd = getBinanceRateLimitState();
@@ -3387,9 +3492,15 @@ export async function fetchBinancePublicLeadPositionsDirect(
     };
   }
 
-  try {
-    // 强制接入全局 3.0s 串行节流器，避免多槽位或“验证连接”与后台轮询并发撞击币安接口
-    await acquireBinanceThrottleSlot();
+  const existingInflight = directPositionsInflight.get(reqKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const runPromise = (async (): Promise<BinanceDirectPositionsResult> => {
+    try {
+      // 强制接入全局 3.0s 串行节流器，避免多槽位或“验证连接”与后台轮询并发撞击币安接口
+      await acquireBinanceThrottleSlot();
 
     const url = `https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId=${encodeURIComponent(
       cleanId
@@ -3529,6 +3640,16 @@ export async function fetchBinancePublicLeadPositionsDirect(
       const updateTime = rawOpenTime > 0 ? rawOpenTime : Date.now();
       const openTime = rawOpenTime > 0 ? rawOpenTime : null;
 
+      const rawMarginMode = String(row.marginType ?? row.marginMode ?? '').toLowerCase();
+      const marginMode: 'CROSS' | 'ISOLATED' | undefined =
+        rawMarginMode === 'isolated' || row.isolated === true
+          ? 'ISOLATED'
+          : rawMarginMode === 'cross' || row.isolated === false
+            ? 'CROSS'
+            : undefined;
+      const rawLiq = parseNullableNumeric(row.liquidationPrice ?? row.liqPx);
+      const liquidationPrice = rawLiq !== null && rawLiq > 0 ? rawLiq : undefined;
+
       const item: BinanceDirectPositionItem = {
         symbol,
         positionSide,
@@ -3539,6 +3660,9 @@ export async function fetchBinancePublicLeadPositionsDirect(
         leverage,
         roePercent,
         marginOrSize,
+        ...(marginMode ? { marginMode } : {}),
+        ...(liquidationPrice !== undefined ? { liquidationPrice } : {}),
+        ...(notional > 0 ? { notionalUsdt: round2(notional) } : {}),
         updateTime,
         openTime,
       };
@@ -3570,7 +3694,7 @@ export async function fetchBinancePublicLeadPositionsDirect(
       }
     }
 
-    return {
+    const successResult: BinanceDirectPositionsResult = {
       success: true,
       status: res.status,
       code: String(res.data.code || '000000'),
@@ -3579,6 +3703,11 @@ export async function fetchBinancePublicLeadPositionsDirect(
       rawRowCount: rawRows.length,
       fetchedAt,
     };
+    directPositionsCache.set(reqKey, {
+      result: successResult,
+      expiresAt: Date.now() + BINANCE_DIRECT_POS_CACHE_TTL_MS,
+    });
+    return successResult;
   } catch (err: any) {
     if (err instanceof BinanceRateLimitError) {
       return {
@@ -3604,6 +3733,16 @@ export async function fetchBinancePublicLeadPositionsDirect(
         ? `拉取币安公开持仓异常（阶段：拉取公开持仓）：${rawErr}`
         : '拉取币安公开持仓异常（阶段：拉取公开持仓），请检查网络连接后重试',
     };
+  }
+  })();
+
+  directPositionsInflight.set(reqKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (directPositionsInflight.get(reqKey) === runPromise) {
+      directPositionsInflight.delete(reqKey);
+    }
   }
 }
 
@@ -3766,10 +3905,7 @@ export async function getLeadTraderPositions(
   const cacheKey = `${normalizedExchange}:${cleanId}`;
   const cached = positionsCache.get(cacheKey);
   const now = Date.now();
-  const canReuseCache =
-    cached &&
-    ((!forceRefresh && cached.expiresAt > now) ||
-      (forceRefresh && now - cached.fetchedAt < POSITIONS_FORCE_REFRESH_MIN_GAP_MS));
+  const canReuseCache = Boolean(!forceRefresh && cached && cached.expiresAt > now);
 
   if (canReuseCache) {
     return {

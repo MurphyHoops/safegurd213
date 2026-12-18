@@ -351,6 +351,7 @@ export const GrandCrossingModule: React.FC<Props> = ({
             activePositions={activePositions}
             onDiagnoseSingleSymbol={diagnoseSingleSymbol}
             executeTradeSafe={executeTradeSafe}
+            strategyId={strategyId}
         />
     );
 };

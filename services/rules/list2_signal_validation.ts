@@ -109,3 +109,100 @@ export function validateList2GroupedResultAlignment(
         requireDisplacementFromInitial: isSubsequentBar,
     });
 }
+
+export interface CandleCrossEma4AlignmentInput {
+    direction?: 'LONG' | 'SHORT';
+    open?: number | null | undefined;
+    close?: number | null | undefined;
+    ema10: number | null | undefined;
+    ema20: number | null | undefined;
+    ema30: number | null | undefined;
+    ema40: number | null | undefined;
+    klineCount?: number;
+}
+
+export interface CandleCrossEma4AlignmentResult {
+    passed: boolean;
+    isValidInputs: boolean;
+    isOpposingBearishAlignment: boolean;
+    isOpposingBullishAlignment: boolean;
+    blockReason?: string;
+}
+
+/**
+ * 列表 2「K线穿越」EMA10/20/30/40 反向均线排列过滤门禁：
+ * 1. 阳线排除：close > open 且 ema10 < ema20 && ema20 < ema30 && ema30 < ema40 时，禁止进入列表 2；
+ * 2. 阴线排除：close < open 且 ema10 > ema20 && ema20 > ema30 && ema30 > ema40 时，禁止进入列表 2；
+ * 3. 平盘/十字星处理：close === open 时不触发上述两条排除规则，按原有“K线穿越”逻辑正常判定；
+ * 4. 字段缺失/未就绪容错：若 open/close 或任意 EMA10/20/30/40 缺失、为 null/undefined/NaN（或 K线不足 40 根）时，不误杀，按原有逻辑降级放行。
+ */
+export function validateCandleCrossEma4Alignment(
+    input: CandleCrossEma4AlignmentInput
+): CandleCrossEma4AlignmentResult {
+    const { direction, open, close, ema10, ema20, ema30, ema40, klineCount } = input;
+
+    if (typeof klineCount === 'number' && (!Number.isFinite(klineCount) || klineCount < 40)) {
+        return {
+            passed: true,
+            isValidInputs: false,
+            isOpposingBearishAlignment: false,
+            isOpposingBullishAlignment: false,
+        };
+    }
+
+    if (
+        typeof open !== 'number' || !Number.isFinite(open) ||
+        typeof close !== 'number' || !Number.isFinite(close) ||
+        typeof ema10 !== 'number' || !Number.isFinite(ema10) ||
+        typeof ema20 !== 'number' || !Number.isFinite(ema20) ||
+        typeof ema30 !== 'number' || !Number.isFinite(ema30) ||
+        typeof ema40 !== 'number' || !Number.isFinite(ema40)
+    ) {
+        return {
+            passed: true,
+            isValidInputs: false,
+            isOpposingBearishAlignment: false,
+            isOpposingBullishAlignment: false,
+        };
+    }
+
+    const isBearishAlignment = ema10 < ema20 && ema20 < ema30 && ema30 < ema40;
+    const isBullishAlignment = ema10 > ema20 && ema20 > ema30 && ema30 > ema40;
+
+    if (close === open) {
+        return {
+            passed: true,
+            isValidInputs: true,
+            isOpposingBearishAlignment: isBearishAlignment,
+            isOpposingBullishAlignment: isBullishAlignment,
+        };
+    }
+
+    if (close > open && isBearishAlignment && (direction === undefined || direction === 'LONG')) {
+        return {
+            passed: false,
+            isValidInputs: true,
+            isOpposingBearishAlignment: true,
+            isOpposingBullishAlignment: false,
+            blockReason: '阳线过滤：close > open 且 EMA10 < EMA20 < EMA30 < EMA40 均线空头排列，禁止进入列表2',
+        };
+    }
+
+    if (close < open && isBullishAlignment && (direction === undefined || direction === 'SHORT')) {
+        return {
+            passed: false,
+            isValidInputs: true,
+            isOpposingBearishAlignment: false,
+            isOpposingBullishAlignment: true,
+            blockReason: '阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2',
+        };
+    }
+
+    return {
+        passed: true,
+        isValidInputs: true,
+        isOpposingBearishAlignment: isBearishAlignment,
+        isOpposingBullishAlignment: isBullishAlignment,
+    };
+}
+

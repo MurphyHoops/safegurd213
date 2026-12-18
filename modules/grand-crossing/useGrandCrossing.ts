@@ -23,6 +23,7 @@ import {
   strictMarketMetricsCache,
 } from "../../services/rules/list2_strict_rules";
 import {
+  validateCandleCrossEma4Alignment,
   validateFinalSignalCandleAlignment,
   validateList2GroupedResultAlignment,
 } from "../../services/rules/list2_signal_validation";
@@ -640,29 +641,45 @@ export const useGrandCrossing = (
           const effAmpPerform = getEffectiveAmplitudeRange(strictCfgPerform, r.tf || "15m");
           if (squeezeVal < effAmpPerform.min || squeezeVal > effAmpPerform.max) return false;
 
+          const cachedKlines = r.tf
+            ? (klineStoreRef.current.get(`${normSym}-${r.tf}`) ||
+               klineStoreRef.current.get(`${safeSym}-${r.tf}`))
+            : undefined;
+          const sigTMatchVol =
+            r.signalTime ||
+            (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+
           // If local klines are cached and dragonHead is enabled, re-evaluate isConsecutiveRising against current consecutiveVolBars (2..5)
           let effectiveIsConsecutiveRising = !!r.isConsecutiveRising;
-          if (strictCfgPerform.dragonHeadEnabled && r.tf) {
-            const cachedKlines =
-              klineStoreRef.current.get(`${normSym}-${r.tf}`) ||
-              klineStoreRef.current.get(`${safeSym}-${r.tf}`);
-            const sigTMatchVol =
-              r.signalTime ||
-              (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
-            if (cachedKlines && cachedKlines.length > 0 && sigTMatchVol > 0) {
-              const barIdx = cachedKlines.findIndex((k) => k.time === sigTMatchVol);
-              if (barIdx >= 0) {
-                effectiveIsConsecutiveRising = evaluateConsecutiveVolRiseAtIndex(
-                  cachedKlines.map((k) => k.volume || 0),
-                  barIdx,
-                  strictCfgPerform.lookbackBars,
-                  strictCfgPerform.consecutiveVolBars,
-                );
-              }
+          if (strictCfgPerform.dragonHeadEnabled && cachedKlines && cachedKlines.length > 0 && sigTMatchVol > 0) {
+            const barIdx = cachedKlines.findIndex((k) => k.time === sigTMatchVol);
+            if (barIdx >= 0) {
+              effectiveIsConsecutiveRising = evaluateConsecutiveVolRiseAtIndex(
+                cachedKlines.map((k) => k.volume || 0),
+                barIdx,
+                strictCfgPerform.lookbackBars,
+                strictCfgPerform.consecutiveVolBars,
+              );
             }
           }
 
-          // 4. Evaluate Row 3 strict rules (OI / Funding; EMA20 skipped here if no klines available)
+          let perfClosePrice: number | undefined = typeof r.kClose === 'number' && Number.isFinite(r.kClose) ? r.kClose : undefined;
+          let perfEma10: number | undefined = undefined;
+          let perfEma20: number | undefined = undefined;
+          let perfEma30: number | undefined = undefined;
+          let perfEma40: number | undefined = undefined;
+          const cachedCloses = cachedKlines && cachedKlines.length > 0 ? cachedKlines.map((k) => k.close) : [];
+          if (cachedCloses.length > 0) {
+            if (perfClosePrice === undefined) {
+              perfClosePrice = cachedCloses[cachedCloses.length - 1];
+            }
+            if (cachedCloses.length >= 10) perfEma10 = getLatestEMA(cachedCloses, 10);
+            if (cachedCloses.length >= 20) perfEma20 = getLatestEMA(cachedCloses, 20);
+            if (cachedCloses.length >= 30) perfEma30 = getLatestEMA(cachedCloses, 30);
+            if (cachedCloses.length >= 40) perfEma40 = getLatestEMA(cachedCloses, 40);
+          }
+
+          // 4. Evaluate full Row 1-3 strict rules (including Grid #9 ema20FilterMode when klines cached)
           const strictEv = evaluateStrictRules({
             symbol: item.symbol,
             timeframe: r.tf,
@@ -675,8 +692,38 @@ export const useGrandCrossing = (
             maxVolRatio: r.maxVolRatio,
             maxQuoteVol: r.maxQuoteVol,
             isConsecutiveRising: strictCfgPerform.dragonHeadEnabled ? effectiveIsConsecutiveRising : false,
+            closePrice: perfClosePrice,
+            ema10: perfEma10,
+            ema20: perfEma20,
           });
           if (!strictEv.passed) return false;
+
+          // 5. K线穿越 EMA10/20/30/40 反向排列硬过滤校验（缓存更新/配置热切换场景同步生效）
+          if ((r.crossType === 'candle_range' || r.isCandleCrossed) && cachedCloses.length > 0 && (r.direction === 'LONG' || r.direction === 'SHORT')) {
+            const perfOpenPrice: number | undefined =
+              typeof r.kOpen === 'number' && Number.isFinite(r.kOpen)
+                ? r.kOpen
+                : (cachedKlines && cachedKlines.length > 0 ? cachedKlines[cachedKlines.length - 1]?.open : undefined);
+            const perfEma4Check = validateCandleCrossEma4Alignment({
+              direction: r.direction,
+              open: perfOpenPrice,
+              close: perfClosePrice,
+              ema10: perfEma10,
+              ema20: perfEma20,
+              ema30: perfEma30,
+              ema40: perfEma40,
+              klineCount: cachedCloses.length,
+            });
+            if (!perfEma4Check.passed) {
+              recordFlightActionThrottled(`LIST2_PERF_EMA4_BLOCK_${normSym}_${r.tf}`, {
+                symbol: item.symbol,
+                tf: r.tf,
+                direction: r.direction,
+                reason: perfEma4Check.blockReason,
+              }, 15000);
+              return false;
+            }
+          }
         }
 
         // 全链路正式信号 K 线最终确认组合门禁：做多阳线且高于初始信号收盘价 / 做空阴线且低于初始信号收盘价
@@ -1682,42 +1729,66 @@ export const useGrandCrossing = (
       ) {
         void strictMarketMetricsCache.prefetchSymbolOi1h(symbol, directMode);
       }
-      const strictCheckedResults = configRef.current.strictFiltering
-        ? rawResults.filter((r) => {
-            // 折叠等待区信号、蚂蚁建仓独立通道、以及已在引擎内逐K做过完整9宫格校验的信号直接保留
-            if (
-              r.isPreWaitEma30 ||
-              r.isAntAccumulation ||
-              r.crossType === 'ant_accumulation' ||
-              r.crossType === 'ema10_20' ||
-              (r.crossType === 'ema10_30' && r.isMaCrossed) ||
-              r.crossType === 'ema4_candle' ||
-              r.crossType === 'candle_range'
-            ) {
-              return true;
+      let ema4FilterBlockReason = '';
+      const strictCheckedResults = rawResults.filter((r) => {
+        if ((r.crossType === 'candle_range' || r.isCandleCrossed) && (r.direction === 'LONG' || r.direction === 'SHORT')) {
+          const curEma4Guard = validateCandleCrossEma4Alignment({
+            direction: r.direction,
+            open: r.kOpen ?? latestOpen,
+            close: r.kClose ?? latestClose,
+            ema10: e10,
+            ema20: e20,
+            ema30: e30,
+            ema40: e40,
+            klineCount: closes.length,
+          });
+          if (!curEma4Guard.passed) {
+            if (!ema4FilterBlockReason && curEma4Guard.blockReason) {
+              ema4FilterBlockReason = curEma4Guard.blockReason;
             }
-            const strictEv = evaluateStrictRules({
+            recordFlightActionThrottled(`LIST2_CANDLE_EMA4_BLOCK_${symbol}_${tf}_${r.direction}`, {
               symbol,
-              timeframe: tf,
+              tf,
               direction: r.direction,
-              config: configRef.current,
-              scanConfig: scanConfigRef.current,
-              ampPct: r.squeezeVal,
-              bodyPct: r.bodyRatio,
-              volValid: r.volValid,
-              maxVolRatio: r.maxVolRatio,
-              maxQuoteVol: r.maxQuoteVol,
-              isConsecutiveRising: r.isConsecutiveRising,
-              closePrice: latestClose,
-              ema10: e10,
-              ema20: e20,
-            });
-            if (!strictEv.passed && !strictRow3FailReason && strictEv.failedReasons.length > 0) {
-              strictRow3FailReason = strictEv.failedReasons.join('；');
-            }
-            return strictEv.passed;
-          })
-        : rawResults;
+              reason: curEma4Guard.blockReason,
+            }, 15000);
+            return false;
+          }
+        }
+        if (!configRef.current.strictFiltering) return true;
+        // 折叠等待区信号、蚂蚁建仓独立通道、以及已在引擎内逐K做过完整9宫格校验的信号直接保留
+        if (
+          r.isPreWaitEma30 ||
+          r.isAntAccumulation ||
+          r.crossType === 'ant_accumulation' ||
+          r.crossType === 'ema10_20' ||
+          (r.crossType === 'ema10_30' && r.isMaCrossed) ||
+          r.crossType === 'ema4_candle' ||
+          r.crossType === 'candle_range'
+        ) {
+          return true;
+        }
+        const strictEv = evaluateStrictRules({
+          symbol,
+          timeframe: tf,
+          direction: r.direction,
+          config: configRef.current,
+          scanConfig: scanConfigRef.current,
+          ampPct: r.squeezeVal,
+          bodyPct: r.bodyRatio,
+          volValid: r.volValid,
+          maxVolRatio: r.maxVolRatio,
+          maxQuoteVol: r.maxQuoteVol,
+          isConsecutiveRising: r.isConsecutiveRising,
+          closePrice: latestClose,
+          ema10: e10,
+          ema20: e20,
+        });
+        if (!strictEv.passed && !strictRow3FailReason && strictEv.failedReasons.length > 0) {
+          strictRow3FailReason = strictEv.failedReasons.join('；');
+        }
+        return strictEv.passed;
+      });
 
       // 🔒 [同波次去重]: 同一穿越/建仓原点 (triggerBarTime) 仅允许产出 1 根正式信号 K 线，避免指标波动重复入榜或退回等待区
       const normSymForWave = normalizeSymbol(symbol);
@@ -1751,6 +1822,13 @@ export const useGrandCrossing = (
         return true;
       });
 
+      // 🔍 [200 根 K 线形态序列预计算]
+      const ema10Series = getAlignedEMA(closes, 10);
+      const ema20Series = getAlignedEMA(closes, 20);
+      const ema30Series = getAlignedEMA(closes, 30);
+      const ema40Series = getAlignedEMA(closes, 40);
+      const ema80Series = getAlignedEMA(closes, 80);
+
       // Audit Rejection Reason for Diagnostics Panel
       let diagReason = '';
       if (results.length > 0) {
@@ -1771,10 +1849,65 @@ export const useGrandCrossing = (
         } else {
           diagReason = `✅ 成功入榜 [${top.direction === 'LONG' ? '多' : '空'} - 滞后 ${top.lag ?? 0} 根]`;
         }
+      } else if (ema4FilterBlockReason) {
+        diagReason = `❌ K线穿越均线过滤 (${ema4FilterBlockReason})`;
       } else if (rawResults.length > 0 && strictRow3FailReason) {
         diagReason = `严苛过滤拦截 (${strictRow3FailReason})`;
       } else {
-        if (!isLongDivergence && !isShortDivergence && !isCrossing) {
+        const reqCandleDiag = configRef.current.requireCandleCross !== undefined
+          ? configRef.current.requireCandleCross
+          : (configRef.current.requireCrossing ?? true);
+        let candleCrossEma4Reject = '';
+        if (reqCandleDiag && closes.length >= 40) {
+          const diagLb = Math.max(1, configRef.current.lookbackBars ?? 5);
+          for (let b = 1; b <= diagLb && latestIdx - b > 0; b++) {
+            const bi = latestIdx - b;
+            const bE10 = ema10Series[bi];
+            const bE20 = ema20Series[bi];
+            const bE30 = ema30Series[bi];
+            const bE40 = ema40Series[bi];
+            if (bE10 === null || bE20 === null || bE30 === null || bE40 === null) continue;
+            const bMin = Math.min(bE10, bE20, bE30, bE40);
+            const bMax = Math.max(bE10, bE20, bE30, bE40);
+            if (lows[bi] <= bMin && bMax <= highs[bi]) {
+              const barDir: 'LONG' | 'SHORT' | null = closes[bi] > opens[bi] ? 'LONG' : (closes[bi] < opens[bi] ? 'SHORT' : null);
+              if (barDir) {
+                const barCheck = validateCandleCrossEma4Alignment({
+                  direction: barDir,
+                  open: opens[bi],
+                  close: closes[bi],
+                  ema10: bE10,
+                  ema20: bE20,
+                  ema30: bE30,
+                  ema40: bE40,
+                  klineCount: closes.length,
+                });
+                const curCheck = validateCandleCrossEma4Alignment({
+                  direction: barDir,
+                  open: latestOpen,
+                  close: latestClose,
+                  ema10: e10,
+                  ema20: e20,
+                  ema30: e30,
+                  ema40: e40,
+                  klineCount: closes.length,
+                });
+                if (!barCheck.passed || !curCheck.passed) {
+                  candleCrossEma4Reject = barCheck.blockReason || curCheck.blockReason || 'EMA10/20/30/40 反向排列过滤';
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (candleCrossEma4Reject) {
+          diagReason = `❌ K线穿越均线过滤 (${candleCrossEma4Reject})`;
+          recordFlightActionThrottled(`LIST2_CANDLE_CROSS_EMA4_REJECT_${symbol}_${tf}`, {
+            symbol,
+            tf,
+            reason: candleCrossEma4Reject,
+          }, 15000);
+        } else if (!isLongDivergence && !isShortDivergence && !isCrossing) {
           diagReason = '均线未顺序发散 (EMA10/20/30/40 处于缠绕交叉)';
         } else if (configRef.current.requireCrossing && configRef.current.requireAlignment && (configRef.current.crossingDivergenceLogic || 'AND') === 'AND' && !isCrossing) {
           diagReason = '未满足 AND 条件 (已发散，但 K 线未物理穿透全部均线)';
@@ -1788,13 +1921,6 @@ export const useGrandCrossing = (
           diagReason = '未满足当前所选过滤规则组合或已过存续期';
         }
       }
-
-      // 🔍 [200 根 K 线形态全量历史回溯与统计]
-      const ema10Series = getAlignedEMA(closes, 10);
-      const ema20Series = getAlignedEMA(closes, 20);
-      const ema30Series = getAlignedEMA(closes, 30);
-      const ema40Series = getAlignedEMA(closes, 40);
-      const ema80Series = getAlignedEMA(closes, 80);
 
       const historyOccurrences: PatternOccurrenceRecord[] = [];
       let histCrossingCount = 0;
@@ -2139,7 +2265,22 @@ export const useGrandCrossing = (
                 isTrulyDestroyed = true;
               }
             } else if (isEma4CandleFormal) {
-              if (hasAll4Now && lastClosedPrice !== undefined) {
+              if ((currentSig.crossType === 'candle_range' || currentSig.isCandleCrossed) && (currentSig.direction === 'LONG' || currentSig.direction === 'SHORT')) {
+                const preserveEma4Check = validateCandleCrossEma4Alignment({
+                  direction: currentSig.direction,
+                  open: currentSig.kOpen ?? latestOpen,
+                  close: currentSig.kClose ?? latestClose,
+                  ema10,
+                  ema20,
+                  ema30,
+                  ema40,
+                  klineCount: closes.length,
+                });
+                if (!preserveEma4Check.passed) {
+                  isTrulyDestroyed = true;
+                }
+              }
+              if (!isTrulyDestroyed && hasAll4Now && lastClosedPrice !== undefined) {
                 const min4 = Math.min(ema10, ema20, ema30, ema40);
                 const max4 = Math.max(ema10, ema20, ema30, ema40);
                 if (currentSig.direction === 'LONG' && lastClosedPrice < min4) isTrulyDestroyed = true;
@@ -2935,8 +3076,24 @@ export const useGrandCrossing = (
           }
         }
 
+        let candleEma4RejectNote = '';
+        if (reqCandle && isCandleCrossAll && (isBullBar || isBearBar)) {
+          const barDir: 'LONG' | 'SHORT' = isBullBar ? 'LONG' : 'SHORT';
+          const barEma4 = validateCandleCrossEma4Alignment({
+            direction: barDir,
+            ema10: e10,
+            ema20: e20,
+            ema30: e30,
+            ema40: e40,
+            klineCount: closes.length,
+          });
+          if (!barEma4.passed && barEma4.blockReason) {
+            candleEma4RejectNote = ` | ⛔ ${barEma4.blockReason}`;
+          }
+        }
+
         lines.push(
-          `    • [lag=${lag} | ${fmtTime(b.time)}]: ${isBullBar ? "阳" : isBearBar ? "阴" : "平"} | K穿四线=${isCandleCrossAll ? "✅是" : "否"} | 发散=${isBullDiv ? "✅多头发散" : isBearDiv ? "✅空头发散" : "否"} | 实体=${bodyRatio.toFixed(1)}% | 量比=${volRatio.toFixed(2)}x | 3K最大额=${maxQuoteVol3.toFixed(0)}U${strictFails.length > 0 ? ` | ⚠️ 严苛校验提示: ${strictFails.join("; ")}` : " | ✅ 严苛指标达标"}`
+          `    • [lag=${lag} | ${fmtTime(b.time)}]: ${isBullBar ? "阳" : isBearBar ? "阴" : "平"} | K穿四线=${isCandleCrossAll ? "✅是" : "否"} | 发散=${isBullDiv ? "✅多头发散" : isBearDiv ? "✅空头发散" : "否"} | 实体=${bodyRatio.toFixed(1)}% | 量比=${volRatio.toFixed(2)}x | 3K最大额=${maxQuoteVol3.toFixed(0)}U${strictFails.length > 0 ? ` | ⚠️ 严苛校验提示: ${strictFails.join("; ")}` : " | ✅ 严苛指标达标"}${candleEma4RejectNote}`
         );
       }
 

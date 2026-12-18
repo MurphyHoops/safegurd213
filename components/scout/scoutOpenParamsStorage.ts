@@ -1,3 +1,9 @@
+import {
+  getEffectiveScoutCooperationMode,
+  type SameSymbolMultiTraderMode,
+  type ScoutCooperationMode,
+} from '../../src/copySignal/copySignalTypes';
+
 export type ScoutOpenSizingMode = 'FIXED_NOTIONAL' | 'PROPORTIONAL';
 export type ScoutLeverageMode = 'FOLLOW_TRADER' | 'FIXED';
 
@@ -10,6 +16,9 @@ export interface ScoutOpenParamsConfig {
   maxTotalCapitalUsdt: number;
   maxConcurrentPositions: number;
   maxSlippagePct?: number;
+  sameSymbolMultiTraderMode?: SameSymbolMultiTraderMode;
+  scoutCooperationMode?: ScoutCooperationMode;
+  initialPositionPolicy?: InitialPositionPolicy;
 }
 
 export type MainBufferMode = 'PERCENT' | 'FIXED_USDT';
@@ -39,6 +48,25 @@ export interface MainAccountControlConfig {
   orderType: ScoutOrderType;
   marginMode: ScoutMarginMode;
   positionMode: ScoutPositionMode;
+  // 5. 多带单与同币种隔离策略透传（免改 server.ts 透传至监控/模拟/实盘引擎）
+  scoutCooperationMode?: ScoutCooperationMode;
+  lockedMultiScoutId?: string | null;
+  lockedMultiScoutLabel?: string;
+  scoutTargetCounts?: Record<string, number>;
+  scoutSameSymbolModes?: Record<string, SameSymbolMultiTraderMode>;
+  scoutTargetMetaMap?: Record<
+    string,
+    {
+      parentScoutId: string;
+      traderId: string;
+      traderNickname?: string;
+      exchange: 'BINANCE' | 'OKX';
+      status: 'ACTIVE' | 'PAUSED' | 'DRAINING_CLOSE_ONLY';
+      isPrivate?: boolean;
+      inviteCode?: string;
+      privateDetectReason?: string;
+    }
+  >;
 }
 
 export const GLOBAL_OPEN_PARAMS_STORAGE_KEY = 'SAVIOR_SCOUT_GLOBAL_OPEN_PARAMS_V1';
@@ -56,6 +84,9 @@ export const DEFAULT_GLOBAL_OPEN_PARAMS: ScoutOpenParamsConfig = {
   maxTotalCapitalUsdt: 300,
   maxConcurrentPositions: 3,
   maxSlippagePct: 0.5,
+  sameSymbolMultiTraderMode: 'ALL_INDEPENDENT',
+  scoutCooperationMode: 'SINGLE_TRADER_MULTI_SCOUT',
+  initialPositionPolicy: 'IGNORE_OLD',
 };
 
 export const DEFAULT_MAIN_ACCOUNT_CONTROL: MainAccountControlConfig = {
@@ -72,6 +103,7 @@ export const DEFAULT_MAIN_ACCOUNT_CONTROL: MainAccountControlConfig = {
   orderType: 'MARKET',
   marginMode: 'CROSS',
   positionMode: 'HEDGE',
+  scoutCooperationMode: 'SINGLE_TRADER_MULTI_SCOUT',
 };
 
 export function sanitizeScoutOpenParams(
@@ -118,6 +150,21 @@ export function sanitizeScoutOpenParams(
       Number.isFinite(maxSlippageRaw) && maxSlippageRaw >= 0.05
         ? Math.min(20, Math.round(maxSlippageRaw * 100) / 100)
         : fallback.maxSlippagePct ?? 0.5,
+    sameSymbolMultiTraderMode:
+      src.sameSymbolMultiTraderMode === 'FIRST_ONLY'
+        ? 'FIRST_ONLY'
+        : fallback.sameSymbolMultiTraderMode === 'FIRST_ONLY'
+          ? 'FIRST_ONLY'
+          : 'ALL_INDEPENDENT',
+    scoutCooperationMode: getEffectiveScoutCooperationMode(
+      src.scoutCooperationMode ?? fallback.scoutCooperationMode
+    ),
+    initialPositionPolicy:
+      src.initialPositionPolicy === 'MARKET_CATCHUP'
+        ? 'MARKET_CATCHUP'
+        : src.initialPositionPolicy === 'IGNORE_OLD'
+          ? 'IGNORE_OLD'
+          : fallback.initialPositionPolicy ?? 'IGNORE_OLD',
   };
 }
 
@@ -166,6 +213,24 @@ export function sanitizeMainAccountControl(
     orderType: src.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET',
     marginMode: src.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
     positionMode: 'HEDGE',
+    scoutCooperationMode: getEffectiveScoutCooperationMode(
+      src.scoutCooperationMode ?? fallback.scoutCooperationMode
+    ),
+    ...(src.lockedMultiScoutId !== undefined
+      ? { lockedMultiScoutId: src.lockedMultiScoutId }
+      : {}),
+    ...(src.lockedMultiScoutLabel !== undefined
+      ? { lockedMultiScoutLabel: src.lockedMultiScoutLabel }
+      : {}),
+    ...(src.scoutTargetCounts && typeof src.scoutTargetCounts === 'object'
+      ? { scoutTargetCounts: src.scoutTargetCounts }
+      : {}),
+    ...(src.scoutSameSymbolModes && typeof src.scoutSameSymbolModes === 'object'
+      ? { scoutSameSymbolModes: src.scoutSameSymbolModes }
+      : {}),
+    ...(src.scoutTargetMetaMap && typeof src.scoutTargetMetaMap === 'object'
+      ? { scoutTargetMetaMap: src.scoutTargetMetaMap }
+      : {}),
   };
 }
 
@@ -224,6 +289,10 @@ export function saveMainAccountControl(
 }
 
 export function formatOpenParamsSummary(cfg: ScoutOpenParamsConfig): string {
+  const coopPart =
+    cfg.scoutCooperationMode === 'MULTI_TRADER_SINGLE_SCOUT'
+      ? '多带单单侦察(锁首位)'
+      : '单带单多侦察';
   const sizingPart =
     cfg.sizingMode === 'PROPORTIONAL'
       ? `按比例 ${cfg.sizeRatio}x`
@@ -232,7 +301,15 @@ export function formatOpenParamsSummary(cfg: ScoutOpenParamsConfig): string {
     cfg.leverageMode === 'FOLLOW_TRADER'
       ? `跟随带单`
       : `最高 ${cfg.leverage}x`;
-  return `${sizingPart} · ${leveragePart} · 单人上限 ${cfg.maxTotalCapitalUsdt}U · 最多 ${cfg.maxConcurrentPositions} 币`;
+  const multiTraderPart =
+    cfg.sameSymbolMultiTraderMode === 'FIRST_ONLY'
+      ? '同币仅开首位'
+      : '多带单独立全开';
+  const oldPolicyPart =
+    cfg.initialPositionPolicy === 'MARKET_CATCHUP'
+      ? '老数据自动跟'
+      : '仅跟新开仓(老数据不跟)';
+  return `${coopPart} · ${sizingPart} · ${leveragePart} · 单人上限 ${cfg.maxTotalCapitalUsdt}U · 最多 ${cfg.maxConcurrentPositions} 币 · ${multiTraderPart} · ${oldPolicyPart}`;
 }
 
 export function formatMainControlSummary(cfg: MainAccountControlConfig): string {

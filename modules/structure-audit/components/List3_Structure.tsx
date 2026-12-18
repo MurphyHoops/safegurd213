@@ -1,7 +1,7 @@
 // 🔒 LOCKED_MODULE: LIST 3 [结构深度审计 视图展示组件]
 // @LOCKED: 严格原子化单独锁定。未经用户明确的专属书面指令，严禁擅自修改、重构或变动任何功能与代码。
 
-import React, { useMemo, useEffect, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Loader2,
   Search,
@@ -144,22 +144,7 @@ const List3_Structure: React.FC<Props> = ({
 
   useAutoHistoryLogger('LIST3', filteredList || [], activePositions || []);
 
-  // --- AUTO EXECUTE LOGIC ---
-  const executedRef = useRef<Set<string>>(new Set());
-  // 🔒 [单币多周期防并发锁] 杜绝同一币种在不同周期同时被触发开仓
-  const symbolLastExecutedRef = useRef<Map<string, number>>(new Map());
-  const activePositionsRef = useRef(activePositions);
-  const executeTradeSafeRef = useRef(executeTradeSafe);
-
-  useEffect(() => { activePositionsRef.current = activePositions; }, [activePositions]);
-  useEffect(() => { executeTradeSafeRef.current = executeTradeSafe; }, [executeTradeSafe]);
-
-  // 🔒 [CODE LOCK - UNIFIED PIPELINE DISCIPLINE]
-  // Automatic trade execution is strictly governed by List 4 (Momentum Audit) double-lock breakout engine.
-  // List 3 purely serves as the structural audit pipeline stage and does not prematurely fire market orders.
-  useEffect(() => {
-    // Pipeline passed; candidates flow cleanly into List 4 for Attack Breakout & N-Candle Breakout confirmation.
-  }, [filteredList, config.autoSimOpen, actionConfig?.autoExecute]);
+  // List 3 auto-execute engine is hosted in StructureAuditUI so both foreground & background runners work seamlessly.
 
   // Active Rules for Display (IDLE State)
   const activeRules = useMemo(() => {

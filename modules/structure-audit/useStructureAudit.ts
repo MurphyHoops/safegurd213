@@ -14,7 +14,7 @@ import { checkEmaDivergence } from "../../services/indicators";
 import { fetchWithFallback } from "../../services/apiService";
 import { KLineSynthesizer } from "../../services/klineSynthesizer";
 import { KLine } from "../../types";
-import { saveState, saveStateDebounced } from "../../utils/persistence";
+import { saveStateDebounced } from "../../utils/persistence";
 import { recordFlightActionThrottled } from "../../services/flightRecorder";
 import { normalizeSymbol } from "../../services/symbolUtils";
 import { priceRegistry } from "../../services/priceRegistry";
@@ -1798,62 +1798,7 @@ export const useStructureAudit = (
     return () => unsub();
   }, [removeSignal]);
 
-  // 🔄 [列表3 <-> 列表4 自动开仓开关联动同步]
-  const targetStratKey = strategyId || 'strat-1';
-  const list4CfgKey = strategyId ? `SCANNER_LIST4_CONFIG_${strategyId}` : 'SCANNER_LIST4_CONFIG';
-  const lastSyncedAutoSimOpenRef = useRef<boolean | undefined>(config.autoSimOpen);
-
-  // Align List 3 display on mount with List 4 authoritative autoExecute state
-  useEffect(() => {
-    try {
-      const rawL4 = localStorage.getItem(list4CfgKey) ||
-                    (targetStratKey === 'strat-1' ? localStorage.getItem('SCANNER_LIST4_CONFIG') : null);
-      if (rawL4) {
-        const parsedL4 = JSON.parse(rawL4);
-        if (parsedL4 && typeof parsedL4.autoExecute === 'boolean' && parsedL4.autoExecute !== config.autoSimOpen) {
-          lastSyncedAutoSimOpenRef.current = parsedL4.autoExecute;
-          setConfig(prev => prev.autoSimOpen === parsedL4.autoExecute ? prev : { ...prev, autoSimOpen: parsedL4.autoExecute });
-        }
-      }
-    } catch (_) {}
-  }, [list4CfgKey, targetStratKey]);
-
-  useEffect(() => {
-    const unsub = eventBus.subscribe('SYNC_STRATEGY_AUTO_OPEN', (payload: any) => {
-      if (!payload || payload.source === 'LIST3') return;
-      const payloadStrat = payload.strategyId || 'strat-1';
-      if (payloadStrat !== targetStratKey) return;
-      const nextVal = Boolean(payload.enabled);
-      lastSyncedAutoSimOpenRef.current = nextVal;
-      setConfig(prev => prev.autoSimOpen === nextVal ? prev : { ...prev, autoSimOpen: nextVal });
-    });
-    return () => unsub();
-  }, [targetStratKey, setConfig]);
-
-  useEffect(() => {
-    if (lastSyncedAutoSimOpenRef.current !== config.autoSimOpen) {
-      lastSyncedAutoSimOpenRef.current = config.autoSimOpen;
-      const enabled = Boolean(config.autoSimOpen);
-      // Directly update List 4 config in localStorage as well in case List 4 is not mounted
-      try {
-        const rawL4 = localStorage.getItem(list4CfgKey);
-        if (rawL4) {
-          const parsedL4 = JSON.parse(rawL4);
-          if (parsedL4 && typeof parsedL4 === 'object' && parsedL4.autoExecute !== enabled) {
-            saveState(list4CfgKey, { ...parsedL4, autoExecute: enabled });
-            if (targetStratKey === 'strat-1') {
-              saveState('SCANNER_LIST4_CONFIG', { ...parsedL4, autoExecute: enabled });
-            }
-          }
-        }
-      } catch (_) {}
-      eventBus.emit('SYNC_STRATEGY_AUTO_OPEN', {
-        strategyId: targetStratKey,
-        enabled,
-        source: 'LIST3'
-      });
-    }
-  }, [config.autoSimOpen, targetStratKey, list4CfgKey]);
+  // 🔄 [列表3与列表4已彻底解耦] 列表3自动策略开仓开关完全独立保存，不再读写、覆写或阻塞列表4配置
 
   return {
     config,

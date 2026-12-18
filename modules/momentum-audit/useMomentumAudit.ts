@@ -271,6 +271,21 @@ export const useMomentumAudit = (
     useEffect(() => { 
         configRef.current = config; 
         fuseAuditLatchRef.current.clear();
+        fuseBlockedSignalCacheRef.current.clear();
+        list4CacheRef.current.forEach((cached) => {
+            cached.fuseBlocked = false;
+            cached.fuseReason = '';
+            cached.fuseDetails = undefined;
+            cached.fuseLatched = false;
+            delete cached.fuseEnteredAt;
+            delete cached.fuseCountdownMs;
+        });
+        recordFlightActionThrottled('LIST4_FUSE_CONFIG', {
+            enableAntiChase: config?.enableAntiChase === true,
+            enable1440Fuse: config?.enable1440Fuse === true,
+            enableThrust: config?.enableThrust === true,
+            enableAutoDirGuard: config?.enableAutoDirGuard === true,
+        }, 3000);
         try { localStorage.removeItem(fuseLatchKey); } catch (_) {}
         saveState(configKey, config);
         if (!strategyId || strategyId === 'strat-1') {
@@ -278,31 +293,7 @@ export const useMomentumAudit = (
         }
     }, [config, configKey, fuseLatchKey, strategyId]);
 
-    // 🔄 [列表3 <-> 列表4 自动开仓开关联动同步]
-    const targetStratKey = strategyId || 'strat-1';
-    const lastSyncedAutoExecRef = useRef<boolean | undefined>(config.autoExecute);
-    useEffect(() => {
-        const unsub = eventBus.subscribe('SYNC_STRATEGY_AUTO_OPEN', (payload: any) => {
-            if (!payload || payload.source === 'LIST4') return;
-            const payloadStrat = payload.strategyId || 'strat-1';
-            if (payloadStrat !== targetStratKey) return;
-            const nextVal = Boolean(payload.enabled);
-            lastSyncedAutoExecRef.current = nextVal;
-            setConfig(prev => prev.autoExecute === nextVal ? prev : { ...prev, autoExecute: nextVal });
-        });
-        return () => unsub();
-    }, [targetStratKey, setConfig]);
-
-    useEffect(() => {
-        if (lastSyncedAutoExecRef.current !== config.autoExecute) {
-            lastSyncedAutoExecRef.current = config.autoExecute;
-            eventBus.emit('SYNC_STRATEGY_AUTO_OPEN', {
-                strategyId: targetStratKey,
-                enabled: Boolean(config.autoExecute),
-                source: 'LIST4'
-            });
-        }
-    }, [config.autoExecute, targetStratKey]);
+    // 🔄 [列表4与列表3自动开仓开关已解除强制联动，支持完全独立自主控制]
     useEffect(() => { list3ConfigRef.current = list3Config; }, [list3Config]);
     useEffect(() => { activePositionsRef.current = activePositions; }, [activePositions]);
     useEffect(() => { onRemoveSignalRef.current = onRemoveSignal; }, [onRemoveSignal]);
@@ -321,16 +312,21 @@ export const useMomentumAudit = (
         const currentPrices = isLive && Object.keys(livePrices).length > 0 ? livePrices : realPricesRef.current;
         const currentCandidates = candidatesRef.current;
         const currentConfig = configRef.current;
-        const l3Config = list3ConfigRef.current;
         const currentPositions = activePositionsRef.current;
         const now = currentTimeRef.current ?? Date.now();
 
-        // SAFE GUARD: If L3 config is not yet loaded, skip analysis to prevent crash
-        if (!l3Config) {
-            return;
-        }
-
-        const isAnyFuseEnabled = !!(currentConfig.enableAntiChase || currentConfig.enableThrust || currentConfig.enableAutoDirGuard || currentConfig.enableAdvancedFilter || currentConfig.enable1440Fuse);
+        const thresholdsEnabled = currentConfig.enableThresholds === true;
+        const antiChaseEnabled = currentConfig.enableAntiChase === true;
+        const fuse1440Enabled = currentConfig.enable1440Fuse === true;
+        const isAnyFuseEnabled = !!(antiChaseEnabled || currentConfig.enableThrust === true || currentConfig.enableAutoDirGuard === true || currentConfig.enableAdvancedFilter === true || fuse1440Enabled);
+        const canKeepCachedFuse = (blocked?: boolean, reason?: string) => {
+            if (!isAnyFuseEnabled || !blocked) return false;
+            const r = reason || '';
+            if (!antiChaseEnabled && (r.includes('追高') || r.includes('追跌'))) return false;
+            if (!thresholdsEnabled && r.includes('偏离过大')) return false;
+            if (!fuse1440Enabled && (r.includes('1440M') || r.includes('1440分钟'))) return false;
+            return true;
+        };
 
         // 🔒 [上游淘汰联动同步]: 收集上游列表3当前放行的合法 uniqueId
         const validIncomingIds = new Set<string>();
@@ -468,6 +464,9 @@ export const useMomentumAudit = (
 
                     const latchedAudit = fuseAuditLatchRef.current.get(uniqueId);
                     const existing = list4CacheRef.current.get(uniqueId);
+                    const inheritedBlocked = existing?.fuseBlocked ?? latchedAudit?.blocked ?? false;
+                    const inheritedReason = existing?.fuseReason ?? latchedAudit?.reason ?? '';
+                    const allowInherited = canKeepCachedFuse(inheritedBlocked, inheritedReason);
 
                     list4CacheRef.current.set(uniqueId, {
                         ...item,
@@ -478,10 +477,10 @@ export const useMomentumAudit = (
                         structure: structureEnriched,
                         triggerSources: tfSources.length > 0 ? tfSources : existing?.triggerSources,
                         historyExtremes: item.historyExtremes,
-                        fuseBlocked: isAnyFuseEnabled ? (existing?.fuseBlocked ?? latchedAudit?.blocked ?? false) : false,
-                        fuseReason: isAnyFuseEnabled ? (existing?.fuseReason ?? latchedAudit?.reason ?? '') : '',
-                        fuseDetails: isAnyFuseEnabled ? (existing?.fuseDetails ?? latchedAudit?.details) : undefined,
-                        fuseLatched: isAnyFuseEnabled ? (latchedAudit?.blocked || false) : false
+                        fuseBlocked: allowInherited,
+                        fuseReason: allowInherited ? inheritedReason : '',
+                        fuseDetails: allowInherited ? (existing?.fuseDetails ?? latchedAudit?.details) : undefined,
+                        fuseLatched: allowInherited ? (latchedAudit?.blocked || false) : false
                     });
                 });
             } else if (item.groupedResults && item.groupedResults.length > 0) {
@@ -511,6 +510,7 @@ export const useMomentumAudit = (
                     const finalSources = grSources.length > 0
                         ? grSources
                         : resolveTriggerSourcesFromItem(item, grTf, grDir);
+                    const grAllowInherited = canKeepCachedFuse(existing?.fuseBlocked, existing?.fuseReason);
                     list4CacheRef.current.set(uniqueId, {
                         ...item,
                         price: livePrice,
@@ -521,8 +521,8 @@ export const useMomentumAudit = (
                             : item.structure,
                         triggerSources: finalSources.length > 0 ? finalSources : existing?.triggerSources,
                         historyExtremes: item.historyExtremes,
-                        fuseBlocked: isAnyFuseEnabled ? (existing?.fuseBlocked ?? false) : false,
-                        fuseReason: isAnyFuseEnabled ? (existing?.fuseReason ?? '') : '',
+                        fuseBlocked: grAllowInherited,
+                        fuseReason: grAllowInherited ? (existing?.fuseReason ?? '') : '',
                         fuseLatched: false
                     });
                 });
@@ -546,6 +546,7 @@ export const useMomentumAudit = (
                 }
                 
                 const itemSources = resolveTriggerSourcesFromItem(item, item.tf, item.direction);
+                const itemAllowInherited = canKeepCachedFuse(item.fuseBlocked || item.fuseLatched, item.fuseReason);
                 list4CacheRef.current.set(uniqueId, {
                     ...item,
                     price: livePrice,
@@ -556,9 +557,9 @@ export const useMomentumAudit = (
                         : item.structure,
                     triggerSources: itemSources.length > 0 ? itemSources : item.triggerSources,
                     historyExtremes: item.historyExtremes,
-                    fuseBlocked: isAnyFuseEnabled ? (item.fuseBlocked || false) : false,
-                    fuseReason: isAnyFuseEnabled ? (item.fuseReason || '') : '',
-                    fuseLatched: isAnyFuseEnabled ? (item.fuseLatched || false) : false
+                    fuseBlocked: itemAllowInherited,
+                    fuseReason: itemAllowInherited ? (item.fuseReason || '') : '',
+                    fuseLatched: itemAllowInherited ? (item.fuseLatched || false) : false
                 });
             }
         });
@@ -655,11 +656,12 @@ export const useMomentumAudit = (
             // 🎯 核心铁律：破中轴且EMA10穿越EMA30、达到寿命根数、或突破偏离过大超出上限，当机立断直接彻底清除！
             if (item.momentum?.status === 'INVALID') {
                 const reason = item.momentum.invalidReason || '';
+                const isOverDeviatedInvalid = thresholdsEnabled && reason.includes('突破偏离过大');
                 const isTerminalClear = currentConfig.enableThresholds !== false && (
                                         reason.includes('中轴防守瓦解') || 
                                         reason.includes('信号寿命耗尽') || 
                                         reason.includes('彻底清除') || 
-                                        reason.includes('突破偏离过大拦截'));
+                                        isOverDeviatedInvalid);
 
                 if (isTerminalClear) {
                     shouldKeep = false;
@@ -671,7 +673,14 @@ export const useMomentumAudit = (
                     logToHistory(item, item.removalReason);
 
                     // 🔒 联动清除与本轮终结：若属于突破偏离过大拦截，向全域广播联动清除与周期锁定指令
-                    if (reason.includes('突破偏离过大拦截')) {
+                    if (isOverDeviatedInvalid) {
+                        recordFlightActionThrottled(`LIST4_OVERDEVIATED_BLOCK_${uniqueId}`, {
+                            symbol: item.symbol,
+                            tf: item.tf,
+                            direction: item.direction,
+                            enableThresholds: thresholdsEnabled,
+                            reason,
+                        }, 15000);
                         const sigTime = item.structure?.signalTime || item.structure?.timestamp || 0;
                         eventBus.emit('SIGNAL_OVERDEVIATED_PURGE', {
                             symbol: item.symbol,

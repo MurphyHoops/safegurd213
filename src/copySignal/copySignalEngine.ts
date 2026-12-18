@@ -1,10 +1,27 @@
 import { copySignalStore } from './copySignalStore';
 import {
+  buildScoutSymbolIsolationKey,
+  FollowTargetConfig,
+  formatScoutDisplayLabel,
+  generateCopyLotId,
+  getEffectiveSameSymbolMode,
+  getEffectiveScoutCooperationMode,
+  normalizeFollowTargets,
+  normalizeScoutRemark,
+  normalizeScoutSourceExchange,
+  parseScoutTargetKey,
+  resolveLockedMultiTraderScout,
   ScoutAccountBalance,
   ScoutAccountConfig,
   ScoutLeadInfo,
   VirtualPositionSlot,
 } from './copySignalTypes';
+import type {
+  BackendMonitorTaskLike,
+  WsLivePositionRecord,
+} from '../realtime/dualExchangeWsClient';
+import type { UnifiedRealtimeEvent } from '../realtime/realtimeWsTypes';
+import { scoutRealtimeEventBus } from '../realtime/scoutRealtimeEventBus';
 
 /**
  * 宿主系统适配器接口：请将现有主账号下单、价格缓存与防爆仓队列函数注入此处
@@ -50,13 +67,17 @@ export interface MainAccountBridgeAdapter {
 
 interface CopyWalletPosition {
   symbol: string;
+  instId?: string;
   positionSide: 'LONG' | 'SHORT';
   positionAmt: number;
+  contracts?: number;
   entryPrice: number;
   markPrice: number;
   unRealizedProfit: number;
   updateTime: number;
   source?: string;
+  isPrivacyMasked?: boolean;
+  plaintextRestoredFrom?: string;
 }
 
 class CopySignalEngine {
@@ -67,23 +88,194 @@ class CopySignalEngine {
   private retryTimers: Map<string, number> = new Map();
   private rateLimitBackoffUntil: Map<string, number> = new Map();
   private pollingInFlight: Set<string> = new Set();
+  private pendingDiffScouts: Set<string> = new Set();
+  private immediateDiffTimers: Map<string, number> = new Map();
+  private immediateReconcileTimer: number | null = null;
+  private unsubscribeEventBus: (() => void) | null = null;
   private scoutPositionSnapshots: Map<string, Map<string, CopyWalletPosition>> = new Map();
   private monitorTimer: number | null = null;
+  private closingSlotsInFlight: Set<string> = new Set();
+  private leadMissingStreak: Map<string, number> = new Map();
+  private lastLeadQtyMap: Map<string, number> = new Map();
 
-  public registerAdapter(adapter: MainAccountBridgeAdapter): void {
+  public registerAdapter(
+    adapter: MainAccountBridgeAdapter,
+    options?: { autoStartWatchers?: boolean }
+  ): void {
     this.adapter = adapter;
     if (this.isAdapterRegistered) {
       return;
     }
     this.isAdapterRegistered = true;
     this.startRiskAndReconcileLoop();
-    // 自动恢复已启用的侦察兵监听（幂等防重锁保护）
-    const { scouts } = copySignalStore.getState();
-    scouts.forEach((s) => {
-      if (s.enabled && s.wsStatus !== 'CONNECTED' && s.wsStatus !== 'CONNECTING') {
-        this.startScoutWatcher(s.id);
+    if (!this.unsubscribeEventBus) {
+      this.unsubscribeEventBus = scoutRealtimeEventBus.subscribeEvents((evt) => {
+        this.handleRealtimeEvent(evt);
+      });
+    }
+    if (options?.autoStartWatchers !== false) {
+      // 自动恢复已启用的侦察兵监听（幂等防重锁保护）
+      const { scouts } = copySignalStore.getState();
+      scouts.forEach((s) => {
+        if (s.enabled && s.wsStatus !== 'CONNECTED' && s.wsStatus !== 'CONNECTING') {
+          this.startScoutWatcher(s.id);
+        }
+      });
+    }
+  }
+
+  private handleRealtimeEvent(evt: UnifiedRealtimeEvent): void {
+    if (!this.adapter) return;
+    if (evt.accountRole === 'SCOUT') {
+      const targetScoutId = evt.parentScoutId || evt.scoutId;
+      if (!targetScoutId) return;
+      const scout = copySignalStore.getState().scouts.find((s) => s.id === targetScoutId);
+      if (!scout || !scout.enabled) return;
+
+      const now = Date.now();
+      if (!scout.lastHeartbeat || now - scout.lastHeartbeat > 1500) {
+        copySignalStore.updateScoutPatch(targetScoutId, {
+          wsStatus: 'CONNECTED',
+          lastHeartbeat: now,
+        });
       }
+
+      if (
+        (evt.eventType === 'CLOSE' || evt.eventType === 'REDUCE') &&
+        evt.symbol
+      ) {
+        const symUpper = evt.symbol.toUpperCase();
+        const manualSlots = copySignalStore
+          .getState()
+          .slots.filter(
+            (sl) =>
+              sl.status === 'ACTIVE' &&
+              sl.manualOpen &&
+              sl.followCloseOnManual !== false &&
+              parseScoutTargetKey(sl.scoutId).parentScoutId === targetScoutId &&
+              sl.symbol.toUpperCase() === symUpper &&
+              (!evt.positionSide || sl.positionSide === evt.positionSide) &&
+              (!evt.traderId ||
+                evt.traderId === 'DEFAULT' ||
+                !sl.traderId ||
+                sl.traderId === 'DEFAULT' ||
+                sl.traderId === evt.traderId)
+          );
+        for (const mSlot of manualSlots) {
+          const syntheticTarget = mSlot.traderId
+            ? {
+                targetId: `TRG_${mSlot.traderId}`,
+                traderId: mSlot.traderId,
+                nickname: mSlot.traderNickname || mSlot.traderId,
+                exchange: mSlot.exchange || normalizeScoutSourceExchange(scout.lockedExchange || scout.exchange),
+                connectionMode: 'HIDDEN_API' as const,
+                isPositionPublic: true,
+                status: 'ACTIVE' as const,
+                addedAt: mSlot.openedAt,
+              }
+            : undefined;
+          const refPrice =
+            evt.price ||
+            this.adapter.getMarkPrice(mSlot.symbol) ||
+            mSlot.entryPrice;
+          if (evt.eventType === 'CLOSE') {
+            void this.onScoutCloseSignal(
+              mSlot.scoutId,
+              mSlot.symbol,
+              mSlot.positionSide,
+              refPrice,
+              syntheticTarget
+            );
+          } else if (evt.eventType === 'REDUCE') {
+            const prevQty = this.lastLeadQtyMap.get(mSlot.slotId) || 0;
+            const newQty = Number(evt.positionAmt ?? 0);
+            const dQty = Number(evt.deltaQty ?? 0);
+            if (prevQty > 0) {
+              const fraction =
+                newQty > 0 && newQty < prevQty
+                  ? Math.min(1, Math.max(0, (prevQty - newQty) / prevQty))
+                  : dQty > 0
+                    ? Math.min(1, Math.max(0, dQty / prevQty))
+                    : 0;
+              if (fraction > 0) {
+                if (newQty > 0) {
+                  this.lastLeadQtyMap.set(mSlot.slotId, newQty);
+                } else if (dQty > 0) {
+                  this.lastLeadQtyMap.set(mSlot.slotId, Math.max(0, prevQty - dQty));
+                }
+                void this.onScoutReduceSignal(
+                  mSlot.scoutId,
+                  mSlot.symbol,
+                  mSlot.positionSide,
+                  fraction,
+                  refPrice,
+                  syntheticTarget
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        evt.eventType === 'OPEN' ||
+        evt.eventType === 'ADD' ||
+        evt.eventType === 'REDUCE' ||
+        evt.eventType === 'CLOSE' ||
+        evt.eventType === 'FILL' ||
+        evt.eventType === 'RECONNECT_RECONCILE'
+      ) {
+        this.triggerImmediateDiffPoll(targetScoutId);
+      }
+      return;
+    }
+
+    if (
+      evt.accountRole === 'MAIN_ACCOUNT' &&
+      (evt.eventType === 'CLOSE' || evt.eventType === 'RECONNECT_RECONCILE')
+    ) {
+      if (this.immediateReconcileTimer !== null) return;
+      this.immediateReconcileTimer = window.setTimeout(() => {
+        this.immediateReconcileTimer = null;
+        void this.runRiskAndReconcileOnce();
+      }, 200);
+    }
+  }
+
+  public triggerImmediateDiffPoll(scoutId: string): void {
+    if (!this.adapter || !this.pollTimers.has(scoutId)) return;
+    if (this.pollingInFlight.has(scoutId)) {
+      this.pendingDiffScouts.add(scoutId);
+      return;
+    }
+    if (this.immediateDiffTimers.has(scoutId)) return;
+    this.immediateDiffTimers.set(scoutId, 1);
+    queueMicrotask(() => {
+      if (!this.immediateDiffTimers.has(scoutId)) return;
+      this.immediateDiffTimers.delete(scoutId);
+      void this.pollScoutPositionsDiff(scoutId);
     });
+  }
+
+  /**
+   * 获取当前侦察兵的激活与仅平仓收尾目标列表
+   */
+  private getMonitorableTargets(scout: ScoutAccountConfig): FollowTargetConfig[] {
+    const targets = normalizeFollowTargets(scout);
+    return targets.filter((t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY');
+  }
+
+  private clearTargetSnapshot(scoutId: string, traderId?: string): void {
+    if (traderId) {
+      this.scoutPositionSnapshots.delete(`${scoutId}::${traderId}`);
+      return;
+    }
+    this.scoutPositionSnapshots.delete(scoutId);
+    for (const key of Array.from(this.scoutPositionSnapshots.keys())) {
+      if (key.startsWith(`${scoutId}::`)) {
+        this.scoutPositionSnapshots.delete(key);
+      }
+    }
   }
 
   /**
@@ -92,9 +284,12 @@ class CopySignalEngine {
   public async startScoutWatcher(scoutId: string): Promise<void> {
     const scout = copySignalStore.getState().scouts.find((s) => s.id === scoutId);
     if (!scout) return;
-    if (scout.exchange === 'BINANCE_LEAD') {
-      if (!(scout.leadPortfolioId || '').trim()) return;
-    } else if (!scout.apiKey || !scout.apiSecret) {
+    const targets = this.getMonitorableTargets(scout);
+    const hasPublicTarget = targets.some((t) => t.connectionMode === 'PUBLIC_DIRECT' && t.traderId);
+    const hasHiddenCreds = Boolean((scout.apiKey || '').trim() && (scout.apiSecret || '').trim());
+    if (scout.exchange === 'BINANCE_LEAD' || hasPublicTarget) {
+      if (targets.length === 0 && !(scout.leadPortfolioId || '').trim()) return;
+    } else if (!hasHiddenCreds) {
       return;
     }
 
@@ -116,43 +311,60 @@ class CopySignalEngine {
     });
 
     try {
-      // 1. 首次调用服务端代理 /api/binance/copy-positions 获取持仓模式与跟单钱包存量持仓
-      const initResult = await this.fetchCopyWalletPositionsViaProxy(scout);
-
-      if (this.adapter && typeof initResult.dualSidePosition === 'boolean') {
-        const mainHedgeMode = await this.adapter.isMainAccountHedgeMode();
-        if (initResult.dualSidePosition !== mainHedgeMode) {
-          throw new Error(
-            `持仓模式冲突：侦察兵为${initResult.dualSidePosition ? '双向' : '单向'}，主账号为${mainHedgeMode ? '双向' : '单向'}，请先在交易所统一`
-          );
-        }
-      }
-
-      // 2. 冷启动历史老仓位快照免疫：启动瞬间已有的老仓位只做基准记录，绝不触发新开单
-      const existingPositions = initResult.positions;
-      const snapshotMap = new Map<string, CopyWalletPosition>();
+      const effectiveTargets: Array<FollowTargetConfig | undefined> =
+        targets.length > 0 ? targets : [undefined];
+      const aggregatedPositions: CopyWalletPosition[] = [];
       const baselineKeys: string[] = [];
+      let latestLeadInfo: ScoutLeadInfo | undefined;
+      let latestOkxTrace: string[] | undefined;
+      let latestBalance: ScoutAccountBalance | null = null;
+      let latestWarning: string | undefined;
 
-      for (const pos of existingPositions) {
-        const key = `${pos.symbol}_${pos.positionSide}`;
-        snapshotMap.set(key, pos);
-        baselineKeys.push(`${scout.id}_${pos.symbol}_${pos.positionSide}`);
+      for (const target of effectiveTargets) {
+        const initResult = await this.fetchCopyWalletPositionsViaProxy(scout, target);
+
+        if (this.adapter && typeof initResult.dualSidePosition === 'boolean') {
+          const mainHedgeMode = await this.adapter.isMainAccountHedgeMode();
+          if (initResult.dualSidePosition !== mainHedgeMode) {
+            throw new Error(
+              `持仓模式冲突：侦察兵为${initResult.dualSidePosition ? '双向' : '单向'}，主账号为${mainHedgeMode ? '双向' : '单向'}，请先在交易所统一`
+            );
+          }
+        }
+
+        const existingPositions = initResult.positions;
+        const snapshotMap = new Map<string, CopyWalletPosition>();
+        const targetKey = target ? `${scoutId}::${target.traderId}` : scoutId;
+
+        for (const pos of existingPositions) {
+          const key = `${pos.symbol}_${pos.positionSide}`;
+          snapshotMap.set(key, pos);
+          baselineKeys.push(`${targetKey}_${pos.symbol}_${pos.positionSide}`);
+          aggregatedPositions.push(pos);
+        }
+
+        this.scoutPositionSnapshots.set(targetKey, snapshotMap);
+        if (initResult.leadInfo) latestLeadInfo = initResult.leadInfo;
+        if (initResult.okxProbeTrace) latestOkxTrace = initResult.okxProbeTrace;
+        if (initResult.accountBalance) latestBalance = initResult.accountBalance;
+        if (initResult.warning) latestWarning = initResult.warning;
       }
 
-      this.scoutPositionSnapshots.set(scoutId, snapshotMap);
       copySignalStore.setBaselineIgnoredKeys(scout.id, baselineKeys);
 
       const posSummary =
-        existingPositions.length > 0
-          ? ` [${existingPositions.map((p) => `${p.symbol} ${p.positionSide} (${p.positionAmt})`).join(', ')}]`
+        aggregatedPositions.length > 0
+          ? ` [${aggregatedPositions.map((p) => `${p.symbol} ${p.positionSide} (${p.positionAmt})`).join(', ')}]`
           : '';
 
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol: 'SYSTEM',
         side: 'LONG',
         action: '冷启动快照完成',
-        detail: `已登记 ${existingPositions.length} 个历史存量持仓为基准免疫状态${posSummary}，每 3 秒增量监控后续新开/平仓`,
+        detail: `已登记 ${aggregatedPositions.length} 个历史存量持仓（覆盖 ${effectiveTargets.length} 路带单源）为基准免疫状态${posSummary}`,
         level: 'INFO',
       });
 
@@ -160,11 +372,11 @@ class CopySignalEngine {
         enabled: true,
         wsStatus: 'CONNECTED',
         lastHeartbeat: Date.now(),
-        errorMsg: initResult.warning,
-        detectedPositions: existingPositions,
-        ...(initResult.leadInfo ? { leadInfo: initResult.leadInfo } : {}),
-        ...(initResult.okxProbeTrace ? { okxProbeTrace: initResult.okxProbeTrace } : {}),
-        ...(initResult.accountBalance ? { accountBalance: initResult.accountBalance } : {}),
+        errorMsg: latestWarning,
+        detectedPositions: aggregatedPositions,
+        ...(latestLeadInfo ? { leadInfo: latestLeadInfo } : {}),
+        ...(latestOkxTrace ? { okxProbeTrace: latestOkxTrace } : {}),
+        ...(latestBalance ? { accountBalance: latestBalance } : {}),
       });
 
       // 3. 启动每 3 秒一次的后端跟单钱包持仓增量对比轮询
@@ -192,7 +404,9 @@ class CopySignalEngine {
           ...(Array.isArray(err?.okxProbeTrace) ? { okxProbeTrace: err.okxProbeTrace } : {}),
         });
         copySignalStore.appendLog({
+          scoutId: scout.id,
           scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
           symbol: 'SYSTEM',
           side: 'LONG',
           action: '429自动退避重连',
@@ -226,7 +440,9 @@ class CopySignalEngine {
         ...(Array.isArray(err?.okxProbeTrace) ? { okxProbeTrace: err.okxProbeTrace } : {}),
       });
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol: 'SYSTEM',
         side: 'LONG',
         action: '监听启动阻断',
@@ -239,7 +455,13 @@ class CopySignalEngine {
   public stopScoutWatcher(scoutId: string, markDisabled = true): void {
     this.activeWatcherLocks.delete(scoutId);
     this.pollingInFlight.delete(scoutId);
+    this.pendingDiffScouts.delete(scoutId);
     this.rateLimitBackoffUntil.delete(scoutId);
+    const diffTimer = this.immediateDiffTimers.get(scoutId);
+    if (diffTimer) {
+      window.clearTimeout(diffTimer);
+      this.immediateDiffTimers.delete(scoutId);
+    }
     const retryTimer = this.retryTimers.get(scoutId);
     if (retryTimer) {
       window.clearTimeout(retryTimer);
@@ -250,7 +472,7 @@ class CopySignalEngine {
       window.clearInterval(timer);
       this.pollTimers.delete(scoutId);
     }
-    this.scoutPositionSnapshots.delete(scoutId);
+    this.clearTargetSnapshot(scoutId);
     copySignalStore.updateScoutPatch(
       scoutId,
       markDisabled
@@ -259,8 +481,12 @@ class CopySignalEngine {
     );
   }
 
+  public invalidateTargetSnapshotCache(scoutId: string, traderId?: string): void {
+    this.clearTargetSnapshot(scoutId, traderId);
+  }
+
   /**
-   * 每 3 秒通过 /api/binance/copy-positions 拉取跟单钱包持仓并做增量对比
+   * 每 3 秒通过后端代理拉取同平台多带单持仓并做独立增量对比
    */
   private async pollScoutPositionsDiff(scoutId: string): Promise<void> {
     if (this.pollingInFlight.has(scoutId)) return;
@@ -275,71 +501,125 @@ class CopySignalEngine {
 
     this.pollingInFlight.add(scoutId);
     try {
-      const res = await this.fetchCopyWalletPositionsViaProxy(scout);
-      this.rateLimitBackoffUntil.delete(scoutId);
+      const targets = this.getMonitorableTargets(scout);
+      const effectiveTargets: Array<FollowTargetConfig | undefined> =
+        targets.length > 0 ? targets : [undefined];
+      const aggregatedPositions: CopyWalletPosition[] = [];
+      let latestLeadInfo: ScoutLeadInfo | undefined;
+      let latestOkxTrace: string[] | undefined;
+      let latestBalance: ScoutAccountBalance | null = null;
+      let latestWarning: string | undefined;
+
+      for (const target of effectiveTargets) {
+        const res = await this.fetchCopyWalletPositionsViaProxy(scout, target);
+        this.rateLimitBackoffUntil.delete(scoutId);
+        if (res.leadInfo) latestLeadInfo = res.leadInfo;
+        if (res.okxProbeTrace) latestOkxTrace = res.okxProbeTrace;
+        if (res.accountBalance) latestBalance = res.accountBalance;
+        if (res.warning) latestWarning = res.warning;
+
+        const targetKey = target ? `${scoutId}::${target.traderId}` : scoutId;
+        const isFirstTargetInit = !this.scoutPositionSnapshots.has(targetKey);
+        const prevMap =
+          this.scoutPositionSnapshots.get(targetKey) || new Map<string, CopyWalletPosition>();
+        const nextMap = new Map<string, CopyWalletPosition>();
+
+        for (const pos of res.positions) {
+          const key = `${pos.symbol}_${pos.positionSide}`;
+          nextMap.set(key, pos);
+          aggregatedPositions.push(pos);
+        }
+
+        if (isFirstTargetInit) {
+          // 首次挂载的新增同平台带单员，只建基准快照不追历史老仓
+          this.scoutPositionSnapshots.set(targetKey, nextMap);
+          continue;
+        }
+
+        const isDrainingCloseOnly = target?.status === 'DRAINING_CLOSE_ONLY';
+
+        // 1. 检测新增持仓或加仓 -> 触发 onScoutOpenSignal（DRAINING_CLOSE_ONLY 仅盯平仓，禁止新开/加仓）
+        if (!isDrainingCloseOnly) {
+          for (const [key, currPos] of nextMap.entries()) {
+            if (currPos.isPrivacyMasked || String(currPos.symbol || '').startsWith('PRIVACY_')) {
+              continue;
+            }
+            const prevPos = prevMap.get(key);
+            if (!prevPos) {
+              const syntheticOrderId = `COPY_OPEN_${target?.traderId || 'DEF'}_${currPos.symbol}_${currPos.positionSide}_${currPos.updateTime || Date.now()}`;
+              await this.onScoutOpenSignal(
+                scoutId,
+                currPos.symbol,
+                currPos.positionSide,
+                currPos.entryPrice || currPos.markPrice,
+                syntheticOrderId,
+                currPos,
+                target
+              );
+            } else if (currPos.positionAmt > prevPos.positionAmt * 1.001) {
+              const syntheticOrderId = `COPY_ADD_${target?.traderId || 'DEF'}_${currPos.symbol}_${currPos.positionSide}_${currPos.positionAmt}_${currPos.updateTime || Date.now()}`;
+              await this.onScoutOpenSignal(
+                scoutId,
+                currPos.symbol,
+                currPos.positionSide,
+                currPos.entryPrice || currPos.markPrice,
+                syntheticOrderId,
+                currPos,
+                target
+              );
+            }
+          }
+        }
+
+        // 2. 检测减仓或持仓归零 -> 分别触发带单员专属减仓或平仓信号
+        for (const [key, prevPos] of prevMap.entries()) {
+          if (prevPos.isPrivacyMasked || String(prevPos.symbol || '').startsWith('PRIVACY_')) {
+            continue;
+          }
+          const currPos = nextMap.get(key);
+          if (!currPos || currPos.positionAmt <= 0) {
+            const closeRefPrice =
+              this.adapter?.getMarkPrice(prevPos.symbol) || prevPos.markPrice || prevPos.entryPrice;
+            await this.onScoutCloseSignal(
+              scoutId,
+              prevPos.symbol,
+              prevPos.positionSide,
+              closeRefPrice,
+              target
+            );
+          } else if (currPos.positionAmt < prevPos.positionAmt * 0.995) {
+            const reduceFraction = Math.min(
+              1,
+              Math.max(0, (prevPos.positionAmt - currPos.positionAmt) / prevPos.positionAmt)
+            );
+            const closeRefPrice =
+              this.adapter?.getMarkPrice(prevPos.symbol) ||
+              currPos.markPrice ||
+              prevPos.markPrice ||
+              prevPos.entryPrice;
+            await this.onScoutReduceSignal(
+              scoutId,
+              prevPos.symbol,
+              prevPos.positionSide,
+              reduceFraction,
+              closeRefPrice,
+              target
+            );
+          }
+        }
+
+        this.scoutPositionSnapshots.set(targetKey, nextMap);
+      }
+
       copySignalStore.updateScoutPatch(scoutId, {
         wsStatus: 'CONNECTED',
         lastHeartbeat: Date.now(),
-        errorMsg: res.warning,
-        detectedPositions: res.positions,
-        ...(res.leadInfo ? { leadInfo: res.leadInfo } : {}),
-        ...(res.okxProbeTrace ? { okxProbeTrace: res.okxProbeTrace } : {}),
-        ...(res.accountBalance ? { accountBalance: res.accountBalance } : {}),
+        errorMsg: latestWarning,
+        detectedPositions: aggregatedPositions,
+        ...(latestLeadInfo ? { leadInfo: latestLeadInfo } : {}),
+        ...(latestOkxTrace ? { okxProbeTrace: latestOkxTrace } : {}),
+        ...(latestBalance ? { accountBalance: latestBalance } : {}),
       });
-
-      const prevMap = this.scoutPositionSnapshots.get(scoutId) || new Map<string, CopyWalletPosition>();
-      const nextMap = new Map<string, CopyWalletPosition>();
-
-      for (const pos of res.positions) {
-        const key = `${pos.symbol}_${pos.positionSide}`;
-        nextMap.set(key, pos);
-      }
-
-      // 1. 检测新增持仓或加仓 -> 触发 onScoutOpenSignal
-      for (const [key, currPos] of nextMap.entries()) {
-        const prevPos = prevMap.get(key);
-        if (!prevPos) {
-          // 全新开仓信号
-          const syntheticOrderId = `COPY_OPEN_${currPos.symbol}_${currPos.positionSide}_${currPos.updateTime || Date.now()}`;
-          await this.onScoutOpenSignal(
-            scoutId,
-            currPos.symbol,
-            currPos.positionSide,
-            currPos.entryPrice || currPos.markPrice,
-            syntheticOrderId,
-            currPos
-          );
-        } else if (currPos.positionAmt > prevPos.positionAmt * 1.001) {
-          // 持仓张数显著增加（带单员加仓）
-          const syntheticOrderId = `COPY_ADD_${currPos.symbol}_${currPos.positionSide}_${currPos.positionAmt}_${currPos.updateTime || Date.now()}`;
-          await this.onScoutOpenSignal(
-            scoutId,
-            currPos.symbol,
-            currPos.positionSide,
-            currPos.entryPrice || currPos.markPrice,
-            syntheticOrderId,
-            currPos
-          );
-        }
-      }
-
-      // 2. 检测持仓归零或减仓 -> 触发 onScoutCloseSignal
-      for (const [key, prevPos] of prevMap.entries()) {
-        const currPos = nextMap.get(key);
-        if (!currPos || currPos.positionAmt <= 0) {
-          const closeRefPrice =
-            this.adapter?.getMarkPrice(prevPos.symbol) || prevPos.markPrice || prevPos.entryPrice;
-          await this.onScoutCloseSignal(
-            scoutId,
-            prevPos.symbol,
-            prevPos.positionSide,
-            closeRefPrice
-          );
-        }
-      }
-
-      // 更新最新快照基准
-      this.scoutPositionSnapshots.set(scoutId, nextMap);
     } catch (err: any) {
       const errMsg = err?.message || '跟单钱包持仓轮询异常';
       const isRateLimit429 =
@@ -362,6 +642,10 @@ class CopySignalEngine {
       }
     } finally {
       this.pollingInFlight.delete(scoutId);
+      if (this.pendingDiffScouts.has(scoutId)) {
+        this.pendingDiffScouts.delete(scoutId);
+        void this.pollScoutPositionsDiff(scoutId);
+      }
     }
   }
 
@@ -418,7 +702,7 @@ class CopySignalEngine {
   }
 
   /**
-   * 侦察兵触发【开仓】信号处理链路
+   * 侦察兵触发【开仓】信号处理链路（支持同币种多带单员独立开平仓 / 仅开首位隔离）
    */
   private async onScoutOpenSignal(
     scoutId: string,
@@ -426,18 +710,61 @@ class CopySignalEngine {
     side: 'LONG' | 'SHORT',
     scoutAvgPrice: number,
     orderId: string,
-    signalPos: CopyWalletPosition
+    signalPos: CopyWalletPosition,
+    target?: FollowTargetConfig
   ): Promise<void> {
     const state = copySignalStore.getState();
     const scout = state.scouts.find((s) => s.id === scoutId);
     if (!scout || !scout.enabled || !this.adapter) return;
+    if (target?.status === 'DRAINING_CLOSE_ONLY' || target?.status === 'PAUSED') return;
 
     const { globalConfig } = state;
+    const traderId = target?.traderId || scout.leadTraderId || scout.leadPortfolioId || 'DEFAULT';
+    const traderNickname = target?.nickname || scout.leadTraderName || traderId;
+    const sourceExchange =
+      target?.exchange || normalizeScoutSourceExchange(scout.lockedExchange || scout.exchange);
+    const isolationKey = buildScoutSymbolIsolationKey(scout.id, sourceExchange, traderId, symbol);
+    const sameSymbolMode = getEffectiveSameSymbolMode(scout.sameSymbolMultiTraderMode);
+
+    // 0. 主账号实盘多侦察兵协同门禁：MULTI_TRADER_SINGLE_SCOUT 下仅放行默认锁定的首位多带单侦察兵开仓
+    if (
+      globalConfig.runMode === 'LIVE' &&
+      getEffectiveScoutCooperationMode(globalConfig.scoutCooperationMode) ===
+        'MULTI_TRADER_SINGLE_SCOUT'
+    ) {
+      const lockedInfo = resolveLockedMultiTraderScout(state.scouts);
+      if (!lockedInfo.lockedScoutId || scoutId !== lockedInfo.lockedScoutId) {
+        const lockedLabel = lockedInfo.lockedScout
+          ? formatScoutDisplayLabel(lockedInfo.lockedScout)
+          : '';
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId,
+          traderNickname,
+          isolationKey,
+          symbol,
+          side,
+          action: '多带单单兵协同拦截',
+          detail: lockedLabel
+            ? `已默认锁定首位多带单侦察兵「${lockedLabel}」，拦截其他侦察兵开仓（防主账号同币重开）`
+            : '当前已选多带单单侦察模式但暂无多带单侦察兵，已拦截主账号新开仓',
+          level: 'WARN',
+        });
+        return;
+      }
+    }
 
     // 1. 黑名单与流动性过滤
     if (globalConfig.symbolBlacklist.includes(symbol.toUpperCase())) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
+        traderId,
+        traderNickname,
+        isolationKey,
         symbol,
         side,
         action: '开仓已拦截',
@@ -450,7 +777,12 @@ class CopySignalEngine {
     const vol24h = this.adapter.get24hVolumeUsdt(symbol);
     if (vol24h !== undefined && vol24h < globalConfig.min24hVolumeUsdt) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
+        traderId,
+        traderNickname,
+        isolationKey,
         symbol,
         side,
         action: '开仓已拦截',
@@ -460,22 +792,57 @@ class CopySignalEngine {
       return;
     }
 
-    // 2. 同侦察兵同币种防叠加校验（仅跟首单）
+    // 1b. 同币种多带单员策略校验（ALL_INDEPENDENT 默认放行各带单员独立开平；FIRST_ONLY 锁定首位）
+    if (sameSymbolMode === 'FIRST_ONLY') {
+      const otherTraderActive = state.slots.find(
+        (sl) =>
+          sl.scoutId === scoutId &&
+          sl.symbol === symbol &&
+          sl.status === 'ACTIVE' &&
+          (sl.traderId || 'DEFAULT') !== traderId
+      );
+      if (otherTraderActive) {
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId,
+          traderNickname,
+          isolationKey,
+          symbol,
+          side,
+          action: '同币仅开首位拦截',
+          detail: `${symbol} 已由首位带单员「${
+            otherTraderActive.traderNickname || otherTraderActive.traderId || '首位'
+          }」开仓持有，跳过「${traderNickname}」跟单`,
+          level: 'INFO',
+        });
+        return;
+      }
+    }
+
+    // 2. 同带单员同币种防叠加校验（仅跟首单，按归属带单员隔离校验）
     if (scout.onlyFirstEntryPerSymbol) {
       const hasActiveSame = state.slots.some(
         (sl) =>
           sl.scoutId === scoutId &&
           sl.symbol === symbol &&
           sl.positionSide === side &&
-          sl.status === 'ACTIVE'
+          sl.status === 'ACTIVE' &&
+          (!sl.traderId || sl.traderId === traderId)
       );
       if (hasActiveSame) {
         copySignalStore.appendLog({
+          scoutId: scout.id,
           scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol,
           side,
           action: '重复加仓拦截',
-          detail: '已开启「同币种仅跟首单」，跳过该带单员的后续加仓',
+          detail: `已开启「同币种仅跟首单」，跳过「${traderNickname}」的后续加仓`,
           level: 'INFO',
         });
         return;
@@ -490,7 +857,9 @@ class CopySignalEngine {
         globalConfig.maxTotalMarginPct
     ) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol,
         side,
         action: '资金上限拦截',
@@ -506,7 +875,9 @@ class CopySignalEngine {
       scoutAvgPrice > 0 ? (Math.abs(currentPrice - scoutAvgPrice) / scoutAvgPrice) * 100 : 0;
     if (slippagePct > scout.maxSlippagePct) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol,
         side,
         action: '滑点熔断跳过',
@@ -519,7 +890,9 @@ class CopySignalEngine {
     // 5. 三模式定仓计算引擎（固定名义价值 / 1:1 镜像 / 按比例缩放 + 封顶与低额护栏）
     if (!currentPrice || currentPrice <= 0) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol,
         side,
         action: '价格异常跳过',
@@ -532,7 +905,9 @@ class CopySignalEngine {
     const sizingResult = this.resolveTargetOrderParams(scout, signalPos, currentPrice);
     if (sizingResult.blocked) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol,
         side,
         action: '定仓阈值跳过',
@@ -557,7 +932,9 @@ class CopySignalEngine {
 
     if (exactQty <= 0) {
       copySignalStore.appendLog({
+        scoutId: scout.id,
         scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
         symbol,
         side,
         action: '精度/最小额不足',
@@ -589,7 +966,9 @@ class CopySignalEngine {
         }
       } catch (openErr: any) {
         copySignalStore.appendLog({
+          scoutId: scout.id,
           scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
           symbol,
           side,
           action: '实盘映射开仓失败',
@@ -603,10 +982,17 @@ class CopySignalEngine {
     const initialOwner =
       scout.exitStrategy === 'RESCUE_ONLY' ? 'RESCUE_TAKEOVER' : 'SCOUT_CONTROL';
 
+    const lotId = generateCopyLotId('VSLOT');
     const newSlot: VirtualPositionSlot = {
       slotId: `SLOT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       scoutId: scout.id,
       scoutName: scout.name,
+      scoutRemark: normalizeScoutRemark(scout.remark),
+      traderId,
+      traderNickname,
+      exchange: sourceExchange,
+      lotId,
+      isolationKey,
       sourceOrderId: orderId,
       symbol,
       positionSide: side,
@@ -627,35 +1013,432 @@ class CopySignalEngine {
     }
 
     copySignalStore.appendLog({
+      scoutId: scout.id,
       scoutName: scout.name,
+      scoutRemark: normalizeScoutRemark(scout.remark),
+      traderId,
+      traderNickname,
+      lotId,
+      isolationKey,
       symbol,
       side,
       action: globalConfig.runMode === 'LIVE' ? '实盘映射开仓成功' : '模拟映射开仓成功',
-      detail: `均价 ${finalPrice}，专属张数 ${finalQty}（约 ${(finalQty * finalPrice).toFixed(1)}U），滑点 ${slippagePct.toFixed(2)}%`,
+      detail: `[${traderNickname} · ${lotId}] 均价 ${finalPrice}，专属张数 ${finalQty}（约 ${(finalQty * finalPrice).toFixed(1)}U），滑点 ${slippagePct.toFixed(2)}%`,
       level: 'SUCCESS',
     });
   }
 
   /**
-   * 侦察兵触发【平仓】信号处理链路（同币种精准张数平仓 + 防爆仓接管割肉拦截）
+   * 3 区全景面板：手动补充开仓（支持按系统默认数量或自定义 USDT/币数量）
+   * 建仓后自动接入后续带单员减仓/平仓联动 + 防爆仓风控移交
+   */
+  public async executeManualOpenFromPanorama(params: {
+    parentScoutId: string;
+    scoutId: string;
+    scoutName: string;
+    traderId?: string;
+    traderNickname?: string;
+    exchange: 'BINANCE' | 'OKX';
+    symbol: string;
+    positionSide: 'LONG' | 'SHORT';
+    runMode: 'SIMULATION' | 'LIVE';
+    leadEntryPrice: number;
+    livePrice: number;
+    leadPositionAmt: number;
+    qtyMode: 'NORMAL' | 'CUSTOM_USDT' | 'CUSTOM_QTY';
+    customValue?: number;
+    sizingMode?: 'FIXED_NOTIONAL' | 'PROPORTIONAL';
+    fixedMarginUsdt?: number;
+    sizeRatio?: number;
+    maxTotalCapitalUsdt?: number;
+  }): Promise<{ ok: boolean; message: string; slot?: VirtualPositionSlot; runMode: 'SIMULATION' | 'LIVE' }> {
+    const state = copySignalStore.getState();
+    const scout = state.scouts.find((s) => s.id === params.parentScoutId);
+    if (!scout) {
+      return { ok: false, message: '未找到对应的侦察兵配置，无法手动开仓', runMode: params.runMode };
+    }
+    if (String(params.symbol || '').startsWith('PRIVACY_')) {
+      return {
+        ok: false,
+        message: '带单员开启了隐私隐藏，未公开具体币种，暂不支持手动跟单开仓',
+        runMode: params.runMode,
+      };
+    }
+    if (!this.adapter) {
+      return { ok: false, message: '交易执行适配器尚未就绪，请稍后重试', runMode: params.runMode };
+    }
+
+    const effectiveRunMode: 'SIMULATION' | 'LIVE' =
+      params.runMode === 'LIVE' || state.globalConfig.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
+    const currentPrice =
+      this.adapter.getMarkPrice(params.symbol) || params.livePrice || params.leadEntryPrice;
+    if (!currentPrice || currentPrice <= 0) {
+      return {
+        ok: false,
+        message: `无法获取 ${params.symbol} 有效实时现价，已取消开仓`,
+        runMode: effectiveRunMode,
+      };
+    }
+
+    let rawTargetQty = 0;
+    let targetNotionalUsdt = 0;
+    if (params.qtyMode === 'CUSTOM_USDT') {
+      const usdtVal = Number(params.customValue || 0);
+      if (!Number.isFinite(usdtVal) || usdtVal < 5) {
+        return {
+          ok: false,
+          message: '自定义开仓金额需不低于 5 USDT',
+          runMode: effectiveRunMode,
+        };
+      }
+      targetNotionalUsdt = usdtVal;
+      rawTargetQty = usdtVal / currentPrice;
+    } else if (params.qtyMode === 'CUSTOM_QTY') {
+      const coinQty = Number(params.customValue || 0);
+      if (!Number.isFinite(coinQty) || coinQty <= 0) {
+        return {
+          ok: false,
+          message: '请输入有效的手动开仓币数量（大于 0）',
+          runMode: effectiveRunMode,
+        };
+      }
+      rawTargetQty = coinQty;
+      targetNotionalUsdt = coinQty * currentPrice;
+    } else {
+      const mode = params.sizingMode || scout.sizingMode || 'FIXED_NOTIONAL';
+      const maxCap = Math.max(10, Number(params.maxTotalCapitalUsdt || scout.maxNotionalUsdt || 500));
+      if (mode === 'PROPORTIONAL' && params.leadPositionAmt > 0) {
+        const ratio = Math.max(0.01, Number(params.sizeRatio || scout.sizeRatio || 1));
+        rawTargetQty = Math.abs(params.leadPositionAmt) * ratio;
+        targetNotionalUsdt = rawTargetQty * currentPrice;
+        if (targetNotionalUsdt > maxCap) {
+          targetNotionalUsdt = maxCap;
+          rawTargetQty = maxCap / currentPrice;
+        }
+        if (targetNotionalUsdt < 5) {
+          targetNotionalUsdt = Math.max(5, Number(params.fixedMarginUsdt || scout.notionalUsdt || 20));
+          rawTargetQty = targetNotionalUsdt / currentPrice;
+        }
+      } else {
+        targetNotionalUsdt = Math.max(5, Number(params.fixedMarginUsdt || scout.notionalUsdt || 20));
+        rawTargetQty = targetNotionalUsdt / currentPrice;
+      }
+    }
+
+    const explicitTargetExchange =
+      scout.targetExchange === 'BINANCE' || scout.targetExchange === 'OKX'
+        ? scout.targetExchange
+        : params.exchange;
+
+    const alignedQty = this.adapter.formatOrderQty(params.symbol, rawTargetQty, currentPrice);
+    const exactQty =
+      alignedQty > 0
+        ? alignedQty
+        : explicitTargetExchange === 'OKX'
+          ? Number(rawTargetQty.toFixed(6))
+          : 0;
+
+    if (exactQty <= 0) {
+      return {
+        ok: false,
+        message: `折算名义价值 ${targetNotionalUsdt.toFixed(2)}U 换算张数低于交易所最小步长/起投门槛`,
+        runMode: effectiveRunMode,
+      };
+    }
+
+    let finalQty = exactQty;
+    let finalPrice = currentPrice;
+    let resolvedSlotExchange: 'BINANCE' | 'OKX' | undefined = explicitTargetExchange;
+
+    if (effectiveRunMode === 'LIVE') {
+      try {
+        const res = await this.adapter.executeMainOpenOrder({
+          symbol: params.symbol,
+          side: params.positionSide,
+          qty: exactQty,
+          targetNotionalUsdt,
+          sourceTag: 'COPY_SIGNAL',
+          targetExchange: explicitTargetExchange,
+        });
+        finalQty = res.filledQty;
+        finalPrice = res.avgPrice;
+        if (res.targetExchange) {
+          resolvedSlotExchange = res.targetExchange;
+        }
+      } catch (openErr: any) {
+        const errText = openErr?.message || '主账号实盘下单失败或被风控拦截';
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId: params.traderId,
+          traderNickname: params.traderNickname,
+          symbol: params.symbol,
+          side: params.positionSide,
+          action: '手动补开实盘失败',
+          detail: errText,
+          level: 'ERROR',
+        });
+        return { ok: false, message: errText, runMode: effectiveRunMode };
+      }
+    }
+
+    const traderId = params.traderId || scout.leadTraderId || scout.leadPortfolioId || 'DEFAULT';
+    const traderNickname = params.traderNickname || scout.leadTraderName || traderId;
+    const isolationKey = buildScoutSymbolIsolationKey(
+      scout.id,
+      params.exchange,
+      traderId,
+      params.symbol
+    );
+    const lotId = generateCopyLotId('MAN');
+    const newSlot: VirtualPositionSlot = {
+      slotId: `SLOT_MAN_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      scoutId: scout.id,
+      scoutName: scout.name,
+      scoutRemark: normalizeScoutRemark(scout.remark),
+      traderId,
+      traderNickname,
+      exchange: params.exchange,
+      lotId,
+      isolationKey,
+      sourceOrderId: `MANUAL_PANORAMA_${Date.now()}`,
+      symbol: params.symbol,
+      positionSide: params.positionSide,
+      entryPrice: finalPrice,
+      exactQty: finalQty,
+      initialNotionalUsdt: finalQty * finalPrice,
+      controlOwner: 'SCOUT_CONTROL',
+      status: 'ACTIVE',
+      rescueAddCount: 0,
+      openedAt: Date.now(),
+      targetExchange: resolvedSlotExchange,
+      runMode: effectiveRunMode,
+      manualOpen: true,
+      followCloseOnManual: true,
+      manualQtyMode: params.qtyMode,
+    };
+
+    if (params.leadPositionAmt > 0) {
+      this.lastLeadQtyMap.set(newSlot.slotId, params.leadPositionAmt);
+    }
+    this.leadMissingStreak.delete(newSlot.slotId);
+    copySignalStore.addSlot(newSlot);
+
+    copySignalStore.appendLog({
+      scoutId: scout.id,
+      scoutName: scout.name,
+      scoutRemark: normalizeScoutRemark(scout.remark),
+      traderId,
+      traderNickname,
+      lotId,
+      isolationKey,
+      symbol: params.symbol,
+      side: params.positionSide,
+      action: effectiveRunMode === 'LIVE' ? '3区手动补开实盘成功' : '3区手动补开模拟成功',
+      detail: `[${traderNickname} · ${lotId}] 均价 ${finalPrice}，开仓张数 ${finalQty}（约 ${(
+        finalQty * finalPrice
+      ).toFixed(1)}U），后续默认自动跟随带单员减仓/平仓并保留防爆仓风控`,
+      level: 'SUCCESS',
+    });
+
+    return {
+      ok: true,
+      message: `${effectiveRunMode === 'LIVE' ? '实盘' : '模拟'}手动开仓成功：${params.symbol} ${
+        params.positionSide === 'LONG' ? '做多' : '做空'
+      } ${finalQty}（约 ${(finalQty * finalPrice).toFixed(2)}U），已开启自动随带单平仓`,
+      slot: newSlot,
+      runMode: effectiveRunMode,
+    };
+  }
+
+  /**
+   * 对账 3 区手动开仓（及启用随带单平仓）的槽位：
+   * 仅当对应带单任务健康在线且 baselineInitialized=true 时，检测带单员减仓/清仓并自动同步平仓
+   */
+  public async syncLeadCloseWatchers(
+    tasks: BackendMonitorTaskLike[],
+    wsPositions: WsLivePositionRecord[]
+  ): Promise<void> {
+    if (!this.adapter) return;
+    const state = copySignalStore.getState();
+    const manualSlots = state.slots.filter(
+      (sl) => sl.status === 'ACTIVE' && sl.manualOpen && sl.followCloseOnManual !== false
+    );
+    if (manualSlots.length === 0) return;
+
+    for (const slot of manualSlots) {
+      if (this.closingSlotsInFlight.has(slot.slotId)) continue;
+      const parentScoutId = parseScoutTargetKey(slot.scoutId).parentScoutId;
+      const scout = state.scouts.find((sc) => sc.id === parentScoutId);
+      if (!scout || !scout.enabled) continue;
+
+      const matchedTask = tasks.find((t) => {
+        const tParent = t.parentScoutId || parseScoutTargetKey(t.scoutId).parentScoutId;
+        if (tParent !== parentScoutId) return false;
+        if (slot.traderId && slot.traderId !== 'DEFAULT') {
+          const tTrader = t.leadPortfolioId || parseScoutTargetKey(t.scoutId).targetTraderId;
+          if (tTrader && tTrader !== slot.traderId) return false;
+        }
+        return true;
+      });
+
+      const wsMatch = wsPositions.find((wp) => {
+        if (wp.accountRole !== 'SCOUT') return false;
+        const wParent = wp.parentScoutId || parseScoutTargetKey(wp.scoutId || '').parentScoutId;
+        if (wParent !== parentScoutId) return false;
+        if (wp.symbol !== slot.symbol || wp.positionSide !== slot.positionSide) return false;
+        if (slot.traderId && slot.traderId !== 'DEFAULT' && wp.traderId && wp.traderId !== slot.traderId) {
+          return false;
+        }
+        return true;
+      });
+
+      const taskHealthy = Boolean(
+        matchedTask &&
+          matchedTask.status === 'RUNNING' &&
+          matchedTask.baselineInitialized &&
+          !String(matchedTask.lastError || '').includes('429')
+      );
+
+      const taskMatch = matchedTask?.detectedPositions?.find(
+        (p) => p.symbol === slot.symbol && p.positionSide === slot.positionSide && p.positionAmt > 0
+      );
+
+      const liveLeadPos =
+        wsMatch && wsMatch.positionAmt > 0
+          ? {
+              positionAmt: wsMatch.positionAmt,
+              markPrice: wsMatch.markPrice || wsMatch.entryPrice,
+            }
+          : taskMatch
+            ? {
+                positionAmt: taskMatch.positionAmt,
+                markPrice: taskMatch.markPrice || taskMatch.entryPrice,
+              }
+            : null;
+
+      if (liveLeadPos) {
+        this.leadMissingStreak.delete(slot.slotId);
+        const prevQty = this.lastLeadQtyMap.get(slot.slotId) || 0;
+        if (prevQty > 0 && liveLeadPos.positionAmt < prevQty * 0.95) {
+          const fraction = Math.min(1, Math.max(0, (prevQty - liveLeadPos.positionAmt) / prevQty));
+          this.lastLeadQtyMap.set(slot.slotId, liveLeadPos.positionAmt);
+          const syntheticTarget = slot.traderId
+            ? {
+                targetId: `TRG_${slot.traderId}`,
+                traderId: slot.traderId,
+                nickname: slot.traderNickname || slot.traderId,
+                exchange: slot.exchange || normalizeScoutSourceExchange(scout.lockedExchange || scout.exchange),
+                connectionMode: 'HIDDEN_API' as const,
+                isPositionPublic: true,
+                status: 'ACTIVE' as const,
+                addedAt: slot.openedAt,
+              }
+            : undefined;
+          await this.onScoutReduceSignal(
+            slot.scoutId,
+            slot.symbol,
+            slot.positionSide,
+            fraction,
+            this.adapter.getMarkPrice(slot.symbol) || liveLeadPos.markPrice || slot.entryPrice,
+            syntheticTarget
+          );
+        } else if (liveLeadPos.positionAmt > 0) {
+          this.lastLeadQtyMap.set(slot.slotId, liveLeadPos.positionAmt);
+        }
+        continue;
+      }
+
+      if (!taskHealthy) {
+        continue;
+      }
+
+      const nextStreak = (this.leadMissingStreak.get(slot.slotId) || 0) + 1;
+      this.leadMissingStreak.set(slot.slotId, nextStreak);
+      if (nextStreak >= 2) {
+        this.leadMissingStreak.delete(slot.slotId);
+        this.lastLeadQtyMap.delete(slot.slotId);
+        const syntheticTarget = slot.traderId
+          ? {
+              targetId: `TRG_${slot.traderId}`,
+              traderId: slot.traderId,
+              nickname: slot.traderNickname || slot.traderId,
+              exchange: slot.exchange || normalizeScoutSourceExchange(scout.lockedExchange || scout.exchange),
+              connectionMode: 'HIDDEN_API' as const,
+              isPositionPublic: true,
+              status: 'ACTIVE' as const,
+              addedAt: slot.openedAt,
+            }
+          : undefined;
+        await this.onScoutCloseSignal(
+          slot.scoutId,
+          slot.symbol,
+          slot.positionSide,
+          this.adapter.getMarkPrice(slot.symbol) || slot.entryPrice,
+          syntheticTarget
+        );
+      }
+    }
+  }
+
+  /**
+   * 侦察兵触发【平仓】信号处理链路（同币种按带单员+lotId精准平仓，绝不误平同币种其他带单员）
    */
   private async onScoutCloseSignal(
     scoutId: string,
     symbol: string,
     side: 'LONG' | 'SHORT',
-    scoutClosePrice: number
+    scoutClosePrice: number,
+    target?: FollowTargetConfig
   ): Promise<void> {
     const state = copySignalStore.getState();
     const scout = state.scouts.find((s) => s.id === scoutId);
     if (!scout || !this.adapter) return;
+    const traderId = target?.traderId;
+    const sameSymbolMode = getEffectiveSameSymbolMode(scout.sameSymbolMultiTraderMode);
+    if (sameSymbolMode === 'FIRST_ONLY' && traderId) {
+      const otherTraderActive = state.slots.find(
+        (sl) =>
+          sl.scoutId === scoutId &&
+          sl.symbol === symbol &&
+          sl.status === 'ACTIVE' &&
+          (sl.traderId || 'DEFAULT') !== traderId
+      );
+      if (otherTraderActive) {
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId,
+          traderNickname: target?.nickname || traderId,
+          isolationKey: otherTraderActive.isolationKey,
+          symbol,
+          side,
+          action: '同币仅开首位拦截',
+          detail: `${symbol} 由首位带单员「${
+            otherTraderActive.traderNickname || otherTraderActive.traderId || '首位'
+          }」持有，忽略「${target?.nickname || traderId}」平仓信号`,
+          level: 'INFO',
+        });
+        return;
+      }
+    }
 
-    // 仅查找归属于【当前侦察兵】的同币种同向活跃槽位，绝不碰其他侦察兵的同币种持仓
-    const targetSlots = state.slots.filter(
+    // 仅查找归属于【当前侦察兵 + 触发平仓的带单员】的活跃槽位，绝不碰同币种其他带单员持仓
+    const sameScoutSymbolSlots = state.slots.filter(
       (sl) =>
         sl.scoutId === scoutId &&
         sl.symbol === symbol &&
         sl.positionSide === side &&
         sl.status === 'ACTIVE'
+    );
+    const targetSlots = sameScoutSymbolSlots.filter((sl) =>
+      !traderId
+        ? true
+        : sl.traderId === traderId ||
+          ((!sl.traderId || sl.traderId === 'DEFAULT' || traderId === 'DEFAULT') &&
+            sameScoutSymbolSlots.length === 1)
     );
 
     if (targetSlots.length === 0) return;
@@ -664,17 +1447,163 @@ class CopySignalEngine {
       // 核心保护：一旦进入防爆仓单向接管，彻底屏蔽带单员后续割肉平仓信号
       if (slot.controlOwner === 'RESCUE_TAKEOVER') {
         copySignalStore.appendLog({
+          scoutId: scout.id,
           scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId: slot.traderId,
+          traderNickname: slot.traderNickname,
+          lotId: slot.lotId,
+          isolationKey: slot.isolationKey,
           symbol,
           side,
           action: '已拦截带单员平仓',
-          detail: '该槽位已单向移交防爆仓接管，忽略带单员割肉信号，防止破坏补仓均价',
+          detail: `子仓位 ${slot.lotId || slot.slotId} 已单向移交防爆仓接管，忽略带单员割肉信号`,
           level: 'WARN',
         });
         continue;
       }
 
-      await this.closeSingleSlot(slot, 'CLOSED_BY_SCOUT', `跟随带单员平仓(参考价 ${scoutClosePrice})`);
+      await this.closeSingleSlot(
+        slot,
+        'CLOSED_BY_SCOUT',
+        `跟随带单员「${slot.traderNickname || target?.nickname || '带单员'}」独立平仓(参考价 ${scoutClosePrice})`
+      );
+    }
+  }
+
+  /**
+   * 侦察兵触发【部分减仓】信号处理链路（按比例仅减持归属该带单员的独立子仓位）
+   */
+  private async onScoutReduceSignal(
+    scoutId: string,
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    reduceFraction: number,
+    scoutClosePrice: number,
+    target?: FollowTargetConfig
+  ): Promise<void> {
+    const state = copySignalStore.getState();
+    const scout = state.scouts.find((s) => s.id === scoutId);
+    if (!scout || !this.adapter || reduceFraction <= 0) return;
+    if (reduceFraction >= 0.999) {
+      await this.onScoutCloseSignal(scoutId, symbol, side, scoutClosePrice, target);
+      return;
+    }
+
+    const traderId = target?.traderId;
+    const sameSymbolMode = getEffectiveSameSymbolMode(scout.sameSymbolMultiTraderMode);
+    if (sameSymbolMode === 'FIRST_ONLY' && traderId) {
+      const otherTraderActive = state.slots.find(
+        (sl) =>
+          sl.scoutId === scoutId &&
+          sl.symbol === symbol &&
+          sl.status === 'ACTIVE' &&
+          (sl.traderId || 'DEFAULT') !== traderId
+      );
+      if (otherTraderActive) return;
+    }
+
+    const sameScoutSymbolSlots = state.slots.filter(
+      (sl) =>
+        sl.scoutId === scoutId &&
+        sl.symbol === symbol &&
+        sl.positionSide === side &&
+        sl.status === 'ACTIVE'
+    );
+    const targetSlots = sameScoutSymbolSlots.filter((sl) =>
+      !traderId
+        ? true
+        : sl.traderId === traderId ||
+          ((!sl.traderId || sl.traderId === 'DEFAULT' || traderId === 'DEFAULT') &&
+            sameScoutSymbolSlots.length === 1)
+    );
+
+    const { globalConfig } = state;
+    for (const slot of targetSlots) {
+      if (slot.controlOwner === 'RESCUE_TAKEOVER') {
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId: slot.traderId,
+          traderNickname: slot.traderNickname,
+          lotId: slot.lotId,
+          isolationKey: slot.isolationKey,
+          symbol,
+          side,
+          action: '已拦截带单员减仓',
+          detail: `子仓位 ${slot.lotId || slot.slotId} 已单向移交防爆仓接管，忽略带单员减仓信号`,
+          level: 'WARN',
+        });
+        continue;
+      }
+
+      if (this.closingSlotsInFlight.has(slot.slotId)) continue;
+      this.closingSlotsInFlight.add(slot.slotId);
+      try {
+        const rawReduceQty = slot.exactQty * reduceFraction;
+        let actualReducedQty = rawReduceQty;
+        const resolvedCloseExchange =
+          slot.targetExchange ||
+          (scout.targetExchange === 'BINANCE' || scout.targetExchange === 'OKX'
+            ? scout.targetExchange
+            : undefined);
+        const slotIsLive = (slot.runMode || globalConfig.runMode) === 'LIVE';
+
+        if (slotIsLive) {
+          const actualMainQty = this.adapter.getMainAccountActualQty(
+            slot.symbol,
+            slot.positionSide,
+            resolvedCloseExchange
+          );
+          const safeReduceQty = this.adapter.formatOrderQty(
+            slot.symbol,
+            Math.min(rawReduceQty, actualMainQty),
+            scoutClosePrice || slot.entryPrice
+          );
+          if (safeReduceQty <= 0) continue;
+          await this.adapter.executeMainCloseOrder({
+            symbol: slot.symbol,
+            side: slot.positionSide,
+            qty: safeReduceQty,
+            targetExchange: resolvedCloseExchange,
+          });
+          actualReducedQty = safeReduceQty;
+        }
+
+        const nextQty = Math.max(0, Number((slot.exactQty - actualReducedQty).toFixed(6)));
+        if (nextQty <= 1e-6) {
+          copySignalStore.updateSlot(slot.slotId, {
+            exactQty: 0,
+            status: 'CLOSED_BY_SCOUT',
+            closedAt: Date.now(),
+            closeReason: `跟随带单员「${slot.traderNickname || target?.nickname || '带单员'}」分批减仓至清仓`,
+          });
+        } else {
+          copySignalStore.updateSlot(slot.slotId, {
+            exactQty: nextQty,
+          });
+        }
+
+        copySignalStore.appendLog({
+          scoutId: scout.id,
+          scoutName: scout.name,
+          scoutRemark: normalizeScoutRemark(scout.remark),
+          traderId: slot.traderId,
+          traderNickname: slot.traderNickname,
+          lotId: slot.lotId,
+          isolationKey: slot.isolationKey,
+          symbol: slot.symbol,
+          side: slot.positionSide,
+          action: '按比例同步减仓',
+          detail: `[${slot.traderNickname || '带单员'} · ${slot.lotId || slot.slotId}] 减仓 ${(
+            reduceFraction * 100
+          ).toFixed(1)}%，减量 ${actualReducedQty}，剩余 ${nextQty}`,
+          level: 'INFO',
+        });
+      } finally {
+        this.closingSlotsInFlight.delete(slot.slotId);
+      }
     }
   }
 
@@ -687,50 +1616,61 @@ class CopySignalEngine {
     reason: string
   ): Promise<void> {
     if (!this.adapter || slot.status !== 'ACTIVE') return;
-    const { globalConfig, scouts } = copySignalStore.getState();
-    const ownerScout = scouts.find((sc) => sc.id === slot.scoutId);
-    const resolvedCloseExchange =
-      slot.targetExchange ||
-      (ownerScout?.targetExchange === 'BINANCE' || ownerScout?.targetExchange === 'OKX'
-        ? ownerScout.targetExchange
-        : undefined);
+    if (this.closingSlotsInFlight.has(slot.slotId)) return;
+    this.closingSlotsInFlight.add(slot.slotId);
+    try {
+      const { globalConfig, scouts } = copySignalStore.getState();
+      const ownerScout = scouts.find((sc) => sc.id === slot.scoutId);
+      const resolvedCloseExchange =
+        slot.targetExchange ||
+        (ownerScout?.targetExchange === 'BINANCE' || ownerScout?.targetExchange === 'OKX'
+          ? ownerScout.targetExchange
+          : undefined);
+      const slotIsLive = (slot.runMode || globalConfig.runMode) === 'LIVE';
 
-    if (globalConfig.runMode === 'LIVE') {
-      const actualMainQty = this.adapter.getMainAccountActualQty(
-        slot.symbol,
-        slot.positionSide,
-        resolvedCloseExchange
-      );
-      const safeCloseQty = this.adapter.formatOrderQty(
-        slot.symbol,
-        Math.min(slot.exactQty, actualMainQty),
-        slot.entryPrice
-      );
+      if (slotIsLive) {
+        const actualMainQty = this.adapter.getMainAccountActualQty(
+          slot.symbol,
+          slot.positionSide,
+          resolvedCloseExchange
+        );
+        const safeCloseQty = this.adapter.formatOrderQty(
+          slot.symbol,
+          Math.min(slot.exactQty, actualMainQty),
+          slot.entryPrice
+        );
 
-      if (safeCloseQty > 0) {
-        await this.adapter.executeMainCloseOrder({
-          symbol: slot.symbol,
-          side: slot.positionSide,
-          qty: safeCloseQty,
-          targetExchange: resolvedCloseExchange,
-        });
+        if (safeCloseQty > 0) {
+          await this.adapter.executeMainCloseOrder({
+            symbol: slot.symbol,
+            side: slot.positionSide,
+            qty: safeCloseQty,
+            targetExchange: resolvedCloseExchange,
+          });
+        }
       }
+
+      copySignalStore.updateSlot(slot.slotId, {
+        status: closeStatus,
+        closedAt: Date.now(),
+        closeReason: reason,
+      });
+
+      copySignalStore.appendLog({
+        scoutId: ownerScout?.id || slot.scoutId,
+        scoutName: ownerScout?.name || slot.scoutName,
+        scoutRemark: ownerScout
+          ? normalizeScoutRemark(ownerScout.remark)
+          : normalizeScoutRemark(slot.scoutRemark),
+        symbol: slot.symbol,
+        side: slot.positionSide,
+        action: '独立槽位平仓完成',
+        detail: `${reason} | 精准平仓张数: ${slot.exactQty}`,
+        level: 'SUCCESS',
+      });
+    } finally {
+      this.closingSlotsInFlight.delete(slot.slotId);
     }
-
-    copySignalStore.updateSlot(slot.slotId, {
-      status: closeStatus,
-      closedAt: Date.now(),
-      closeReason: reason,
-    });
-
-    copySignalStore.appendLog({
-      scoutName: slot.scoutName,
-      symbol: slot.symbol,
-      side: slot.positionSide,
-      action: '独立槽位平仓完成',
-      detail: `${reason} | 精准平仓张数: ${slot.exactQty}`,
-      level: 'SUCCESS',
-    });
   }
 
   /**
@@ -740,10 +1680,15 @@ class CopySignalEngine {
    */
   private startRiskAndReconcileLoop(): void {
     if (this.monitorTimer) window.clearInterval(this.monitorTimer);
-    this.monitorTimer = window.setInterval(async () => {
-      if (!this.adapter) return;
-      const state = copySignalStore.getState();
-      const { globalConfig, slots, scouts } = state;
+    this.monitorTimer = window.setInterval(() => {
+      void this.runRiskAndReconcileOnce();
+    }, 10_000);
+  }
+
+  private async runRiskAndReconcileOnce(): Promise<void> {
+    if (!this.adapter) return;
+    const state = copySignalStore.getState();
+    const { globalConfig, slots, scouts } = state;
 
       const activeSlots = slots.filter((s) => s.status === 'ACTIVE');
       if (activeSlots.length === 0) return;
@@ -756,8 +1701,9 @@ class CopySignalEngine {
       );
 
       for (const slot of activeSlots) {
+        const slotIsLive = (slot.runMode || globalConfig.runMode) === 'LIVE';
         // 1. 实盘模式下外部手动平仓自动核销
-        if (globalConfig.runMode === 'LIVE') {
+        if (slotIsLive) {
           const actualQty = this.adapter.getMainAccountActualQty(
             slot.symbol,
             slot.positionSide,
@@ -776,7 +1722,7 @@ class CopySignalEngine {
         // 2. 非对称风控：检查是否触及亏损移交防爆仓线
         const scout = scouts.find((sc) => sc.id === slot.scoutId);
         if (!scout || slot.controlOwner !== 'SCOUT_CONTROL') continue;
-        if (scout.exitStrategy !== 'ASYMMETRIC_RESCUE') continue;
+        if (scout.exitStrategy !== 'ASYMMETRIC_RESCUE' && !slot.manualOpen) continue;
 
         const currentPrice = this.adapter.getMarkPrice(slot.symbol);
         if (!currentPrice || slot.entryPrice <= 0) continue;
@@ -804,7 +1750,9 @@ class CopySignalEngine {
               controlOwner: 'RESCUE_TAKEOVER',
             });
             copySignalStore.appendLog({
-              scoutName: slot.scoutName,
+              scoutId: scout.id,
+              scoutName: scout.name,
+              scoutRemark: normalizeScoutRemark(scout.remark),
               symbol: slot.symbol,
               side: slot.positionSide,
               action: '单向移交防爆仓接管',
@@ -821,11 +1769,13 @@ class CopySignalEngine {
           }
         }
       }
-    }, 10_000);
-  }
+    }
 
-  // --- 服务端签名代理接口调用（支持币安API / 欧易OKX统一账户 / 币安公域带单员直读） ---
-  private async fetchCopyWalletPositionsViaProxy(scout: ScoutAccountConfig): Promise<{
+  // --- 服务端签名代理接口调用（支持币安API / 欧易OKX统一账户 / 币安或欧易公域带单员直读） ---
+  private async fetchCopyWalletPositionsViaProxy(
+    scout: ScoutAccountConfig,
+    target?: FollowTargetConfig
+  ): Promise<{
     dualSidePosition: boolean;
     userStatus: any;
     positions: CopyWalletPosition[];
@@ -834,28 +1784,31 @@ class CopySignalEngine {
     leadInfo?: ScoutLeadInfo;
     warning?: string;
   }> {
-    const exchange = scout.exchange || 'BINANCE';
-    const isOkx = exchange === 'OKX';
-    const isBinanceLead = exchange === 'BINANCE_LEAD';
-    const endpoint = isOkx
+    const resolvedExchange = target?.exchange || normalizeScoutSourceExchange(scout.lockedExchange || scout.exchange);
+    const isOkxSource = resolvedExchange === 'OKX';
+    const isPublicDirect =
+      target ? target.connectionMode === 'PUBLIC_DIRECT' : scout.exchange === 'BINANCE_LEAD';
+    const apiKey = (target?.apiKey || scout.apiKey || '').trim();
+    const apiSecret = (target?.apiSecret || scout.apiSecret || '').trim();
+    const passphrase = (target?.passphrase || scout.passphrase || '').trim();
+    const portfolioId = (target?.traderId || scout.leadPortfolioId || '').trim();
+
+    const isOkx = isOkxSource && !isPublicDirect;
+    const isBinanceLead = isPublicDirect && !isOkxSource;
+    const endpoint = isOkxSource && isPublicDirect
+      ? '/api/okx/lead-positions'
+      : isOkx
       ? '/api/okx/copy-positions'
       : isBinanceLead
       ? '/api/binance/lead-positions'
       : '/api/binance/copy-positions';
-    const payload = isOkx
-      ? {
-          apiKey: scout.apiKey.trim(),
-          apiSecret: scout.apiSecret.trim(),
-          passphrase: (scout.passphrase || '').trim(),
-        }
+    const payload = isOkxSource && isPublicDirect
+      ? { uniqueCode: portfolioId }
+      : isOkx
+      ? { apiKey, apiSecret, passphrase, ...(portfolioId ? { leadTraderId: portfolioId } : {}) }
       : isBinanceLead
-      ? {
-          portfolioId: (scout.leadPortfolioId || '').trim(),
-        }
-      : {
-          apiKey: scout.apiKey.trim(),
-          apiSecret: scout.apiSecret.trim(),
-        };
+      ? { portfolioId }
+      : { apiKey, apiSecret };
 
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -893,13 +1846,19 @@ class CopySignalEngine {
           .filter((item: any) => item && Math.abs(Number(item.positionAmt || 0)) > 0)
           .map((item: any) => ({
             symbol: String(item.symbol || '').toUpperCase(),
+            ...(typeof item.instId === 'string' && item.instId ? { instId: item.instId } : {}),
             positionSide: item.positionSide === 'SHORT' ? 'SHORT' : 'LONG',
             positionAmt: Math.abs(Number(item.positionAmt || 0)),
+            ...(Number(item.contracts || 0) > 0 ? { contracts: Number(item.contracts) } : {}),
             entryPrice: Number(item.entryPrice || 0),
             markPrice: Number(item.markPrice || item.entryPrice || 0),
             unRealizedProfit: Number(item.unRealizedProfit || 0),
             updateTime: Number(item.updateTime || Date.now()),
             source: typeof item.source === 'string' ? item.source : undefined,
+            isPrivacyMasked: Boolean(item.isPrivacyMasked),
+            ...(typeof item.plaintextRestoredFrom === 'string' && item.plaintextRestoredFrom
+              ? { plaintextRestoredFrom: item.plaintextRestoredFrom }
+              : {}),
           }))
       : [];
 
@@ -910,6 +1869,15 @@ class CopySignalEngine {
             totalBalance: Number.isFinite(Number(rawBal.totalBalance)) ? Number(rawBal.totalBalance) : 0,
             availableMargin: Number.isFinite(Number(rawBal.availableMargin)) ? Number(rawBal.availableMargin) : 0,
             usedMargin: Number.isFinite(Number(rawBal.usedMargin)) ? Number(rawBal.usedMargin) : 0,
+            ...(Number.isFinite(Number(rawBal.fundingBalance))
+              ? { fundingBalance: Number(rawBal.fundingBalance) }
+              : {}),
+            ...(typeof (rawBal.balanceError || data.balanceError) === 'string'
+              ? { balanceError: String(rawBal.balanceError || data.balanceError) }
+              : {}),
+            ...(Number.isFinite(Number(rawBal.balanceUpdatedAt))
+              ? { balanceUpdatedAt: Number(rawBal.balanceUpdatedAt) }
+              : {}),
           }
         : null;
 

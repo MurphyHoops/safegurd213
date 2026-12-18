@@ -32,11 +32,17 @@ import {
   saveFavoriteTraders,
 } from './scout/scoutFavoritesStorage';
 import {
+  formatScoutDisplayLabel,
+  parseLeadInviteInput,
+} from '../src/copySignal/copySignalTypes';
+import { OkxWhitelistIpAlert } from './scout/OkxWhitelistIpAlert';
+import {
   COMMERCIAL_RELAY_UPDATED_EVENT,
   CommercialRelayConfig,
   loadCommercialRelayConfig,
   normalizeCommercialRelayUrl,
 } from './scout/scoutInfraStorage';
+import { formatFetchErrorMessage, resilientFetch } from '../src/utils/apiFetch';
 
 export type RadarExchange = 'ALL' | 'OKX' | 'BINANCE';
 export type RadarPeriod = '7D' | '30D' | '90D' | '180D';
@@ -78,10 +84,14 @@ export interface StandardizedLeadTrader {
   leadTraderEquity?: number | null;
   aiTags?: string[];
   aiSummary?: string;
+  isPrivate?: boolean;
+  inviteCode?: string;
+  privateDetectReason?: string;
 }
 
 export interface StandardizedLeadPosition {
   symbol: string;
+  instId?: string;
   side: 'LONG' | 'SHORT';
   leverage: number;
   entryPrice: number | null;
@@ -89,7 +99,12 @@ export interface StandardizedLeadPosition {
   unrealizedPnl: number;
   roePercent: number;
   marginOrSize: number;
+  positionAmt?: number;
+  contracts?: number;
   openTime: number | null;
+  source?: string;
+  isPrivacyMasked?: boolean;
+  plaintextRestoredFrom?: string;
 }
 
 const formatPrice = (val: number | null): string => {
@@ -101,18 +116,34 @@ const formatPrice = (val: number | null): string => {
 
 export interface SyncedScoutPositionItem {
   symbol: string;
+  instId?: string;
   positionSide: 'LONG' | 'SHORT';
   positionAmt: number;
+  contracts?: number;
   entryPrice: number;
   markPrice: number;
   unRealizedProfit: number;
+  leverage?: number;
+  marginUsdt?: number;
+  notionalUsdt?: number;
+  openTime?: number;
   updateTime: number;
+  source?: string;
+  isPrivacyMasked?: boolean;
+  plaintextRestoredFrom?: string;
 }
 
 export interface TraderLivePositionsDrawerProps {
+  scoutId?: string;
   exchange: 'OKX' | 'BINANCE';
   traderId: string;
   isPositionPublic: boolean;
+  connectionMode?: 'PUBLIC_DIRECT' | 'HIDDEN_API';
+  hiddenApiCredentials?: {
+    apiKey?: string;
+    apiSecret?: string;
+    passphrase?: string;
+  };
   buttonSize?: 'sm' | 'xs';
   defaultExpanded?: boolean;
   autoLoad?: boolean;
@@ -123,8 +154,55 @@ export interface TraderLivePositionsDrawerProps {
     cooldownRemainingMs?: number;
     status?: string;
     lastSuccessAt?: number;
+    lastProbeAt?: number;
+    channelLabel?: string;
+    okxProbeTrace?: string[];
+    balanceSummary?: {
+      totalBalance: number;
+      availableMargin: number;
+      usedMargin: number;
+      fundingBalance?: number;
+      balanceError?: string;
+    } | null;
+    lastError?: string;
+    channelErrorDetail?: string;
     positions: SyncedScoutPositionItem[];
   } | null;
+  onOkxProbeSuccess?: (result: {
+    accountBalance?: {
+      totalBalance: number;
+      availableMargin: number;
+      usedMargin: number;
+      fundingBalance?: number;
+      balanceError?: string;
+      balanceUpdatedAt?: number;
+    } | null;
+    detectedPositions: Array<{
+      symbol: string;
+      instId?: string;
+      positionSide: 'LONG' | 'SHORT';
+      positionAmt: number;
+      contracts?: number;
+      entryPrice: number;
+      markPrice: number;
+      unRealizedProfit: number;
+      leverage?: number;
+      marginMode?: 'CROSS' | 'ISOLATED';
+      marginUsdt?: number;
+      notionalUsdt?: number;
+      liquidationPrice?: number;
+      openTime?: number;
+      updateTime: number;
+      source?: string;
+      isPrivacyMasked?: boolean;
+      plaintextRestoredFrom?: string;
+    }>;
+    okxProbeTrace?: string[];
+    warning?: string;
+    balanceError?: string;
+    timestamp: number;
+    channelSource?: string;
+  }) => void;
 }
 
 // 仅在当前浏览会话内记住已绑定带单员面板的手动收起状态；换绑带单员或点击“展开持仓”后恢复常显
@@ -132,88 +210,413 @@ const sessionCollapsedDrawerMap = new Map<string, boolean>();
 // 保留最近一次成功拉取的持仓快照，触发 90801003 限流冷却时继续展示上次持仓，绝不直接清空变成红框
 const sessionLastPositionsMap = new Map<
   string,
-  { positions: StandardizedLeadPosition[]; fetchedAt: number; warning?: string }
+  {
+    positions: StandardizedLeadPosition[];
+    fetchedAt: number;
+    warning?: string;
+    okxProbeTrace?: string[];
+    channelSource?: string;
+    balanceSummary?: {
+      totalBalance: number;
+      availableMargin: number;
+      usedMargin: number;
+      fundingBalance?: number;
+      balanceError?: string;
+    } | null;
+  }
 >();
 
 export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps> = ({
   exchange,
   traderId,
   isPositionPublic,
+  connectionMode = 'PUBLIC_DIRECT',
+  hiddenApiCredentials,
   buttonSize = 'xs',
   defaultExpanded = false,
   autoLoad = false,
   persistKey,
   syncedSnapshot = null,
+  onOkxProbeSuccess,
 }) => {
   const cleanTraderId = String(traderId || '').trim();
-  const sessionKey = persistKey || `${exchange}:${cleanTraderId}`;
-  const traderCacheKey = `${exchange}:${cleanTraderId}`;
+  const isHiddenMode = connectionMode === 'HIDDEN_API';
+  const canReadPositions = isPositionPublic || isHiddenMode;
+  const sessionKey = persistKey || `${exchange}:${connectionMode}:${cleanTraderId}`;
+  const traderCacheKey = `${exchange}:${connectionMode}:${cleanTraderId || 'SUB_API'}`;
 
   const computeInitialExpanded = useCallback(() => {
     if (!defaultExpanded) return false;
     return sessionCollapsedDrawerMap.get(sessionKey) !== true;
   }, [defaultExpanded, sessionKey]);
 
+  const initialHasLiveSync = Boolean(
+    canReadPositions &&
+      syncedSnapshot &&
+      (syncedSnapshot.isRunning || syncedSnapshot.isRateLimitedCooldown)
+  );
+  const initialCacheEntry = initialHasLiveSync ? undefined : sessionLastPositionsMap.get(traderCacheKey);
+  const initialCacheUsable = Boolean(initialCacheEntry && initialCacheEntry.positions.length > 0);
+
   const [expanded, setExpanded] = useState<boolean>(() => computeInitialExpanded());
   const [loading, setLoading] = useState(false);
   const [positions, setPositions] = useState<StandardizedLeadPosition[]>(
-    () => sessionLastPositionsMap.get(traderCacheKey)?.positions ?? []
+    () => (initialCacheUsable ? initialCacheEntry!.positions : [])
   );
   const [lastPositions, setLastPositions] = useState<StandardizedLeadPosition[] | null>(
-    () => sessionLastPositionsMap.get(traderCacheKey)?.positions ?? null
+    () => (initialCacheUsable ? initialCacheEntry!.positions : null)
   );
   const [posStatus, setPosStatus] = useState<'ok' | 'hidden' | 'error' | null>(() =>
-    sessionLastPositionsMap.has(traderCacheKey) ? 'ok' : null
+    initialCacheUsable ? 'ok' : null
   );
   const [warning, setWarning] = useState<string | null>(
-    () => sessionLastPositionsMap.get(traderCacheKey)?.warning ?? null
+    () => (initialCacheUsable ? initialCacheEntry?.warning ?? null : null)
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rateLimitCooldownUntil, setRateLimitCooldownUntil] = useState<number | null>(null);
   const [cooldownSecondsLeft, setCooldownSecondsLeft] = useState<number>(0);
   const [fromCache, setFromCache] = useState(false);
-  const [hasLoaded, setHasLoaded] = useState<boolean>(() =>
-    sessionLastPositionsMap.has(traderCacheKey)
-  );
+  const [hasLoaded, setHasLoaded] = useState<boolean>(() => initialCacheUsable);
   const [manualOverrideSynced, setManualOverrideSynced] = useState(false);
+  const [lastProbeAt, setLastProbeAt] = useState<number | null>(
+    () => (initialCacheUsable ? initialCacheEntry!.fetchedAt : null)
+  );
+  const [lastAttemptAt, setLastAttemptAt] = useState<number | null>(null);
+  const [probeChannelSource, setProbeChannelSource] = useState<string>(
+    () => (initialCacheUsable ? initialCacheEntry?.channelSource || 'REST' : 'REST')
+  );
+  const [probeTrace, setProbeTrace] = useState<string[]>(
+    () => (initialCacheUsable ? initialCacheEntry?.okxProbeTrace || [] : [])
+  );
+  const [probeBalanceSummary, setProbeBalanceSummary] = useState<{
+    totalBalance: number;
+    availableMargin: number;
+    usedMargin: number;
+    fundingBalance?: number;
+    balanceError?: string;
+  } | null>(() => (initialCacheUsable ? initialCacheEntry?.balanceSummary ?? null : null));
 
   const autoLoadedKeyRef = useRef<string | null>(null);
   const autoCooldownRefreshRef = useRef<number | null>(null);
+  const probeRequestSeqRef = useRef<number>(0);
+  const manualOverrideAtRef = useRef<number>(0);
   const lastPositionsRef = useRef<StandardizedLeadPosition[] | null>(lastPositions);
   lastPositionsRef.current = lastPositions;
+  const onOkxProbeSuccessRef = useRef(onOkxProbeSuccess);
+  onOkxProbeSuccessRef.current = onOkxProbeSuccess;
 
   useEffect(() => {
-    const cachedSnap = sessionLastPositionsMap.get(traderCacheKey);
+    const liveSyncActive = Boolean(
+      canReadPositions &&
+        syncedSnapshot &&
+        (syncedSnapshot.isRunning || syncedSnapshot.isRateLimitedCooldown)
+    );
+    const cachedSnap = liveSyncActive ? undefined : sessionLastPositionsMap.get(traderCacheKey);
+    const cacheUsable = Boolean(cachedSnap && cachedSnap.positions.length > 0);
     setExpanded(computeInitialExpanded());
     setLoading(false);
-    setPositions(cachedSnap ? cachedSnap.positions : []);
-    setLastPositions(cachedSnap ? cachedSnap.positions : null);
-    setPosStatus(cachedSnap ? 'ok' : null);
-    setWarning(cachedSnap?.warning ?? null);
+    setPositions(cacheUsable ? cachedSnap!.positions : []);
+    setLastPositions(cacheUsable ? cachedSnap!.positions : null);
+    setPosStatus(cacheUsable ? 'ok' : null);
+    setWarning(cacheUsable ? cachedSnap?.warning ?? null : null);
     setErrorMsg(null);
     setRateLimitCooldownUntil(null);
     setCooldownSecondsLeft(0);
-    setFromCache(Boolean(cachedSnap));
-    setHasLoaded(Boolean(cachedSnap));
+    setFromCache(cacheUsable);
+    setHasLoaded(cacheUsable);
     setManualOverrideSynced(false);
+    manualOverrideAtRef.current = 0;
+    setLastProbeAt(cacheUsable ? cachedSnap!.fetchedAt : null);
+    setLastAttemptAt(null);
+    setProbeChannelSource(cacheUsable ? cachedSnap?.channelSource || 'REST' : 'REST');
+    setProbeTrace(cacheUsable ? cachedSnap?.okxProbeTrace || [] : []);
+    setProbeBalanceSummary(cacheUsable ? cachedSnap?.balanceSummary ?? null : null);
     autoLoadedKeyRef.current = null;
     autoCooldownRefreshRef.current = null;
-  }, [exchange, cleanTraderId, traderCacheKey, isPositionPublic, sessionKey, computeInitialExpanded]);
+  }, [exchange, cleanTraderId, traderCacheKey, isPositionPublic, isHiddenMode, sessionKey, computeInitialExpanded]);
 
   const fetchPositions = useCallback(
     async (forceRefresh = false) => {
-      if (!isPositionPublic || !cleanTraderId) return;
+      if (!canReadPositions) return;
+      if (!isHiddenMode && !cleanTraderId) return;
+      const reqSeq = ++probeRequestSeqRef.current;
+      const attemptStartedAt = Date.now();
       if (forceRefresh) {
-        setManualOverrideSynced(true);
+        manualOverrideAtRef.current = attemptStartedAt;
       }
+      setLastAttemptAt(attemptStartedAt);
       setLoading(true);
       setErrorMsg(null);
       try {
+        if (isHiddenMode) {
+          const apiKey = String(hiddenApiCredentials?.apiKey || '').trim();
+          const apiSecret = String(hiddenApiCredentials?.apiSecret || '').trim();
+          const passphrase = String(hiddenApiCredentials?.passphrase || '').trim();
+          if (!apiKey || !apiSecret || (exchange === 'OKX' && !passphrase)) {
+            if (reqSeq !== probeRequestSeqRef.current) return;
+            setPosStatus('error');
+            setPositions([]);
+            setErrorMsg(
+              `尚未配置完整的「${exchange === 'OKX' ? '欧易' : '币安'}」只读小号 API 密钥，请先前往 ① 账户与基建补全`
+            );
+            setHasLoaded(true);
+            return;
+          }
+
+          const endpoint =
+            exchange === 'OKX' ? '/api/okx/copy-positions' : '/api/binance/copy-positions';
+          const payload =
+            exchange === 'OKX'
+              ? { apiKey, apiSecret, passphrase, ...(cleanTraderId ? { leadTraderId: cleanTraderId } : {}) }
+              : { apiKey, apiSecret };
+          const resp = await resilientFetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            timeoutMs: 22000,
+            retries: 2,
+          });
+          if (reqSeq !== probeRequestSeqRef.current) return;
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || !data?.success) {
+            if (forceRefresh) setManualOverrideSynced(true);
+            setPosStatus('error');
+            setPositions([]);
+            setWarning(null);
+            if (Array.isArray(data?.okxProbeTrace) && data.okxProbeTrace.length > 0) {
+              setProbeTrace(data.okxProbeTrace.map(String));
+            }
+            setErrorMsg(data?.error || `小号只读接口请求失败 (HTTP ${resp.status})`);
+            setHasLoaded(true);
+            return;
+          }
+
+          const rawRows: any[] = Array.isArray(data.positions) ? data.positions : [];
+          let mapped: StandardizedLeadPosition[] = rawRows.map((p: any) => {
+            const symStr = String(p.symbol || '');
+            const isMasked = Boolean(p.isPrivacyMasked || symStr.startsWith('PRIVACY_'));
+            const entry = Number(p.entryPrice || 0);
+            const mark = Number(p.markPrice || entry || 0);
+            const amt = Number(p.positionAmt || 0);
+            const notional =
+              Number(p.notionalUsdt || 0) > 0
+                ? Number(p.notionalUsdt)
+                : !isMasked && amt > 0 && (mark || entry) > 0
+                  ? amt * (mark || entry)
+                  : 0;
+            const marginOrSize =
+              Number(p.marginUsdt || 0) > 0
+                ? Number(p.marginUsdt)
+                : notional > 0
+                  ? Math.round(notional * 10) / 10
+                  : 0;
+            const pnl = Number(p.unRealizedProfit || 0);
+            const lever = Number(p.leverage || 0);
+            const rawSide = String(p.positionSide || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+            // 严格遵守真实价差百分比铁律（不乘杠杆倍数）
+            const rawPricePct =
+              !isMasked && entry > 0 && mark > 0
+                ? rawSide === 'LONG'
+                  ? ((mark - entry) / entry) * 100
+                  : ((entry - mark) / entry) * 100
+                : notional > 0
+                  ? (pnl / notional) * 100
+                  : 0;
+            return {
+              symbol: symStr,
+              ...(typeof p.instId === 'string' && p.instId ? { instId: p.instId } : {}),
+              side: rawSide,
+              leverage: lever,
+              entryPrice: entry > 0 ? entry : null,
+              markPrice: mark > 0 ? mark : null,
+              unrealizedPnl: pnl,
+              roePercent: Number.isFinite(rawPricePct) ? rawPricePct : 0,
+              marginOrSize,
+              ...(amt > 0 ? { positionAmt: amt } : {}),
+              ...(Number(p.contracts || 0) > 0 ? { contracts: Number(p.contracts) } : {}),
+              openTime: Number(p.openTime || p.updateTime || 0) || null,
+              ...(typeof p.source === 'string' && p.source ? { source: p.source } : {}),
+              ...(isMasked ? { isPrivacyMasked: true } : {}),
+              ...(typeof p.plaintextRestoredFrom === 'string' && p.plaintextRestoredFrom
+                ? { plaintextRestoredFrom: p.plaintextRestoredFrom }
+                : {}),
+            };
+          });
+
+          const traceList: string[] = Array.isArray(data.okxProbeTrace)
+            ? data.okxProbeTrace.map(String)
+            : [];
+          const respTimestamp = Number(data.timestamp || Date.now());
+          const channelSrc = String(data.channelSource || 'REST');
+          const parsedBalanceSummary =
+            data.accountBalance && typeof data.accountBalance === 'object'
+              ? {
+                  totalBalance: Number(data.accountBalance.totalBalance || 0),
+                  availableMargin: Number(data.accountBalance.availableMargin || 0),
+                  usedMargin: Number(data.accountBalance.usedMargin || 0),
+                  ...(Number.isFinite(Number(data.accountBalance.fundingBalance))
+                    ? { fundingBalance: Number(data.accountBalance.fundingBalance) }
+                    : {}),
+                  ...(typeof (data.accountBalance.balanceError || data.balanceError) === 'string'
+                    ? { balanceError: String(data.accountBalance.balanceError || data.balanceError) }
+                    : {}),
+                }
+              : data.balanceError
+                ? {
+                    totalBalance: 0,
+                    availableMargin: 0,
+                    usedMargin: 0,
+                    balanceError: String(data.balanceError),
+                  }
+                : null;
+
+          let nextWarning: string | null =
+            typeof data.warning === 'string' && data.warning.trim()
+              ? data.warning.trim()
+              : Array.isArray(data.warnings) && data.warnings.length > 0
+                ? data.warnings.map(String).join('；')
+                : typeof data.balanceError === 'string' && data.balanceError.trim()
+                  ? data.balanceError.trim()
+                  : null;
+
+          if (mapped.length === 0 && exchange === 'BINANCE') {
+            const wallets: any[] = Array.isArray(data.walletBalances) ? data.walletBalances : [];
+            const copyWallet = wallets.find((w) => /copy/i.test(String(w?.walletName || '')));
+            const copyBal = copyWallet ? parseFloat(String(copyWallet.balance ?? '')) : NaN;
+            const copyBalNote =
+              Number.isFinite(copyBal) && copyBal > 0
+                ? `检测到币安跟单钱包 (Copy Trading) 余额 ${copyBal.toFixed(2)} USDT，`
+                : '';
+
+            if (cleanTraderId) {
+              const leadResp = await resilientFetch('/api/binance/lead-positions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ portfolioId: cleanTraderId }),
+                timeoutMs: 12000,
+                retries: 1,
+                skipHealthProbeOnFail: true,
+              }).catch(() => null);
+              if (reqSeq !== probeRequestSeqRef.current) return;
+              const leadJson = leadResp ? await leadResp.json().catch(() => null) : null;
+              const leadList: any[] = Array.isArray(leadJson?.positions) ? leadJson.positions : [];
+              if (leadResp?.ok && leadJson?.success && leadList.length > 0) {
+                mapped = leadList.map((p: any) => {
+                  const entry = Number(p.entryPrice || 0);
+                  const mark = Number(p.markPrice || entry || 0);
+                  const amt = Number(p.positionAmt || 0);
+                  const notional = amt > 0 && (mark || entry) > 0 ? amt * (mark || entry) : 0;
+                  return {
+                    symbol: String(p.symbol || ''),
+                    side: String(p.positionSide || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+                    leverage: Number(p.leverage || 0),
+                    entryPrice: entry > 0 ? entry : null,
+                    markPrice: mark > 0 ? mark : null,
+                    unrealizedPnl: Number(p.unRealizedProfit || 0),
+                    roePercent: 0,
+                    marginOrSize: notional > 0 ? Math.round(notional * 10) / 10 : 0,
+                    openTime: Number(p.updateTime || 0) || null,
+                  };
+                });
+                nextWarning = `${copyBalNote}小号普通合约无持仓，已通过带单通道直读展示 ${mapped.length} 个活跃持仓`;
+              } else {
+                const detailHidden = leadJson?.positionShow === false;
+                nextWarning = detailHidden
+                  ? `${copyBalNote}普通合约 (fapi) 持仓为 0；该带单员已关闭公开持仓 (positionShow=false)，且币安官方未向跟随者开放跟单子钱包持仓只读接口`
+                  : `${copyBalNote}普通合约 (fapi) 持仓为 0${
+                      leadJson?.error ? `（带单直读：${leadJson.error}）` : '，带单员公开通道当前暂无持仓'
+                    }；注意币安官方未向跟随者开放跟单子钱包持仓接口`;
+              }
+            } else if (copyBalNote) {
+              nextWarning = `${copyBalNote}普通合约 (fapi) 持仓为 0（币安官方不通过 fapi 返回跟单子钱包持仓）`;
+            }
+          }
+
+          if (mapped.length > 0) {
+            sessionLastPositionsMap.set(traderCacheKey, {
+              positions: mapped,
+              fetchedAt: respTimestamp,
+              warning: nextWarning || undefined,
+              okxProbeTrace: traceList,
+              channelSource: channelSrc,
+              balanceSummary: parsedBalanceSummary,
+            });
+          } else {
+            sessionLastPositionsMap.delete(traderCacheKey);
+          }
+
+          if (forceRefresh) setManualOverrideSynced(true);
+          setLastPositions(mapped);
+          setPosStatus('ok');
+          setPositions(mapped);
+          setWarning(nextWarning);
+          setProbeTrace(traceList);
+          setProbeChannelSource(channelSrc);
+          setProbeBalanceSummary(parsedBalanceSummary);
+          setLastProbeAt(respTimestamp);
+          setFromCache(false);
+          setHasLoaded(true);
+
+          onOkxProbeSuccessRef.current?.({
+            accountBalance: data.accountBalance
+              ? {
+                  totalBalance: Number(data.accountBalance.totalBalance || 0),
+                  availableMargin: Number(data.accountBalance.availableMargin || 0),
+                  usedMargin: Number(data.accountBalance.usedMargin || 0),
+                  ...(Number.isFinite(Number(data.accountBalance.fundingBalance))
+                    ? { fundingBalance: Number(data.accountBalance.fundingBalance) }
+                    : {}),
+                  ...(typeof (data.accountBalance.balanceError || data.balanceError) === 'string'
+                    ? { balanceError: String(data.accountBalance.balanceError || data.balanceError) }
+                    : {}),
+                  ...(Number.isFinite(Number(data.accountBalance.balanceUpdatedAt))
+                    ? { balanceUpdatedAt: Number(data.accountBalance.balanceUpdatedAt) }
+                    : {}),
+                }
+              : null,
+            detectedPositions: rawRows
+              .filter((item: any) => item && Math.abs(Number(item.positionAmt || 0)) > 0)
+              .map((item: any) => ({
+                symbol: String(item.symbol || '').toUpperCase(),
+                ...(typeof item.instId === 'string' && item.instId ? { instId: item.instId } : {}),
+                positionSide: item.positionSide === 'SHORT' ? 'SHORT' : 'LONG',
+                positionAmt: Math.abs(Number(item.positionAmt || 0)),
+                ...(Number(item.contracts || 0) > 0 ? { contracts: Number(item.contracts) } : {}),
+                entryPrice: Number(item.entryPrice || 0),
+                markPrice: Number(item.markPrice || item.entryPrice || 0),
+                unRealizedProfit: Number(item.unRealizedProfit || 0),
+                ...(Number(item.leverage || 0) > 0 ? { leverage: Number(item.leverage) } : {}),
+                ...(item.marginMode === 'ISOLATED' || item.marginMode === 'CROSS'
+                  ? { marginMode: item.marginMode }
+                  : {}),
+                ...(Number(item.marginUsdt || 0) > 0 ? { marginUsdt: Number(item.marginUsdt) } : {}),
+                ...(Number(item.notionalUsdt || 0) > 0 ? { notionalUsdt: Number(item.notionalUsdt) } : {}),
+                ...(Number(item.liquidationPrice || 0) > 0
+                  ? { liquidationPrice: Number(item.liquidationPrice) }
+                  : {}),
+                ...(Number(item.openTime || 0) > 0 ? { openTime: Number(item.openTime) } : {}),
+                updateTime: Number(item.updateTime || respTimestamp),
+                source: typeof item.source === 'string' ? item.source : undefined,
+                ...(item.isPrivacyMasked ? { isPrivacyMasked: true } : {}),
+                ...(typeof item.plaintextRestoredFrom === 'string' && item.plaintextRestoredFrom
+                  ? { plaintextRestoredFrom: item.plaintextRestoredFrom }
+                  : {}),
+              })),
+            okxProbeTrace: traceList,
+            warning: nextWarning || undefined,
+            balanceError: typeof data.balanceError === 'string' ? data.balanceError : undefined,
+            timestamp: respTimestamp,
+            channelSource: channelSrc,
+          });
+          return;
+        }
         const exPath = exchange === 'BINANCE' ? 'binance' : 'okx';
         const qs = forceRefresh ? '?forceRefresh=true' : '';
-        const resp = await fetch(
-          `/api/scout/traders/${exPath}/${encodeURIComponent(cleanTraderId)}/positions${qs}`
+        const resp = await resilientFetch(
+          `/api/scout/traders/${exPath}/${encodeURIComponent(cleanTraderId)}/positions${qs}`,
+          { timeoutMs: 15000, retries: 2 }
         );
+        if (reqSeq !== probeRequestSeqRef.current) return;
         const data = await resp.json().catch(() => null);
         if (!resp.ok || !data) {
           const fallbackMsg =
@@ -313,11 +716,16 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         const nextPositions: StandardizedLeadPosition[] = Array.isArray(data.positions)
           ? data.positions
           : [];
-        sessionLastPositionsMap.set(traderCacheKey, {
-          positions: nextPositions,
-          fetchedAt: Number(data.fetchedAt) || Date.now(),
-          warning: data.warning || undefined,
-        });
+        if (nextPositions.length > 0) {
+          sessionLastPositionsMap.set(traderCacheKey, {
+            positions: nextPositions,
+            fetchedAt: Number(data.fetchedAt) || Date.now(),
+            warning: data.warning || undefined,
+          });
+        } else {
+          sessionLastPositionsMap.delete(traderCacheKey);
+        }
+        if (forceRefresh) setManualOverrideSynced(true);
         setRateLimitCooldownUntil(null);
         setCooldownSecondsLeft(0);
         setLastPositions(nextPositions);
@@ -327,17 +735,17 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         setFromCache(Boolean(data.fromCache));
         setHasLoaded(true);
       } catch (err: any) {
-        const errText = err?.message
-          ? `接口请求失败：${err.message}`
-          : '接口请求失败，请稍后重试';
+        if (reqSeq !== probeRequestSeqRef.current) return;
+        const friendlyErr = formatFetchErrorMessage(err, '接口请求失败，请稍后重试');
+        const errText = friendlyErr.startsWith('接口请求失败')
+          ? friendlyErr
+          : `接口请求失败：${friendlyErr}`;
         const isRateLimit = /90801003|429|频率限制|冷却/i.test(errText);
         if (isRateLimit) {
           setRateLimitCooldownUntil(Date.now() + 30_000);
         }
-        const existingSnap =
-          lastPositionsRef.current ??
-          sessionLastPositionsMap.get(traderCacheKey)?.positions ??
-          null;
+        const cachedEntry = sessionLastPositionsMap.get(traderCacheKey);
+        const existingSnap = lastPositionsRef.current ?? cachedEntry?.positions ?? null;
         if (isRateLimit && existingSnap !== null) {
           setPositions(existingSnap);
           setLastPositions(existingSnap);
@@ -347,15 +755,27 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           setHasLoaded(true);
           return;
         }
+        if (forceRefresh) setManualOverrideSynced(true);
         setPosStatus('error');
         setPositions([]);
         setErrorMsg(errText);
         setHasLoaded(true);
       } finally {
-        setLoading(false);
+        if (reqSeq === probeRequestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [exchange, cleanTraderId, traderCacheKey, isPositionPublic]
+    [
+      exchange,
+      cleanTraderId,
+      traderCacheKey,
+      canReadPositions,
+      isHiddenMode,
+      hiddenApiCredentials?.apiKey,
+      hiddenApiCredentials?.apiSecret,
+      hiddenApiCredentials?.passphrase,
+    ]
   );
 
   // 冷却倒计时实时更新 + 冷却结束后自动刷新一次
@@ -402,69 +822,124 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   ]);
 
   const hasSyncedActive = Boolean(
-    isPositionPublic &&
+    canReadPositions &&
       syncedSnapshot &&
-      (syncedSnapshot.isRunning || syncedSnapshot.isRateLimitedCooldown)
+      (syncedSnapshot.isRunning ||
+        syncedSnapshot.isRateLimitedCooldown ||
+        (isHiddenMode &&
+          (syncedSnapshot.positions.length > 0 ||
+            syncedSnapshot.lastError ||
+            syncedSnapshot.channelErrorDetail)))
   );
 
-  const usingSyncedSnapshot = Boolean(
-    hasSyncedActive && !manualOverrideSynced && !hasLoaded
-  );
+  const usingSyncedSnapshot = Boolean(hasSyncedActive && !manualOverrideSynced);
 
   const syncedPositions: StandardizedLeadPosition[] = useMemo(() => {
     if (!hasSyncedActive || !syncedSnapshot) return [];
     return syncedSnapshot.positions.map((p) => {
+      const symStr = String(p.symbol || '');
+      const isMasked = Boolean(p.isPrivacyMasked || symStr.startsWith('PRIVACY_'));
       const refPrice = p.markPrice > 0 ? p.markPrice : p.entryPrice;
-      const notional = p.positionAmt > 0 && refPrice > 0 ? p.positionAmt * refPrice : 0;
+      const notional =
+        Number(p.notionalUsdt || 0) > 0
+          ? Number(p.notionalUsdt)
+          : !isMasked && p.positionAmt > 0 && refPrice > 0
+            ? p.positionAmt * refPrice
+            : 0;
+      const marginOrSize =
+        Number(p.marginUsdt || 0) > 0
+          ? Number(p.marginUsdt)
+          : notional > 0
+            ? Math.round(notional * 10) / 10
+            : 0;
+      const pnl = Number(p.unRealizedProfit || 0);
+      const rawPricePct =
+        !isMasked && p.entryPrice > 0 && refPrice > 0
+          ? p.positionSide === 'LONG'
+            ? ((refPrice - p.entryPrice) / p.entryPrice) * 100
+            : ((p.entryPrice - refPrice) / p.entryPrice) * 100
+          : notional > 0
+            ? (pnl / notional) * 100
+            : 0;
       return {
-        symbol: p.symbol,
+        symbol: symStr,
+        ...(typeof p.instId === 'string' && p.instId ? { instId: p.instId } : {}),
         side: p.positionSide,
-        leverage: 0,
+        leverage: Number(p.leverage || 0),
         entryPrice: p.entryPrice > 0 ? p.entryPrice : null,
         markPrice: p.markPrice > 0 ? p.markPrice : null,
-        unrealizedPnl: Number(p.unRealizedProfit || 0),
-        roePercent: 0,
-        marginOrSize: notional > 0 ? Math.round(notional * 10) / 10 : 0,
-        openTime: p.updateTime > 0 ? p.updateTime : null,
+        unrealizedPnl: pnl,
+        roePercent: Number.isFinite(rawPricePct) ? rawPricePct : 0,
+        marginOrSize,
+        ...(p.positionAmt > 0 ? { positionAmt: p.positionAmt } : {}),
+        ...(Number(p.contracts || 0) > 0 ? { contracts: Number(p.contracts) } : {}),
+        openTime: Number(p.openTime || p.updateTime || 0) || null,
+        ...(typeof p.source === 'string' && p.source ? { source: p.source } : {}),
+        ...(isMasked ? { isPrivacyMasked: true } : {}),
+        ...(typeof p.plaintextRestoredFrom === 'string' && p.plaintextRestoredFrom
+          ? { plaintextRestoredFrom: p.plaintextRestoredFrom }
+          : {}),
       };
     });
   }, [hasSyncedActive, syncedSnapshot]);
 
-  // 监听任务同步来有效持仓快照时，同步记入会话缓存，防止后续冷却期间空白
+  // 监听任务快照变化时同步更新/清理会话缓存：一旦后台确认已平仓归零，立即清除旧缓存杜绝“缓存复用”复活残留仓位
   useEffect(() => {
-    if (!hasSyncedActive || !cleanTraderId || !syncedSnapshot) return;
-    sessionLastPositionsMap.set(traderCacheKey, {
-      positions: syncedPositions,
-      fetchedAt: syncedSnapshot.lastSuccessAt || Date.now(),
-    });
-    setLastPositions(syncedPositions);
-  }, [hasSyncedActive, cleanTraderId, traderCacheKey, syncedSnapshot, syncedPositions]);
+    if (!hasSyncedActive || !syncedSnapshot) return;
+    if (!cleanTraderId && !isHiddenMode) return;
+    const syncedAt = syncedSnapshot.lastProbeAt || syncedSnapshot.lastSuccessAt || 0;
+    if (manualOverrideSynced && syncedAt > manualOverrideAtRef.current + 500) {
+      setManualOverrideSynced(false);
+    }
+    if (syncedPositions.length > 0) {
+      sessionLastPositionsMap.set(traderCacheKey, {
+        positions: syncedPositions,
+        fetchedAt: syncedSnapshot.lastSuccessAt || Date.now(),
+        okxProbeTrace: syncedSnapshot.okxProbeTrace,
+        channelSource: syncedSnapshot.channelLabel,
+        balanceSummary: syncedSnapshot.balanceSummary ?? null,
+      });
+      setLastPositions(syncedPositions);
+      setFromCache(false);
+    } else if (!syncedSnapshot.isRateLimitedCooldown && !syncedSnapshot.lastError) {
+      sessionLastPositionsMap.delete(traderCacheKey);
+      setPositions([]);
+      setLastPositions([]);
+      setFromCache(false);
+    }
+  }, [hasSyncedActive, cleanTraderId, isHiddenMode, traderCacheKey, syncedSnapshot, syncedPositions, manualOverrideSynced]);
 
-  // 已绑定公开持仓卡片：打开页面 / 切换槽位 / 刚绑定带单员时自动加载一次（复用 30s 缓存与全局 3s 串行节流；若侦察兵已运行则优先复用快照）
+  // 已绑定公开持仓或小号只读 API 卡片：自动加载一次（若后台运行中且持仓非空则复用；若 HIDDEN_API 后台快照为空则仍允许实测一次）
   useEffect(() => {
-    if (!autoLoad || !expanded || !isPositionPublic || cleanTraderId.length < 6) {
+    if (!autoLoad || !expanded || !canReadPositions) {
       return;
     }
-    if (hasSyncedActive) {
+    if (!isHiddenMode && cleanTraderId.length < 6) {
       return;
     }
-    const targetKey = `${sessionKey}:${exchange}:${cleanTraderId}`;
+    if (hasSyncedActive && !(isHiddenMode && syncedPositions.length === 0)) {
+      return;
+    }
+    const targetKey = `${sessionKey}:${exchange}:${connectionMode}:${cleanTraderId}`;
     if (autoLoadedKeyRef.current === targetKey || hasLoaded) {
       return;
     }
     const timer = setTimeout(() => {
       autoLoadedKeyRef.current = targetKey;
-      void fetchPositions(false);
+      void fetchPositions(isHiddenMode);
     }, 120);
     return () => clearTimeout(timer);
   }, [
     autoLoad,
     expanded,
-    isPositionPublic,
+    canReadPositions,
+    isHiddenMode,
+    connectionMode,
     cleanTraderId,
     exchange,
     sessionKey,
     hasSyncedActive,
+    syncedPositions.length,
     hasLoaded,
     fetchPositions,
   ]);
@@ -485,27 +960,58 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
 
   const displayPositions = usingSyncedSnapshot ? syncedPositions : positions;
   const displayPosStatus: 'ok' | 'hidden' | 'error' | null = usingSyncedSnapshot
-    ? 'ok'
+    ? syncedSnapshot?.lastError && syncedPositions.length === 0 && !syncedSnapshot?.isRateLimitedCooldown
+      ? 'error'
+      : 'ok'
     : posStatus;
+  const displayErrorMsg = usingSyncedSnapshot
+    ? syncedSnapshot?.lastError || null
+    : errorMsg;
+  const displayNoticeMsg = usingSyncedSnapshot
+    ? syncedSnapshot?.channelErrorDetail || null
+    : warning;
   const displayHasLoaded = usingSyncedSnapshot ? true : hasLoaded;
+  const effectiveTrace = usingSyncedSnapshot
+    ? syncedSnapshot?.okxProbeTrace || []
+    : probeTrace.length > 0
+      ? probeTrace
+      : syncedSnapshot?.okxProbeTrace || [];
+  const effectiveProbeAt = usingSyncedSnapshot
+    ? syncedSnapshot?.lastProbeAt || syncedSnapshot?.lastSuccessAt || null
+    : lastProbeAt ?? syncedSnapshot?.lastProbeAt ?? syncedSnapshot?.lastSuccessAt ?? null;
+  const effectiveChannelText = usingSyncedSnapshot
+    ? syncedSnapshot?.channelLabel || (syncedSnapshot?.isRunning ? 'WS + REST 对账同步' : '后台同步快照')
+    : syncedSnapshot?.isRunning
+      ? `WS + ${probeChannelSource || 'REST'} 实测探测`
+      : `${probeChannelSource || 'REST'} 直读探测`;
+  const effectiveBalanceSummary = usingSyncedSnapshot
+    ? syncedSnapshot?.balanceSummary ?? null
+    : probeBalanceSummary ?? syncedSnapshot?.balanceSummary ?? null;
 
   const handleToggle = () => {
-    if (!isPositionPublic || !cleanTraderId) return;
+    if (!canReadPositions) return;
+    if (!isHiddenMode && !cleanTraderId) return;
     const next = !expanded;
     setExpanded(next);
     if (defaultExpanded) {
       sessionCollapsedDrawerMap.set(sessionKey, !next);
     }
-    if (next && !hasLoaded && !hasSyncedActive) {
-      void fetchPositions(false);
+    if (next) {
+      if (isHiddenMode) {
+        if (!loading && (!hasLoaded || (syncedSnapshot?.positions.length || 0) === 0 || Boolean(errorMsg))) {
+          void fetchPositions(true);
+        }
+      } else if (!hasLoaded && !hasSyncedActive) {
+        void fetchPositions(false);
+      }
     }
   };
 
-  if (!cleanTraderId && isPositionPublic) {
+  if (!cleanTraderId && !isHiddenMode && isPositionPublic) {
     return null;
   }
 
-  if (!isPositionPublic) {
+  if (!canReadPositions) {
     if (defaultExpanded) {
       return (
         <div className="rounded-xl bg-amber-950/30 border border-amber-500/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -553,7 +1059,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           }`}
         >
           <span>{expanded ? '📊 收起持仓 ▴' : collapsedLabel}</span>
-          {displayHasLoaded && displayPosStatus === 'ok' && !errorMsg && (
+          {displayHasLoaded && displayPosStatus === 'ok' && !displayErrorMsg && (
             <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] font-mono text-cyan-300">
               {displayPositions.length}
             </span>
@@ -581,7 +1087,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-1.5">
             <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-400">
               <span className="font-bold text-slate-200">
-                实时公开持仓 ({exchange === 'OKX' ? '欧易' : '币安'})
+                {isHiddenMode ? '小号只读探测持仓' : '实时公开持仓'} ({exchange === 'OKX' ? '欧易' : '币安'})
               </span>
               {usingSyncedSnapshot ? (
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
@@ -591,14 +1097,13 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
               ) : (
                 displayHasLoaded &&
                 displayPosStatus === 'ok' &&
-                !errorMsg && (
+                !displayErrorMsg && (
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                     {displayPositions.length > 0 ? `${displayPositions.length} 个活跃仓位` : '空仓'}
                     {fromCache || isCooldownWithSnapshot ? ' · 缓存复用' : ''}
                   </span>
                 )
               )}
-              {warning && <span className="text-[10px] text-amber-300">{warning}</span>}
             </div>
 
             <button
@@ -613,6 +1118,67 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
             </button>
           </div>
 
+          {isHiddenMode && (
+            <div className="rounded-lg bg-slate-950/75 border border-slate-800/80 px-2.5 py-1.5 space-y-1 text-[10.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                <span className="inline-flex items-center gap-1.5 font-mono">
+                  <span className="px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 font-bold">
+                    {effectiveChannelText}
+                  </span>
+                  <span className="text-slate-400">
+                    最近探测：
+                    {effectiveProbeAt
+                      ? new Date(effectiveProbeAt).toLocaleTimeString('zh-CN', { hour12: false })
+                      : lastAttemptAt
+                        ? `尝试于 ${new Date(lastAttemptAt).toLocaleTimeString('zh-CN', { hour12: false })}（未成功）`
+                        : '--'}
+                  </span>
+                </span>
+                {effectiveBalanceSummary && (
+                  <span className="font-mono text-slate-200">
+                    {effectiveBalanceSummary.balanceError ? (
+                      <span className="text-rose-300">⚠️ {effectiveBalanceSummary.balanceError}</span>
+                    ) : (
+                      <>
+                        权益 <strong className="text-white">{effectiveBalanceSummary.totalBalance.toFixed(2)}</strong>U
+                        {' · '}可用{' '}
+                        <strong className={effectiveBalanceSummary.availableMargin < 20 ? 'text-amber-300' : 'text-emerald-300'}>
+                          {effectiveBalanceSummary.availableMargin.toFixed(2)}
+                        </strong>
+                        U
+                        {effectiveBalanceSummary.usedMargin > 0
+                          ? ` · 占用 ${effectiveBalanceSummary.usedMargin.toFixed(2)}U`
+                          : ''}
+                        {typeof effectiveBalanceSummary.fundingBalance === 'number' &&
+                        effectiveBalanceSummary.fundingBalance > 0
+                          ? ` · 资金账户 ${effectiveBalanceSummary.fundingBalance.toFixed(2)}U`
+                          : ''}
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              {effectiveTrace.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono text-slate-400">
+                  {effectiveTrace.map((t, i) => (
+                    <span
+                      key={`${t}_${i}`}
+                      className="px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300"
+                    >
+                      {t}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {displayNoticeMsg && !displayErrorMsg && (
+            <div className="py-1.5 px-2.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 leading-relaxed">
+              ⚠️ {displayNoticeMsg}
+            </div>
+          )}
+
           {isCooldownWithSnapshot && (
             <div className="py-1.5 px-2.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 flex items-center justify-between gap-2">
               <span>
@@ -624,11 +1190,11 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           {loading && !displayHasLoaded ? (
             <div className="py-3 text-center text-[11px] text-slate-400 flex items-center justify-center gap-2">
               <RefreshCw size={12} className="animate-spin text-cyan-400" />
-              正在拉取最新公开持仓...
+              正在拉取最新持仓...
             </div>
           ) : displayPosStatus === 'hidden' ? (
             <div className="py-2 px-2.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 flex items-center justify-between gap-2">
-              <span>⚠️ {errorMsg || '该带单员未公开实时持仓'}</span>
+              <span>⚠️ {displayErrorMsg || '该带单员未公开实时持仓'}</span>
               <button
                 type="button"
                 onClick={() => void fetchPositions(true)}
@@ -637,20 +1203,23 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                 重试
               </button>
             </div>
-          ) : (displayPosStatus === 'error' || errorMsg) && !isCooldownWithSnapshot ? (
-            <div className="py-2 px-2.5 rounded-lg bg-rose-950/35 border border-rose-500/30 text-[11px] text-rose-300 flex items-center justify-between gap-2">
-              <span>❌ {errorMsg || '接口请求失败，无法读取实时持仓'}</span>
-              <button
-                type="button"
-                onClick={() => void fetchPositions(true)}
-                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold shrink-0 cursor-pointer"
-              >
-                重试
-              </button>
+          ) : (displayPosStatus === 'error' || displayErrorMsg) && !isCooldownWithSnapshot ? (
+            <div className="space-y-1.5">
+              <div className="py-2 px-2.5 rounded-lg bg-rose-950/35 border border-rose-500/30 text-[11px] text-rose-300 flex items-center justify-between gap-2">
+                <span>❌ {displayErrorMsg || '接口请求失败，无法读取实时持仓'}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchPositions(true)}
+                  className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold shrink-0 cursor-pointer"
+                >
+                  重试
+                </button>
+              </div>
+              <OkxWhitelistIpAlert variant="compact" errorText={displayErrorMsg} />
             </div>
           ) : displayPosStatus === 'ok' && displayPositions.length === 0 ? (
             <div className="py-3 text-center text-[11px] text-slate-400">
-              当前暂无持仓（空仓观望中）
+              当前暂无探测到的持仓（若 App 已有跟单开仓，请核对上方提示与通道状态）
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -673,10 +1242,30 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                     const isProfit = pos.unrealizedPnl >= 0;
                     const pnlColor = isProfit ? 'text-emerald-400' : 'text-rose-400';
                     const roeColor = pos.roePercent >= 0 ? 'text-emerald-400' : 'text-rose-400';
+                    const isMasked = Boolean(pos.isPrivacyMasked || pos.symbol.startsWith('PRIVACY_'));
                     return (
                       <tr key={`${pos.symbol}_${pos.side}_${idx}`} className="hover:bg-slate-800/35">
                         <td className="py-1.5 pr-2 font-bold text-slate-200 whitespace-nowrap">
-                          {pos.symbol}
+                          {isMasked ? (
+                            <span className="inline-flex items-center gap-1 text-amber-200">
+                              <span>🔒 隐私合约</span>
+                              <span className="text-[10px] text-slate-500">
+                                #{pos.symbol.replace(/^PRIVACY_/, '')}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{pos.symbol}</span>
+                              {pos.plaintextRestoredFrom && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[9.5px] font-sans font-bold"
+                                  title={`已通过小号私有通道还原明文 (${pos.plaintextRestoredFrom}${pos.instId ? ` · ${pos.instId}` : ''})`}
+                                >
+                                  小号明文还原
+                                </span>
+                              )}
+                            </span>
+                          )}
                         </td>
                         <td className="py-1.5 px-2 whitespace-nowrap">
                           <span
@@ -693,12 +1282,26 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                           </span>
                         </td>
                         <td className="py-1.5 px-2 text-right text-slate-300 whitespace-nowrap">
-                          {formatPrice(pos.entryPrice)}
+                          {isMasked && pos.entryPrice === null ? (
+                            <span className="text-slate-500 font-sans">隐藏</span>
+                          ) : (
+                            formatPrice(pos.entryPrice)
+                          )}
                         </td>
                         <td className="py-1.5 px-2 text-right text-slate-300 whitespace-nowrap">
-                          {pos.marginOrSize > 0
-                            ? `$${pos.marginOrSize.toLocaleString('en-US', { maximumFractionDigits: 1 })}`
-                            : '--'}
+                          <div>
+                            {pos.marginOrSize > 0
+                              ? `$${pos.marginOrSize.toLocaleString('en-US', { maximumFractionDigits: 1 })}`
+                              : '--'}
+                          </div>
+                          {!isMasked && ((pos.contracts && pos.contracts > 0) || (pos.positionAmt && pos.positionAmt > 0)) && (
+                            <div className="text-[9.5px] text-slate-400">
+                              {pos.contracts && pos.contracts > 0 ? `${pos.contracts}张 · ` : ''}
+                              {pos.positionAmt && pos.positionAmt > 0
+                                ? `${pos.positionAmt.toLocaleString('en-US', { maximumFractionDigits: 4 })}${pos.symbol.replace(/USDT$/, '')}`
+                                : ''}
+                            </div>
+                          )}
                         </td>
                         <td className="py-1.5 pl-2 text-right whitespace-nowrap">
                           <span className={`font-bold ${pnlColor}`}>
@@ -708,10 +1311,10 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                               maximumFractionDigits: 2,
                             })}
                           </span>
-                          {pos.leverage > 0 && (
+                          {(pos.leverage > 0 || Math.abs(pos.roePercent) > 0) && (
                             <span className={`ml-1 text-[10px] ${roeColor}`}>
                               ({pos.roePercent >= 0 ? '+' : ''}
-                              {pos.roePercent.toFixed(1)}%)
+                              {pos.roePercent.toFixed(2)}%)
                             </span>
                           )}
                         </td>
@@ -731,18 +1334,28 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
 export interface RadarScoutSlotOption {
   id: string;
   name: string;
+  remark?: string;
   connectionMode: 'PUBLIC_DIRECT' | 'HIDDEN_API';
   boundTraderName?: string;
   hasApiKey?: boolean;
+  lockedExchange?: 'OKX' | 'BINANCE' | null;
+  activeTargetCount?: number;
 }
 
 export type RadarViewTab = 'DISCOVERY' | 'FAVORITES';
+
+export interface SearchAssignmentIntent {
+  mode: 'DEFAULT' | 'ADD' | 'SWITCH';
+  scoutId?: string;
+  replacingTargetId?: string;
+}
 
 interface LeadTraderSearchModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialExchange?: RadarExchange;
   initialViewTab?: RadarViewTab;
+  assignmentIntent?: SearchAssignmentIntent;
   onSelectTrader: (trader: StandardizedLeadTrader, targetScoutId?: string) => void;
   scoutSlots?: RadarScoutSlotOption[];
   selectedScoutId?: string;
@@ -1105,6 +1718,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
   onClose,
   initialExchange = 'ALL',
   initialViewTab = 'DISCOVERY',
+  assignmentIntent,
   onSelectTrader,
   scoutSlots,
   selectedScoutId,
@@ -1149,6 +1763,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
   } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [assigningTraderKey, setAssigningTraderKey] = useState<string | null>(null);
+  const [assignInviteDraftMap, setAssignInviteDraftMap] = useState<Record<string, string>>({});
   const [targetScoutId, setTargetScoutId] = useState<string>(
     () => selectedScoutId || scoutSlots?.[0]?.id || ''
   );
@@ -1538,31 +2153,36 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
     }
 
     const justOpened = !wasOpenRef.current;
-    const scoutChanged = selectedScoutId !== lastInitScoutIdRef.current;
+    const preferredScoutId = assignmentIntent?.scoutId || selectedScoutId;
+    const scoutChanged = preferredScoutId !== lastInitScoutIdRef.current;
     wasOpenRef.current = true;
 
     if (justOpened) {
       setRadarViewTab(initialViewTab || 'DISCOVERY');
       setAssigningTraderKey(null);
       const fallbackId =
-        (selectedScoutId && scoutSlots?.some((s) => s.id === selectedScoutId)
-          ? selectedScoutId
+        (preferredScoutId && scoutSlots?.some((s) => s.id === preferredScoutId)
+          ? preferredScoutId
           : scoutSlots?.[0]?.id) || '';
       setTargetScoutId(fallbackId);
-      if (!hasManualExchangeSelectionRef.current) {
-        setExchange(initialExchange);
+      const matchedSlot = scoutSlots?.find((s) => s.id === fallbackId);
+      if (assignmentIntent?.mode === 'ADD' || assignmentIntent?.mode === 'SWITCH') {
+        setExchange(matchedSlot?.lockedExchange || initialExchange);
+      } else if (!hasManualExchangeSelectionRef.current) {
+        setExchange(matchedSlot?.lockedExchange || initialExchange);
       }
-      lastInitScoutIdRef.current = selectedScoutId;
+      lastInitScoutIdRef.current = preferredScoutId;
       return;
     }
 
     if (scoutChanged) {
-      lastInitScoutIdRef.current = selectedScoutId;
+      lastInitScoutIdRef.current = preferredScoutId;
+      const matchedSlot = scoutSlots?.find((s) => s.id === preferredScoutId);
       if (!hasManualExchangeSelectionRef.current) {
-        setExchange(initialExchange);
+        setExchange(matchedSlot?.lockedExchange || initialExchange);
       }
-      if (selectedScoutId && scoutSlots?.some((s) => s.id === selectedScoutId)) {
-        setTargetScoutId(selectedScoutId);
+      if (preferredScoutId && scoutSlots?.some((s) => s.id === preferredScoutId)) {
+        setTargetScoutId(preferredScoutId);
       }
       return;
     }
@@ -1572,13 +2192,13 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
       setTargetScoutId((cur) => {
         if (cur && scoutSlots.some((s) => s.id === cur)) return cur;
         return (
-          (selectedScoutId && scoutSlots.some((s) => s.id === selectedScoutId)
-            ? selectedScoutId
+          (preferredScoutId && scoutSlots.some((s) => s.id === preferredScoutId)
+            ? preferredScoutId
             : scoutSlots[0]?.id) || ''
         );
       });
     }
-  }, [isOpen, initialExchange, initialViewTab, selectedScoutId, scoutSlots]);
+  }, [isOpen, initialExchange, initialViewTab, assignmentIntent, selectedScoutId, scoutSlots]);
 
   const activeMultiBarCount =
     (minLeadDays > 0 ? 1 : 0) +
@@ -2106,10 +2726,19 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
             </button>
           </div>
 
-          <div className="text-[11px] text-slate-400">
-            {radarViewTab === 'DISCOVERY'
-              ? '切换标签不清空已输入的搜索词与多条件筛选状态'
-              : '观察池默认展示本地缓存快照（严禁自动批量请求），按需串行刷新防限流'}
+          <div className="text-[11px] text-slate-400 flex items-center gap-2 flex-wrap">
+            {(assignmentIntent?.mode === 'ADD' || assignmentIntent?.mode === 'SWITCH') && (
+              <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 font-bold">
+                {assignmentIntent.mode === 'ADD'
+                  ? '➕ 同平台增加带单模式（选跨平台带单将触发冲突拦截）'
+                  : '🔄 切换带单模式（将引导是否保留旧仓位至平仓）'}
+              </span>
+            )}
+            <span>
+              {radarViewTab === 'DISCOVERY'
+                ? '切换标签不清空已输入的搜索词与多条件筛选状态'
+                : '观察池默认展示本地缓存快照（严禁自动批量请求），按需串行刷新防限流'}
+            </span>
           </div>
         </div>
 
@@ -3120,6 +3749,15 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                         </span>
                       )}
 
+                      {trader.isPrivate && (
+                        <span
+                          title={trader.privateDetectReason || '交易所私域带单项目，需邀请码并在小号端受邀加入'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-500/15 text-indigo-200 border border-indigo-400/45"
+                        >
+                          🔒 私域项目 · 需邀请码
+                        </span>
+                      )}
+
                       {(trader.aiTags || []).map((tag) => {
                         const isWarn = tag.includes('⚠️');
                         return (
@@ -3328,12 +3966,16 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                   {scoutSlots.map((slot) => {
                                     const modeText =
                                       slot.connectionMode === 'HIDDEN_API' ? '小号WS' : '免API';
+                                    const lockText = slot.lockedExchange
+                                      ? ` · 锁${slot.lockedExchange === 'OKX' ? '欧易' : '币安'}`
+                                      : '';
                                     const targetText = slot.boundTraderName
                                       ? `正盯: ${slot.boundTraderName}`
                                       : '空闲';
                                     return (
                                       <option key={slot.id} value={slot.id}>
-                                        {slot.name} [{modeText} · {targetText}]
+                                        {formatScoutDisplayLabel(slot)} [{modeText}
+                                        {lockText} · {targetText}]
                                       </option>
                                     );
                                   })}
@@ -3343,7 +3985,19 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                   type="button"
                                   disabled={isHiddenToPublicMismatch}
                                   onClick={() => {
-                                    onSelectTrader(trader, chosenSlot.id);
+                                    const rawDraft = (assignInviteDraftMap[cardKey] || '').trim();
+                                    const parsedInvite = rawDraft ? parseLeadInviteInput(rawDraft) : null;
+                                    const cleanInvite = parsedInvite?.cleanInviteCode || rawDraft || undefined;
+                                    onSelectTrader(
+                                      cleanInvite || trader.isPrivate
+                                        ? {
+                                            ...trader,
+                                            isPrivate: Boolean(trader.isPrivate || cleanInvite),
+                                            ...(cleanInvite ? { inviteCode: cleanInvite } : {}),
+                                          }
+                                        : trader,
+                                      chosenSlot.id
+                                    );
                                     onClose();
                                   }}
                                   className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-black cursor-pointer disabled:cursor-not-allowed shrink-0"
@@ -3352,11 +4006,54 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                 </button>
                               </div>
 
+                              {(trader.isPrivate || !trader.isPositionPublic) && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={assignInviteDraftMap[cardKey] ?? trader.inviteCode ?? ''}
+                                    onChange={(e) =>
+                                      setAssignInviteDraftMap((prev) => ({
+                                        ...prev,
+                                        [cardKey]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="若为私域带单，可在此粘贴邀请码或邀请链接（选填，指派后也可在 2 区编辑）"
+                                    className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-indigo-500/40 text-[11px] text-indigo-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+                                  />
+                                  {(assignInviteDraftMap[cardKey] || '').trim() && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setAssignInviteDraftMap((prev) => ({ ...prev, [cardKey]: '' }))
+                                      }
+                                      className="px-2 py-1 rounded-lg bg-slate-800 text-[10px] text-slate-300 cursor-pointer"
+                                    >
+                                      清除
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              {chosenSlot.lockedExchange &&
+                                chosenSlot.lockedExchange !== trader.exchange && (
+                                  <div className="p-2 rounded-lg bg-amber-950/45 border border-amber-500/45 text-[11px] text-amber-200 leading-relaxed">
+                                    ⚠️ <strong>跨平台提示：</strong>「{formatScoutDisplayLabel(chosenSlot)}」当前已锁定{' '}
+                                    <strong>
+                                      {chosenSlot.lockedExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                                    </strong>
+                                    ，不可混跟{' '}
+                                    <strong>
+                                      {trader.exchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                                    </strong>
+                                    ；点击「确认指派」将弹出切换清空或新建专属侦察兵引导。
+                                  </div>
+                                )}
+
                               {isHiddenToPublicMismatch ? (
                                 <div className="p-2.5 rounded-lg bg-amber-950/45 border border-amber-500/50 text-[11px] text-amber-200 space-y-2">
                                   <div className="leading-relaxed">
                                     ⚠️ <strong>指派校验拦截：</strong>「{trader.nickname}
-                                    」未公开实时持仓（私域/隐藏），而「{chosenSlot.name}
+                                    」未公开实时持仓（私域/隐藏），而「{formatScoutDisplayLabel(chosenSlot)}
                                     」当前在 ① 区设为「公开免 API 直连」，无法采集其信号。请前往「① 账户与基建」为该侦察兵配置小号只读 API，或改选已配置小号 WS 的侦察兵。
                                   </div>
                                   {onNavigateToInfra && (
@@ -3376,7 +4073,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                 chosenSlot.connectionMode === 'HIDDEN_API' &&
                                 !chosenSlot.hasApiKey && (
                                   <div className="text-[11px] text-amber-300/90">
-                                    💡 提示：「{chosenSlot.name}」已选小号只读 API 通道，尚未填写密钥，指派后请前往 ① 区补全保存。
+                                    💡 提示：「{formatScoutDisplayLabel(chosenSlot)}」已选小号只读 API 通道，尚未填写密钥，指派后请前往 ① 区补全保存。
                                   </div>
                                 )
                               )}
@@ -3799,12 +4496,16 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                   {scoutSlots.map((slot) => {
                                     const modeText =
                                       slot.connectionMode === 'HIDDEN_API' ? '小号WS' : '免API';
+                                    const lockText = slot.lockedExchange
+                                      ? ` · 锁${slot.lockedExchange === 'OKX' ? '欧易' : '币安'}`
+                                      : '';
                                     const targetText = slot.boundTraderName
                                       ? `正盯: ${slot.boundTraderName}`
                                       : '空闲';
                                     return (
                                       <option key={slot.id} value={slot.id}>
-                                        {slot.name} [{modeText} · {targetText}]
+                                        {formatScoutDisplayLabel(slot)} [{modeText}
+                                        {lockText} · {targetText}]
                                       </option>
                                     );
                                   })}
@@ -3823,11 +4524,26 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                 </button>
                               </div>
 
+                              {chosenSlot.lockedExchange &&
+                                chosenSlot.lockedExchange !== fav.exchange && (
+                                  <div className="p-2 rounded-lg bg-amber-950/45 border border-amber-500/45 text-[11px] text-amber-200 leading-relaxed">
+                                    ⚠️ <strong>跨平台提示：</strong>「{formatScoutDisplayLabel(chosenSlot)}」当前已锁定{' '}
+                                    <strong>
+                                      {chosenSlot.lockedExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                                    </strong>
+                                    ，不可混跟{' '}
+                                    <strong>
+                                      {fav.exchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                                    </strong>
+                                    ；点击「确认指派」将弹出切换清空或新建专属侦察兵引导。
+                                  </div>
+                                )}
+
                               {isHiddenToPublicMismatch ? (
                                 <div className="p-2.5 rounded-lg bg-amber-950/45 border border-amber-500/50 text-[11px] text-amber-200 space-y-2">
                                   <div className="leading-relaxed">
                                     ⚠️ <strong>指派校验拦截：</strong>「{fav.nickname}
-                                    」未公开实时持仓（私域/隐藏），而「{chosenSlot.name}
+                                    」未公开实时持仓（私域/隐藏），而「{formatScoutDisplayLabel(chosenSlot)}
                                     」当前在 ① 区设为「公开免 API 直连」，无法采集其信号。请前往「① 账户与基建」为该侦察兵配置小号只读 API，或改选已配置小号 WS 的侦察兵。
                                   </div>
                                   {onNavigateToInfra && (
@@ -3847,7 +4563,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                                 chosenSlot.connectionMode === 'HIDDEN_API' &&
                                 !chosenSlot.hasApiKey && (
                                   <div className="text-[11px] text-amber-300/90">
-                                    💡 提示：「{chosenSlot.name}」已选小号只读 API 通道，尚未填写密钥，指派后请前往 ① 区补全保存。
+                                    💡 提示：「{formatScoutDisplayLabel(chosenSlot)}」已选小号只读 API 通道，尚未填写密钥，指派后请前往 ① 区补全保存。
                                   </div>
                                 )
                               )}

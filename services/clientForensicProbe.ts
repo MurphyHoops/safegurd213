@@ -10,94 +10,141 @@
  * 4. 探针 3：页面卸载诱因标记（Unload / Close Tracker - 追踪退出原因）
  */
 
+const PROBE_INTERVAL_MS = 5000;
+const DOM_SAMPLE_INTERVAL_MS = 20000;
+
 let isProbeStarted = false;
+let probeTimer: ReturnType<typeof setInterval> | null = null;
+let metricInFlight = false;
+let cachedDomCount = 0;
+let lastDomSampleAt = 0;
+let onErrorHandler: ((event: ErrorEvent) => void) | null = null;
+let onRejectionHandler: ((event: PromiseRejectionEvent) => void) | null = null;
+let onBeforeUnloadHandler: (() => void) | null = null;
+
+function readHeapMB(): number {
+  const perfMem = (performance as any)?.memory;
+  return perfMem ? Math.round(perfMem.usedJSHeapSize / 1024 / 1024) : 0;
+}
+
+function getSampledDomCount(force = false): number {
+  const now = Date.now();
+  if (force || cachedDomCount === 0 || now - lastDomSampleAt >= DOM_SAMPLE_INTERVAL_MS) {
+    cachedDomCount = typeof document !== 'undefined' ? document.getElementsByTagName('*').length : 0;
+    lastDomSampleAt = now;
+  }
+  return cachedDomCount;
+}
+
+export const stopClientForensicProbe = () => {
+  if (probeTimer !== null) {
+    clearInterval(probeTimer);
+    probeTimer = null;
+  }
+  if (typeof window !== 'undefined') {
+    if (onErrorHandler) window.removeEventListener('error', onErrorHandler);
+    if (onRejectionHandler) window.removeEventListener('unhandledrejection', onRejectionHandler);
+    if (onBeforeUnloadHandler) window.removeEventListener('beforeunload', onBeforeUnloadHandler);
+  }
+  onErrorHandler = null;
+  onRejectionHandler = null;
+  onBeforeUnloadHandler = null;
+  metricInFlight = false;
+  isProbeStarted = false;
+};
 
 export const startClientForensicProbe = () => {
   if (typeof window === 'undefined' || isProbeStarted) return;
   isProbeStarted = true;
 
-  // -------------------------------------------------------------
-  // 1. 基础指标采集与 探针 1：主线程卡顿延迟探测 (Event Loop Lag)
-  // -------------------------------------------------------------
   let lastTickTime = Date.now();
 
-  setInterval(() => {
+  probeTimer = setInterval(() => {
     try {
       const now = Date.now();
       const delta = now - lastTickTime;
       lastTickTime = now;
-      
-      // 预期是 1000ms。如果实际 delta 远大于 1500ms，说明主线程发生了卡顿或死锁
-      const lagMs = delta - 1000;
-      const isMainThreadBlocked = lagMs > 500; // 超过 500ms 额外延迟即标记主线程受阻
 
-      // 采集 DOM 节点数
-      const domCount = document.getElementsByTagName('*').length;
+      if (metricInFlight) return;
 
-      // 采集 JS 堆内存
-      let heapMB = 0;
-      if ((performance as any).memory) {
-        heapMB = Math.round((performance as any).memory.usedJSHeapSize / 1024 / 1024);
+      const lagMs = delta - PROBE_INTERVAL_MS;
+      const isMainThreadBlocked = lagMs > 1200;
+
+      // 隐藏状态下仅在高延迟或偶发采样时上报，减少后台连接占用
+      if (typeof document !== 'undefined' && document.hidden && !isMainThreadBlocked) {
+        return;
       }
 
-      // 上报指标（若主线程被卡死，该请求可能延迟发出，但会在恢复或临终前留痕）
+      const domCount = getSampledDomCount(false);
+      const heapMB = readHeapMB();
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+      metricInFlight = true;
+
       fetch('/api/telemetry/forensic-metric', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller?.signal,
         body: JSON.stringify({
           clientHeapMB: heapMB,
           domNodeCount: domCount,
-          customNote: isMainThreadBlocked ? `⚠️_MAIN_THREAD_LAG_${lagMs}ms` : (window.location.hash || window.location.pathname || 'MAIN_VIEW')
+          customNote: isMainThreadBlocked
+            ? `⚠️_MAIN_THREAD_LAG_${lagMs}ms`
+            : window.location.hash || window.location.pathname || 'MAIN_VIEW'
         })
-      }).catch(() => {});
-    } catch (_) {}
-  }, 1000);
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (timeoutId !== null) clearTimeout(timeoutId);
+          metricInFlight = false;
+        });
+    } catch (_) {
+      metricInFlight = false;
+    }
+  }, PROBE_INTERVAL_MS);
 
-  // -------------------------------------------------------------
-  // 2. 探针 2：全局异常捕获钩子 (Fatal JS Error & Unhandled Rejection)
-  // -------------------------------------------------------------
-  window.addEventListener('error', (event) => {
+  onErrorHandler = (event: ErrorEvent) => {
     try {
       const errorPayload = {
-        clientHeapMB: (performance as any).memory ? Math.round((performance as any).memory.usedJSHeapSize / 1024 / 1024) : 0,
-        domNodeCount: document.getElementsByTagName('*').length,
+        clientHeapMB: readHeapMB(),
+        domNodeCount: cachedDomCount || getSampledDomCount(true),
         customNote: `❌_FATAL_ERROR: ${event.message || 'Unknown'} at ${event.filename || 'unknown'}:${event.lineno || 0}`
       };
-      
-      // 使用 sendBeacon 确保在页面崩溃或跳转的瞬间也能把错误堆栈强行发给后端落盘
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/telemetry/forensic-metric', JSON.stringify(errorPayload));
       }
     } catch (_) {}
-  });
+  };
 
-  window.addEventListener('unhandledrejection', (event) => {
+  onRejectionHandler = (event: PromiseRejectionEvent) => {
     try {
       const reason = event.reason?.message || String(event.reason || 'Unknown Promise Rejection');
       const errorPayload = {
-        clientHeapMB: (performance as any).memory ? Math.round((performance as any).memory.usedJSHeapSize / 1024 / 1024) : 0,
-        domNodeCount: document.getElementsByTagName('*').length,
+        clientHeapMB: readHeapMB(),
+        domNodeCount: cachedDomCount || getSampledDomCount(true),
         customNote: `❌_UNHANDLED_REJECTION: ${reason.substring(0, 100)}`
       };
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/telemetry/forensic-metric', JSON.stringify(errorPayload));
       }
     } catch (_) {}
-  });
+  };
 
-  // -------------------------------------------------------------
-  // 3. 探针 3：页面卸载诱因标记 (Unload / Close Tracker)
-  // -------------------------------------------------------------
-  window.addEventListener('beforeunload', () => {
+  onBeforeUnloadHandler = () => {
     try {
       const unloadPayload = {
-        clientHeapMB: (performance as any).memory ? Math.round((performance as any).memory.usedJSHeapSize / 1024 / 1024) : 0,
-        domNodeCount: document.getElementsByTagName('*').length,
+        clientHeapMB: readHeapMB(),
+        domNodeCount: cachedDomCount,
         customNote: '🛑_PAGE_BEFORE_UNLOAD'
       };
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/telemetry/forensic-metric', JSON.stringify(unloadPayload));
       }
     } catch (_) {}
-  });
+  };
+
+  window.addEventListener('error', onErrorHandler);
+  window.addEventListener('unhandledrejection', onRejectionHandler);
+  window.addEventListener('beforeunload', onBeforeUnloadHandler);
 };

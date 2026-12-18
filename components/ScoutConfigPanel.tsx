@@ -36,9 +36,21 @@ import {
   copySignalStore,
   getNextDefaultScoutName,
 } from '../src/copySignal/copySignalStore';
+import { resilientFetch } from '../src/utils/apiFetch';
+import { OkxWhitelistIpAlert } from './scout/OkxWhitelistIpAlert';
 import {
   CopySignalPersistedState,
+  detectPrivateLeadTarget,
+  encodeCompositeScoutTargetId,
   ExitStrategyMode,
+  FollowTargetConfig,
+  formatScoutDisplayLabel,
+  getEffectiveSameSymbolMode,
+  getEffectiveScoutCooperationMode,
+  normalizeFollowTargets,
+  resolveLockedMultiTraderScout,
+  resolveScoutDisplayById,
+  SameSymbolMultiTraderMode,
   ScoutAccountConfig,
 } from '../src/copySignal/copySignalTypes';
 import {
@@ -59,6 +71,7 @@ import {
   ScoutLeverageMode,
   ScoutOpenParamsConfig,
 } from './scout/scoutOpenParamsStorage';
+import type { UnifiedRealtimeEvent } from '../src/realtime/realtimeWsTypes';
 
 export interface ScoutConfigPanelProps {
   isOpen: boolean;
@@ -91,6 +104,10 @@ export interface SimTrackSummaryData {
 export interface SimTradeRecordData {
   tradeId: string;
   scoutId: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   track: 'BASELINE' | 'PROTECTED';
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
@@ -107,11 +124,33 @@ export interface SimTradeRecordData {
   timestamp: number;
 }
 
+export interface SimVirtualPositionData {
+  posId: string;
+  traderId?: string;
+  traderNickname?: string;
+  exchange?: 'OKX' | 'BINANCE';
+  lotId?: string;
+  isolationKey?: string;
+  symbol: string;
+  positionSide: 'LONG' | 'SHORT';
+  qty: number;
+  avgEntryPrice: number;
+  notionalUsdt: number;
+  currentMarkPrice: number;
+  unrealizedPnlUsdt: number;
+  unrealizedPnlPct: number;
+  peakPnlPct: number;
+  rescueTakeover: boolean;
+  rescueAddCount: number;
+  openedAt: number;
+}
+
 export interface SimScoutReportData {
   scoutId: string;
   scoutName: string;
   exchange: 'OKX' | 'BINANCE';
   boundTraderNickname?: string;
+  sameSymbolMultiTraderMode?: SameSymbolMultiTraderMode;
   dualTrackCompareEnabled: boolean;
   totalSignalsProcessed: number;
   baseline: SimTrackSummaryData;
@@ -135,6 +174,10 @@ export interface SimScoutReportData {
       isDrawdownControlled: boolean;
       hasHealthyWinOrPf: boolean;
     };
+  };
+  openPositions?: {
+    baseline: SimVirtualPositionData[];
+    protected: SimVirtualPositionData[];
   };
   trades: SimTradeRecordData[];
   lastUpdatedAt: number;
@@ -170,36 +213,70 @@ export interface SimEngineReportData {
 
 export interface MonitorTaskStatusData {
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
   runMode: 'SIMULATION' | 'LIVE';
   exchange: 'OKX' | 'BINANCE';
   connectionMode: 'PUBLIC_DIRECT' | 'HIDDEN_API';
+  leadPortfolioId?: string;
+  boundTraderNickname?: string;
+  targetStatus?: string;
+  isPrivate?: boolean;
+  inviteCode?: string;
+  privateDetectReason?: string;
+  privateRestricted?: boolean;
   status: 'IDLE' | 'CONNECTING' | 'RUNNING' | 'FUSED_DISCONNECTED' | 'PAUSED' | 'ERROR';
   lastSuccessAt?: number;
   lastError?: string;
   rateLimited?: boolean;
   cooldownRemainingMs?: number;
+  fallbackRateLimited?: boolean;
+  fallbackCooldownRemainingMs?: number;
+  fallbackErrorDetail?: string;
   channelMode?: 'WS_PUSH' | 'REST_FALLBACK' | 'AUTH_ERROR' | 'PUBLIC_POLL';
   channelStatusLabel?: string;
   wsConnected?: boolean;
+  wsSubscribedChannels?: string[];
+  wsEndpoint?: string;
+  wsReconnectAttempts?: number;
   lastWsHeartbeatAt?: number;
+  lastWsEventAt?: number;
   lastReconcileAt?: number;
   channelErrorDetail?: string;
+  binanceCopyWalletOnly?: boolean;
   subAccountAvailableUsdt?: number | null;
+  subAccountTotalUsdt?: number | null;
+  subAccountFundingUsdt?: number | null;
+  subAccountUsedMarginUsdt?: number | null;
+  subAccountBalanceError?: string;
   lowBalanceWarning?: boolean;
+  lastProbeTrace?: string[];
+  lastProbeAt?: number;
+  okx59263FallbackActive?: boolean;
   baselineInitialized: boolean;
   baselineCount: number;
   activeTrackedCount: number;
   pendingDebounceCount: number;
   detectedPositions?: Array<{
     symbol: string;
+    instId?: string;
     positionSide: 'LONG' | 'SHORT';
     positionAmt: number;
+    contracts?: number;
     entryPrice: number;
     markPrice: number;
     unRealizedProfit: number;
+    leverage?: number;
+    marginMode?: 'CROSS' | 'ISOLATED';
+    marginUsdt?: number;
+    notionalUsdt?: number;
+    liquidationPrice?: number;
+    openTime?: number;
     updateTime: number;
     source?: string;
+    isHistorical?: boolean;
+    isPrivacyMasked?: boolean;
+    plaintextRestoredFrom?: string;
   }>;
   filterStats: {
     historicalIgnored: number;
@@ -228,13 +305,20 @@ export interface MonitorSnapshotData {
   publicCacheSize: number;
   tasks: MonitorTaskStatusData[];
   rejectedTasks: Array<{ scoutId: string; scoutName: string; reason: string }>;
+  recentWsEvents?: UnifiedRealtimeEvent[];
 }
 
 export interface LivePositionSlotData {
   slotId: string;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
+  traderId?: string;
+  traderNickname?: string;
   boundTraderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
+  tagId?: string;
   exchange: 'OKX' | 'BINANCE';
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
@@ -246,6 +330,7 @@ export interface LivePositionSlotData {
   antiLiqProtected: boolean;
   controlOwner: 'SCOUT_CONTROL' | 'RESCUE_TAKEOVER' | 'INDEPENDENT_TP_SL';
   status: string;
+  openedAt?: number;
   retainedAfterExpiry?: boolean;
 }
 
@@ -253,7 +338,12 @@ export interface LiveBridgeLogData {
   id: string;
   timestamp: number;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   symbol: string;
   action: string;
   level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
@@ -279,6 +369,9 @@ export interface ScoutProExtraConfig {
   runMode?: 'SIMULATION' | 'LIVE';
   connectionMode: ConnectionMode;
   uiExchange: 'OKX' | 'BINANCE';
+  lockedExchange?: 'OKX' | 'BINANCE' | null;
+  sameSymbolMultiTraderMode?: SameSymbolMultiTraderMode;
+  followTargets?: FollowTargetConfig[];
   leadTraderId?: string;
   leadTraderName?: string;
   boundTrader?: {
@@ -290,6 +383,9 @@ export interface ScoutProExtraConfig {
     winRate?: number;
     maxDrawdown?: number;
     scoutScore?: number;
+    isPrivate?: boolean;
+    inviteCode?: string;
+    privateDetectReason?: string;
   };
   // 版块 2：模拟试运行参数
   virtualCapitalUsdt: number;
@@ -324,6 +420,9 @@ export const SCOUT_PRO_EXTRAS_UPDATED_EVENT = 'SCOUT_PRO_EXTRAS_UPDATED';
 export const DEFAULT_EXTRA_CONFIG: ScoutProExtraConfig = {
   connectionMode: 'PUBLIC_DIRECT',
   uiExchange: 'OKX',
+  lockedExchange: null,
+  sameSymbolMultiTraderMode: 'ALL_INDEPENDENT',
+  followTargets: [],
   leverageMode: 'FIXED',
   leverage: 10,
   maxTotalCapitalUsdt: 300,
@@ -349,15 +448,38 @@ export function getBoundLeadTraderDisplay(
   scout?: Partial<ScoutAccountConfig> | null,
   extra?: Partial<ScoutProExtraConfig> | null
 ): { leadTraderId: string; leadTraderName: string } {
+  const targets = normalizeFollowTargets(
+    {
+      ...scout,
+      followTargets:
+        Array.isArray(scout?.followTargets) && scout!.followTargets.length > 0
+          ? scout!.followTargets
+          : extra?.followTargets,
+    },
+    extra?.boundTrader
+  );
+  const activeOrDraining = targets.filter(
+    (t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY'
+  );
+  if (activeOrDraining.length > 1) {
+    const primary = activeOrDraining.find((t) => t.status === 'ACTIVE') || activeOrDraining[0];
+    return {
+      leadTraderId: primary.traderId,
+      leadTraderName: `${primary.nickname} 等${activeOrDraining.length}位`,
+    };
+  }
+  const single = activeOrDraining[0] || targets[0];
   const leadTraderId = String(
-    scout?.leadPortfolioId ||
+    single?.traderId ||
+      scout?.leadPortfolioId ||
       scout?.leadTraderId ||
       extra?.leadTraderId ||
       extra?.boundTrader?.traderId ||
       ''
   ).trim();
   const leadTraderName = String(
-    extra?.boundTrader?.nickname ||
+    single?.nickname ||
+      extra?.boundTrader?.nickname ||
       extra?.leadTraderName ||
       scout?.leadTraderName ||
       scout?.leadInfo?.nickname ||
@@ -514,7 +636,9 @@ export function buildScoutTaskPayloadHelper(
   const resolvedMainCtrl = mainControl ?? loadMainAccountControl();
   const resolvedVirtualCap = resolveScoutVirtualCapitalUsdt(uiEx, ex);
   const followAddEffective = resolvedMainCtrl.addPositionPolicy === 'SYNC_ADD';
-  const ignoreHistoricalEffective = resolvedMainCtrl.initialPositionPolicy !== 'MARKET_CATCHUP';
+  const effectiveInitialPolicy =
+    globalOpenParams.initialPositionPolicy ?? resolvedMainCtrl.initialPositionPolicy;
+  const ignoreHistoricalEffective = effectiveInitialPolicy !== 'MARKET_CATCHUP';
 
   return {
     scoutId: s.id,
@@ -560,14 +684,150 @@ export function buildScoutTaskPayloadHelper(
   };
 }
 
+export function buildScoutMonitorSyncBundle(
+  scouts: ScoutAccountConfig[],
+  extrasMap: Record<string, ScoutProExtraConfig>,
+  globalBlacklist: string[],
+  fallbackRunMode: 'SIMULATION' | 'LIVE',
+  mainControl?: MainAccountControlConfig
+): {
+  mainControlWithMeta: MainAccountControlConfig;
+  taskPayloads: Array<ReturnType<typeof buildScoutTaskPayloadHelper>>;
+} {
+  const resolvedMainCtrl = mainControl ?? loadMainAccountControl();
+  const globalOpenParams = loadGlobalOpenParams();
+  const scoutSameSymbolModes: Record<string, SameSymbolMultiTraderMode> = {};
+  const scoutTargetMetaMap: NonNullable<MainAccountControlConfig['scoutTargetMetaMap']> = {};
+  const taskPayloads: Array<ReturnType<typeof buildScoutTaskPayloadHelper>> = [];
+
+  for (const s of scouts) {
+    const ex = extrasMap[s.id] || DEFAULT_EXTRA_CONFIG;
+    const sameMode = getEffectiveSameSymbolMode(
+      s.sameSymbolMultiTraderMode ?? ex.sameSymbolMultiTraderMode ?? globalOpenParams.sameSymbolMultiTraderMode
+    );
+    scoutSameSymbolModes[s.id] = sameMode;
+
+    const allTargets = normalizeFollowTargets(
+      {
+        ...s,
+        followTargets:
+          Array.isArray(s.followTargets) && s.followTargets.length > 0
+            ? s.followTargets
+            : ex.followTargets,
+      },
+      ex.boundTrader
+    );
+    const monitorableTargets = allTargets.filter(
+      (t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY'
+    );
+
+    if (monitorableTargets.length === 0) {
+      const basePayload = buildScoutTaskPayloadHelper(
+        s,
+        ex,
+        globalBlacklist,
+        fallbackRunMode,
+        resolvedMainCtrl
+      );
+      if (allTargets.some((t) => t.status === 'PAUSED')) {
+        basePayload.enabled = false;
+      }
+      taskPayloads.push(basePayload);
+      continue;
+    }
+
+    const useSingleLegacyTaskId =
+      monitorableTargets.length === 1 &&
+      monitorableTargets[0].status === 'ACTIVE' &&
+      allTargets.length === 1;
+
+    for (const target of monitorableTargets) {
+      const basePayload = buildScoutTaskPayloadHelper(
+        s,
+        {
+          ...ex,
+          uiExchange: target.exchange,
+          connectionMode: target.connectionMode,
+          leadTraderId: target.traderId,
+          leadTraderName: target.nickname,
+        },
+        globalBlacklist,
+        fallbackRunMode,
+        resolvedMainCtrl
+      );
+      const taskId = useSingleLegacyTaskId
+        ? s.id
+        : encodeCompositeScoutTargetId(s.id, target.traderId);
+      const isDraining = target.status === 'DRAINING_CLOSE_ONLY';
+
+      basePayload.scoutId = taskId;
+      basePayload.exchange = target.exchange;
+      basePayload.connectionMode = target.connectionMode;
+      basePayload.leadPortfolioId = target.traderId;
+      basePayload.boundTraderNickname = target.nickname;
+      const targetPrivatePayload = {
+        ...(target.isPrivate !== undefined ? { isPrivate: target.isPrivate } : {}),
+        ...(target.inviteCode ? { inviteCode: target.inviteCode } : {}),
+        ...(target.privateDetectReason ? { privateDetectReason: target.privateDetectReason } : {}),
+      };
+      Object.assign(basePayload, targetPrivatePayload);
+      if (target.apiKey) basePayload.apiKey = target.apiKey;
+      if (target.apiSecret) basePayload.apiSecret = target.apiSecret;
+      if (target.passphrase) basePayload.passphrase = target.passphrase;
+      if (isDraining) {
+        basePayload.followOpen = false;
+        basePayload.followAdd = false;
+        basePayload.followClose = true;
+      }
+
+      scoutTargetMetaMap[taskId] = {
+        parentScoutId: s.id,
+        traderId: target.traderId,
+        traderNickname: target.nickname,
+        exchange: target.exchange,
+        status: target.status,
+        ...targetPrivatePayload,
+      };
+      taskPayloads.push(basePayload);
+    }
+  }
+
+  const lockedInfo = resolveLockedMultiTraderScout(scouts, extrasMap);
+  const effectiveCoopMode = getEffectiveScoutCooperationMode(
+    globalOpenParams.scoutCooperationMode ?? resolvedMainCtrl.scoutCooperationMode
+  );
+  const lockedMultiScoutLabel = lockedInfo.lockedScout
+    ? formatScoutDisplayLabel(lockedInfo.lockedScout)
+    : '';
+
+  return {
+    mainControlWithMeta: {
+      ...resolvedMainCtrl,
+      scoutCooperationMode: effectiveCoopMode,
+      lockedMultiScoutId: lockedInfo.lockedScoutId,
+      lockedMultiScoutLabel,
+      scoutTargetCounts: lockedInfo.scoutTargetCounts,
+      scoutSameSymbolModes,
+      scoutTargetMetaMap,
+    },
+    taskPayloads,
+  };
+}
+
 export interface HiddenApiChannelDisplay {
-  tone: 'WS' | 'FALLBACK' | 'ERROR' | 'PAUSED';
+  tone: 'WS' | 'FALLBACK' | 'ERROR' | 'PAUSED' | 'PRIVATE';
   badgeText: string;
   shortLabel: string;
   timestampText: string;
   errorDetail: string;
   availableUsdt: number | null;
+  totalUsdt: number | null;
+  fundingUsdt: number | null;
+  usedMarginUsdt: number | null;
+  balanceError: string;
   lowBalanceWarning: boolean;
+  isPrivate?: boolean;
+  hasInviteCode?: boolean;
 }
 
 export function resolveHiddenApiChannelDisplay(
@@ -584,34 +844,130 @@ export function resolveHiddenApiChannelDisplay(
     Number.isFinite(task.subAccountAvailableUsdt)
       ? task.subAccountAvailableUsdt
       : null;
+  const totalUsdt =
+    typeof task?.subAccountTotalUsdt === 'number' && Number.isFinite(task.subAccountTotalUsdt)
+      ? task.subAccountTotalUsdt
+      : null;
+  const fundingUsdt =
+    typeof task?.subAccountFundingUsdt === 'number' && Number.isFinite(task.subAccountFundingUsdt)
+      ? task.subAccountFundingUsdt
+      : null;
+  const usedMarginUsdt =
+    typeof task?.subAccountUsedMarginUsdt === 'number' && Number.isFinite(task.subAccountUsedMarginUsdt)
+      ? task.subAccountUsedMarginUsdt
+      : null;
+  const balanceError = (task?.subAccountBalanceError || '').trim();
   const lowBalanceWarning = Boolean(
-    task?.lowBalanceWarning || (availableUsdt !== null && availableUsdt < 20)
+    task?.lowBalanceWarning ||
+      (availableUsdt !== null &&
+        availableUsdt < 20 &&
+        (totalUsdt ?? availableUsdt) < 20 &&
+        (fundingUsdt ?? 0) < 20)
   );
   const errorDetail = (task?.channelErrorDetail || task?.lastError || '').trim();
+  const privateEval = detectPrivateLeadTarget({
+    isPrivate: task?.isPrivate,
+    inviteCode: task?.inviteCode,
+    errorMessage: task?.lastError,
+    channelErrorDetail: task?.channelErrorDetail,
+    privateDetectReason: task?.privateDetectReason,
+  });
+
+  if (task?.privateRestricted || (privateEval.isRestrictedNotice && task?.channelMode !== 'WS_PUSH')) {
+    const syncTime = fmtTime(task?.lastReconcileAt || task?.lastSuccessAt);
+    return {
+      tone: 'PRIVATE',
+      badgeText: privateEval.hasInviteCode
+        ? '🔒 私域带单（已填邀请码）'
+        : '🔑 需邀请码（私域限制）',
+      shortLabel: privateEval.hasInviteCode ? '🔒 私域已填码' : '🔑 需邀请码',
+      timestampText: syncTime ? `最近同步 ${syncTime}` : '私域权限提示（非网络故障）',
+      errorDetail: errorDetail || privateEval.reason || '检测到私域带单特征，请确认邀请码与受邀状态',
+      availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
+      lowBalanceWarning,
+      isPrivate: true,
+      hasInviteCode: privateEval.hasInviteCode,
+    };
+  }
 
   if (task?.channelMode === 'AUTH_ERROR' || task?.status === 'ERROR') {
     const syncTime = fmtTime(task?.lastReconcileAt || task?.lastSuccessAt);
+    const shortCodeMatch = errorDetail.match(/(-20\d{2}|-1\d{3}|501\d{2}|600\d{2})/);
+    const shortReason = shortCodeMatch
+      ? shortCodeMatch[1]
+      : errorDetail.replace(/^[^:：\[]+[:：]\s*/, '').trim().slice(0, 18);
     return {
       tone: 'ERROR',
-      badgeText: '🔴 只读 API 鉴权或网络异常',
-      shortLabel: '🔴 异常',
+      badgeText: shortReason ? `🔴 WS受阻（${shortReason}）` : '🔴 WS受阻（鉴权或网络异常）',
+      shortLabel: '🔴 WS受阻',
       timestampText: syncTime ? `最近检测 ${syncTime}` : '',
       errorDetail,
       availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
       lowBalanceWarning,
+      isPrivate: privateEval.isPrivate,
+      hasInviteCode: privateEval.hasInviteCode,
     };
   }
 
   if (task?.channelMode === 'WS_PUSH' || task?.wsConnected) {
-    const hbTime = fmtTime(task?.lastWsHeartbeatAt || task?.lastReconcileAt || task?.lastSuccessAt);
+    const broadcastTs = task?.lastWsEventAt;
+    const hbTs = task?.lastWsHeartbeatAt || task?.lastReconcileAt || task?.lastSuccessAt;
+    const broadcastTime = fmtTime(broadcastTs);
+    const hbTime = fmtTime(hbTs);
+    const is59263 = Boolean(task?.okx59263FallbackActive);
+    const isCopyWalletOnly = Boolean(task?.exchange === 'BINANCE' && task?.binanceCopyWalletOnly);
+    const isFallbackCooldown = Boolean(task?.exchange === 'BINANCE' && task?.fallbackRateLimited);
+    const fallbackCdSec = task?.fallbackCooldownRemainingMs
+      ? Math.max(1, Math.ceil(task.fallbackCooldownRemainingMs / 1000))
+      : 0;
     return {
-      tone: 'WS',
-      badgeText: '🟢 WS 毫秒推送中',
-      shortLabel: '🟢 WS',
-      timestampText: hbTime ? `最新心跳/同步 ${hbTime}` : '实时毫秒推送在线',
+      tone: isCopyWalletOnly ? 'FALLBACK' : 'WS',
+      badgeText: isCopyWalletOnly
+        ? isFallbackCooldown
+          ? `🟡 带单兜底冷却${fallbackCdSec > 0 ? `(${fallbackCdSec}s)` : ''} · 小号WS在线`
+          : '🟡 跟单子钱包补充对账'
+        : is59263
+          ? '🟢 私有WS实时广播中 · 59263明文融合'
+          : privateEval.isPrivate
+            ? `🟢 私有WS实时广播中 · ${privateEval.shortBadgeText}`
+            : '🟢 私有WS实时广播中',
+      shortLabel: isCopyWalletOnly
+        ? isFallbackCooldown
+          ? '🟡 兜底冷却·WS在线'
+          : '🟡 跟单子钱包对账'
+        : is59263
+          ? '🟢 私有WS·59263'
+          : '🟢 私有WS广播中',
+      timestampText: isCopyWalletOnly
+        ? broadcastTime
+          ? `fapi WS在线 · 最新广播 ${broadcastTime}`
+          : hbTime
+            ? `fapi WS在线 · 最新心跳 ${hbTime}`
+            : isFallbackCooldown
+              ? 'fapi WS在线 · 带单兜底冷却中（小号开平仓不受影响）'
+              : 'fapi WS在线 · 跟单子钱包补充对账中'
+        : broadcastTime
+          ? `最新广播 ${broadcastTime}`
+          : hbTime
+            ? `最新心跳 ${hbTime}`
+            : '实时毫秒广播在线',
       errorDetail,
       availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
       lowBalanceWarning,
+      isPrivate: privateEval.isPrivate,
+      hasInviteCode: privateEval.hasInviteCode,
     };
   }
 
@@ -622,14 +978,28 @@ export function resolveHiddenApiChannelDisplay(
     task?.channelMode === 'REST_FALLBACK'
   ) {
     const syncTime = fmtTime(task?.lastReconcileAt || task?.lastSuccessAt);
+    const is59263 = Boolean(task?.okx59263FallbackActive);
+    const attempts = task?.wsReconnectAttempts ?? 0;
     return {
-      tone: 'FALLBACK',
-      badgeText: '🟡 REST 兜底/重连对账中',
-      shortLabel: '🟡 REST',
-      timestampText: syncTime ? `最近对账 ${syncTime}` : '私有 REST 热备对账中',
+      tone: is59263 ? 'WS' : 'FALLBACK',
+      badgeText: is59263
+        ? '🟢 59263降级·带单员直读 (1.8s)'
+        : privateEval.isPrivate
+          ? `🟡 WS重连中 · ${privateEval.shortBadgeText}`
+          : '🟡 WS重连中',
+      shortLabel: is59263 ? '🟢 59263直读' : '🟡 WS重连中',
+      timestampText: `${attempts > 0 ? `第 ${attempts} 次重连 · ` : ''}${
+        syncTime ? `最近对账 ${syncTime}` : '正在自动重连 WS 主通道'
+      }`,
       errorDetail,
       availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
       lowBalanceWarning,
+      isPrivate: privateEval.isPrivate,
+      hasInviteCode: privateEval.hasInviteCode,
     };
   }
 
@@ -637,10 +1007,16 @@ export function resolveHiddenApiChannelDisplay(
     tone: 'PAUSED',
     badgeText: '⚪ 私有 WS 通道待启动',
     shortLabel: '⚪ 待机',
-    timestampText: '启动侦察兵后将自动建连官方私有 WS + 20s REST 对账',
+    timestampText: '启动侦察兵后将自动建连官方私有 WS + 60s 低频校验',
     errorDetail,
     availableUsdt,
+    totalUsdt,
+    fundingUsdt,
+    usedMarginUsdt,
+    balanceError,
     lowBalanceWarning,
+    isPrivate: privateEval.isPrivate,
+    hasInviteCode: privateEval.hasInviteCode,
   };
 }
 
@@ -654,20 +1030,26 @@ export const HiddenApiChannelStatusCard: React.FC<{
   const badgeClasses =
     info.tone === 'WS'
       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-      : info.tone === 'FALLBACK'
-        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-        : info.tone === 'ERROR'
-          ? 'bg-rose-500/15 text-rose-300 border-rose-500/45'
-          : 'bg-slate-800/80 text-slate-300 border-slate-700';
+      : info.tone === 'PRIVATE'
+        ? info.hasInviteCode
+          ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/45'
+          : 'bg-amber-500/15 text-amber-300 border-amber-500/45'
+        : info.tone === 'FALLBACK'
+          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+          : info.tone === 'ERROR'
+            ? 'bg-rose-500/15 text-rose-300 border-rose-500/45'
+            : 'bg-slate-800/80 text-slate-300 border-slate-700';
 
   const containerClasses =
     info.tone === 'ERROR'
       ? 'bg-rose-950/30 border-rose-500/40'
-      : info.tone === 'WS'
-        ? 'bg-emerald-950/20 border-emerald-500/35'
-        : info.tone === 'FALLBACK'
-          ? 'bg-amber-950/25 border-amber-500/35'
-          : 'bg-slate-950/70 border-slate-800';
+      : info.tone === 'PRIVATE'
+        ? 'bg-indigo-950/25 border-indigo-500/40'
+        : info.tone === 'WS'
+          ? 'bg-emerald-950/20 border-emerald-500/35'
+          : info.tone === 'FALLBACK'
+            ? 'bg-amber-950/25 border-amber-500/35'
+            : 'bg-slate-950/70 border-slate-800';
 
   return (
     <div className={`rounded-xl border ${compact ? 'px-3 py-2' : 'p-3'} space-y-2 text-xs ${containerClasses}`}>
@@ -697,15 +1079,33 @@ export const HiddenApiChannelStatusCard: React.FC<{
         )}
       </div>
 
+      {info.tone === 'PRIVATE' && info.errorDetail && (
+        <div className="text-[11px] text-indigo-200 bg-indigo-950/45 border border-indigo-500/35 rounded-lg px-2.5 py-1.5 leading-relaxed">
+          私域带单说明：{info.errorDetail}
+        </div>
+      )}
+
       {info.tone === 'ERROR' && info.errorDetail && (
-        <div className="text-[11px] text-rose-300 bg-rose-950/45 border border-rose-500/30 rounded-lg px-2.5 py-1.5 leading-relaxed">
-          异常原因：{info.errorDetail}
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-rose-300 bg-rose-950/45 border border-rose-500/30 rounded-lg px-2.5 py-1.5 leading-relaxed">
+            异常原因：{info.errorDetail}
+          </div>
+          <OkxWhitelistIpAlert variant="compact" errorText={info.errorDetail} />
         </div>
       )}
 
       {info.tone === 'FALLBACK' && info.errorDetail && (
-        <div className="text-[11px] text-amber-200/90 leading-relaxed">
-          降级原因：{info.errorDetail}（当前已平滑切换 5s 私有 REST 兜底并自动重连 WS）
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-amber-200/90 leading-relaxed">
+            降级原因：{info.errorDetail}（当前已平滑切换 5s 私有 REST 兜底并自动重连 WS）
+          </div>
+          <OkxWhitelistIpAlert variant="compact" errorText={info.errorDetail} />
+        </div>
+      )}
+
+      {info.tone === 'WS' && info.errorDetail && (
+        <div className="text-[11px] text-amber-200 bg-amber-950/35 border border-amber-500/35 rounded-lg px-2.5 py-1.5 leading-relaxed">
+          通道提示：{info.errorDetail}
         </div>
       )}
 
@@ -869,28 +1269,27 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
   // 拉取阶段三/四双模采集器状态、模拟沙盒战报与实盘桥接状态
   const fetchMonitorAndSimReport = useCallback(async (targetScoutId: string) => {
     try {
-      const [monResp, simResp, liveResp] = await Promise.all([
-        fetch('/api/scout/monitor/state'),
-        fetch(
+      const [monSettled, simSettled, liveSettled] = await Promise.allSettled([
+        resilientFetch('/api/scout/monitor/state', { timeoutMs: 10000, retries: 1, skipHealthProbeOnFail: true }),
+        resilientFetch(
           `/api/scout/simulation/report${
             targetScoutId ? `?scoutId=${encodeURIComponent(targetScoutId)}` : ''
-          }`
+          }`,
+          { timeoutMs: 10000, retries: 1, skipHealthProbeOnFail: true }
         ),
-        fetch('/api/scout/live/state'),
+        resilientFetch('/api/scout/live/state', { timeoutMs: 10000, retries: 1, skipHealthProbeOnFail: true }),
       ]);
-      const [monJson, simJson, liveJson] = await Promise.all([
-        monResp.json().catch(() => null),
-        simResp.json().catch(() => null),
-        liveResp.json().catch(() => null),
-      ]);
-      if (monResp.ok && monJson?.success) {
-        setMonitorSnapshot(monJson);
+      if (monSettled.status === 'fulfilled') {
+        const monJson = await monSettled.value.json().catch(() => null);
+        if (monSettled.value.ok && monJson?.success) setMonitorSnapshot(monJson);
       }
-      if (simResp.ok && simJson?.success) {
-        setSimEngineReport(simJson);
+      if (simSettled.status === 'fulfilled') {
+        const simJson = await simSettled.value.json().catch(() => null);
+        if (simSettled.value.ok && simJson?.success) setSimEngineReport(simJson);
       }
-      if (liveResp.ok && liveJson?.success) {
-        setLiveBridgeState(liveJson);
+      if (liveSettled.status === 'fulfilled') {
+        const liveJson = await liveSettled.value.json().catch(() => null);
+        if (liveSettled.value.ok && liveJson?.success) setLiveBridgeState(liveJson);
       }
     } catch {}
   }, []);
@@ -972,7 +1371,7 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
         );
       });
 
-      const resp = await fetch('/api/scout/monitor/sync', {
+      const resp = await resilientFetch('/api/scout/monitor/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -981,6 +1380,9 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
           activeScoutId: selectedScoutId,
           scouts: payloadScouts,
         }),
+        timeoutMs: 10000,
+        retries: 1,
+        skipHealthProbeOnFail: true,
       });
       const data = await resp.json().catch(() => null);
       if (resp.ok && data?.success) {
@@ -1248,12 +1650,12 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
     if (trader.isPositionPublic) {
       showToast(
         'success',
-        `已为「${activeScout.name}」绑定公开持仓带单员【${trader.nickname}】，已自动切换为免 API 直连模式`
+        `已为「${formatScoutDisplayLabel(activeScout)}」绑定公开持仓带单员【${trader.nickname}】，已自动切换为免 API 直连模式`
       );
     } else {
       showToast(
         'warn',
-        `已为「${activeScout.name}」绑定隐藏持仓带单员【${trader.nickname}】，请填写小号只读 API${
+        `已为「${formatScoutDisplayLabel(activeScout)}」绑定隐藏持仓带单员【${trader.nickname}】，请填写小号只读 API${
           trader.exchange === 'OKX' ? '（含 Passphrase）' : ''
         } 完成监听`
       );
@@ -1323,7 +1725,7 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
       } catch {}
       showToast(
         'success',
-        `已将「${activeScout.name}」切回【模拟沙盒试运行】（若主账号尚有存量实盘仓位，仍保留独立风控保护）`
+        `已将「${formatScoutDisplayLabel(activeScout)}」切回【模拟沙盒试运行】（若主账号尚有存量实盘仓位，仍保留独立风控保护）`
       );
       return;
     }
@@ -1381,7 +1783,7 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
         : '未含防爆仓权限，将仅按基础独立止盈止损执行';
       showToast(
         'success',
-        `「${activeScout.name}」已毕业转实盘并继承全部模拟参数（${protectDesc}，剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
+        `「${formatScoutDisplayLabel(activeScout)}」已毕业转实盘并继承全部模拟参数（${protectDesc}，剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
       );
     } catch {
       showToast('error', '毕业转实盘请求失败，请检查后端服务状态');
@@ -1417,7 +1819,10 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
       const data = await resp.json().catch(() => null);
       if (resp.ok && data?.success) {
         setSimEngineReport(data);
-        showToast('success', `已清零重置「${activeScout.name}」的双轨模拟沙盒账本`);
+        showToast(
+          'success',
+          `已清零重置「${formatScoutDisplayLabel(activeScout)}」的双轨模拟沙盒账本`
+        );
       }
     } catch {
       showToast('error', '重置模拟账本失败，请稍后重试');
@@ -1710,7 +2115,9 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
                       scout.enabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
                     }`}
                   />
-                  <span className="max-w-[120px] truncate">{scout.name}</span>
+                  <span className="max-w-[160px] truncate">
+                    {formatScoutDisplayLabel(scout)}
+                  </span>
                   <span
                     className={`text-[10px] px-1.5 py-0.2 rounded font-bold ${
                       (extra?.runMode || storeState.globalConfig.runMode) === 'LIVE'
@@ -2134,29 +2541,83 @@ export function ScoutConfigWorkbenchBody({
                   );
                 const syncedSnapshot =
                   activeMonitorTask &&
-                  activeMonitorTask.baselineInitialized &&
-                  (activeMonitorTask.status === 'RUNNING' || isRateLimitedTask) &&
-                  Array.isArray(activeMonitorTask.detectedPositions)
+                  (activeMonitorTask.baselineInitialized ||
+                    activeMonitorTask.lastError ||
+                    activeMonitorTask.channelErrorDetail ||
+                    Array.isArray(activeMonitorTask.detectedPositions))
                     ? {
                         isRunning: activeMonitorTask.status === 'RUNNING',
                         isRateLimitedCooldown: isRateLimitedTask,
                         cooldownRemainingMs: activeMonitorTask.cooldownRemainingMs,
                         status: activeMonitorTask.status,
                         lastSuccessAt: activeMonitorTask.lastSuccessAt,
-                        positions: activeMonitorTask.detectedPositions,
+                        lastProbeAt: activeMonitorTask.lastProbeAt,
+                        channelLabel: activeMonitorTask.channelStatusLabel,
+                        okxProbeTrace:
+                          activeMonitorTask.lastProbeTrace || activeScout.okxProbeTrace,
+                        balanceSummary:
+                          typeof activeMonitorTask.subAccountAvailableUsdt === 'number' ||
+                          typeof activeMonitorTask.subAccountTotalUsdt === 'number' ||
+                          typeof activeMonitorTask.subAccountFundingUsdt === 'number' ||
+                          activeMonitorTask.subAccountBalanceError
+                            ? {
+                                totalBalance: Number(
+                                  activeMonitorTask.subAccountTotalUsdt ??
+                                    activeScout.accountBalance?.totalBalance ??
+                                    0
+                                ),
+                                availableMargin: Number(
+                                  activeMonitorTask.subAccountAvailableUsdt ??
+                                    activeScout.accountBalance?.availableMargin ??
+                                    0
+                                ),
+                                usedMargin: Number(
+                                  activeMonitorTask.subAccountUsedMarginUsdt ??
+                                    activeScout.accountBalance?.usedMargin ??
+                                    0
+                                ),
+                                ...(typeof activeMonitorTask.subAccountFundingUsdt === 'number'
+                                  ? { fundingBalance: activeMonitorTask.subAccountFundingUsdt }
+                                  : {}),
+                                ...(activeMonitorTask.subAccountBalanceError
+                                  ? { balanceError: activeMonitorTask.subAccountBalanceError }
+                                  : {}),
+                              }
+                            : activeScout.accountBalance || null,
+                        lastError: activeMonitorTask.lastError,
+                        channelErrorDetail: activeMonitorTask.channelErrorDetail,
+                        positions: Array.isArray(activeMonitorTask.detectedPositions)
+                          ? activeMonitorTask.detectedPositions
+                          : [],
                       }
                     : null;
 
                 return (
                   <div className="pt-2 border-t border-slate-800/80">
                     <TraderLivePositionsDrawer
+                      scoutId={activeScout.id}
                       exchange={resolvedExchange}
                       traderId={resolvedTraderId}
                       isPositionPublic={resolvedIsPublic}
+                      connectionMode={activeExtra.connectionMode}
+                      hiddenApiCredentials={{
+                        apiKey: activeScout.apiKey,
+                        apiSecret: activeScout.apiSecret,
+                        passphrase: activeScout.passphrase,
+                      }}
                       defaultExpanded={true}
                       autoLoad={true}
                       persistKey={`bound:${activeScout.id}:${resolvedExchange}:${resolvedTraderId}`}
                       syncedSnapshot={syncedSnapshot}
+                      onOkxProbeSuccess={(res) => {
+                        copySignalStore.updateScoutPatch(activeScout.id, {
+                          detectedPositions: res.detectedPositions,
+                          ...(res.okxProbeTrace ? { okxProbeTrace: res.okxProbeTrace } : {}),
+                          lastProbeAt: res.timestamp,
+                          lastProbeChannel: res.channelSource || 'REST',
+                          ...(res.accountBalance ? { accountBalance: res.accountBalance } : {}),
+                        });
+                      }}
                       buttonSize="sm"
                     />
                   </div>
@@ -2498,7 +2959,7 @@ export function ScoutConfigWorkbenchBody({
               <TrendingUp size={15} className="text-emerald-400" />
               实时战报对比与转实盘评估
               <span className="px-2 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[10px] font-bold">
-                {activeScout.name}
+                {formatScoutDisplayLabel(activeScout)}
               </span>
               <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-cyan-300 text-[10px] font-bold">
                 带单员：{resolvedBoundLeadName || '未绑定'}
@@ -2777,7 +3238,11 @@ export function ScoutConfigWorkbenchBody({
                           const rowExtra =
                             row.scoutId === activeScout.id ? activeExtra : allExtrasMap[row.scoutId];
                           const resolvedLocal = getBoundLeadTraderDisplay(localScout, rowExtra);
-                          const displayScoutName = localScout?.name || row.scoutName;
+                          const resolvedDisplay = resolveScoutDisplayById(
+                            storeState.scouts,
+                            row.scoutId,
+                            row.scoutName
+                          );
                           const displayTraderName =
                             resolvedLocal.leadTraderName || row.boundTraderNickname || '';
                           return (
@@ -2792,7 +3257,7 @@ export function ScoutConfigWorkbenchBody({
                             >
                               <td className="py-2 px-2 font-black text-amber-400">#{row.rank}</td>
                               <td className="py-2 px-2 font-sans">
-                                <div className="font-bold text-white">{displayScoutName}</div>
+                                <div className="font-bold text-white">{resolvedDisplay.label}</div>
                                 <div className="text-[10px] text-slate-400">
                                   {row.exchange} · 带单员：{displayTraderName || '未绑定带单员'}
                                 </div>
@@ -3030,13 +3495,17 @@ export function ScoutConfigWorkbenchBody({
                                   ? activeExtra
                                   : allExtrasMap[slot.scoutId];
                               const resolvedLocal = getBoundLeadTraderDisplay(localScout, slotExtra);
-                              const displayScoutName = localScout?.name || slot.scoutName;
+                              const resolvedDisplay = resolveScoutDisplayById(
+                                storeState.scouts,
+                                slot.scoutId,
+                                slot.scoutName
+                              );
                               const displayTraderName =
                                 resolvedLocal.leadTraderName || slot.boundTraderNickname || '';
                               return (
                               <tr key={slot.slotId} className="hover:bg-slate-800/35">
                                 <td className="py-1.5 px-2 font-sans">
-                                  <div className="font-bold text-white">{displayScoutName}</div>
+                                  <div className="font-bold text-white">{resolvedDisplay.label}</div>
                                   <div className="text-[10px] text-slate-500">
                                     {slot.exchange}
                                     {displayTraderName ? ` · 带单员：${displayTraderName}` : ''}

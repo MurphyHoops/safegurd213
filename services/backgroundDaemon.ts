@@ -8,6 +8,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export interface DaemonState {
@@ -21,13 +22,36 @@ export interface DaemonState {
   };
 }
 
+function resolveWritableDataDir(): string {
+  const candidates = [
+    path.join(process.cwd(), 'data'),
+    process.env.APPDATA ? path.join(process.env.APPDATA, '0211-savior-trader', 'data') : '',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, '0211-savior-trader', 'data') : '',
+    path.join(os.tmpdir(), '0211-savior-trader-data')
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch (_) {}
+  }
+  return path.join(os.tmpdir(), '0211-savior-trader-data');
+}
+
 class BackgroundDaemon {
-  private dataDir = path.join(process.cwd(), 'data');
-  private positionsFile = path.join(process.cwd(), 'data', 'positions.json');
-  private scannerStateFile = path.join(process.cwd(), 'data', 'scanner_state.json');
+  private dataDir: string;
+  private positionsFile: string;
+  private scannerStateFile: string;
   private isInitialized = false;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private isHeartbeatWriting = false;
 
   constructor() {
+    this.dataDir = resolveWritableDataDir();
+    this.positionsFile = path.join(this.dataDir, 'positions.json');
+    this.scannerStateFile = path.join(this.dataDir, 'scanner_state.json');
     this.ensureDataDir();
   }
 
@@ -41,15 +65,29 @@ class BackgroundDaemon {
     }
   }
 
+  private atomicWriteFileSync(filePath: string, content: string) {
+    const tmpPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  }
+
   public init() {
     if (this.isInitialized) return;
     this.isInitialized = true;
     console.log('🚀 [Background Daemon] 7x24 Unmanned Execution Engine Initialized.');
 
-    // 定时器：每 5 秒自动将最新的权威持仓与状态增量落盘到 /data
-    setInterval(() => {
-      this.persistHeartbeat();
-    }, 5000);
+    // 低频异步心跳（15 秒一次，避免阻塞主事件循环）
+    this.heartbeatTimer = setInterval(() => {
+      void this.persistHeartbeat();
+    }, 15000);
+  }
+
+  public stop() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.isInitialized = false;
   }
 
   /**
@@ -66,7 +104,7 @@ class BackgroundDaemon {
         clearedAt: safePositions.length === 0 ? (clearedAt || now) : (clearedAt || 0),
         positions: safePositions
       };
-      fs.writeFileSync(this.positionsFile, JSON.stringify(payload, null, 2), 'utf-8');
+      this.atomicWriteFileSync(this.positionsFile, JSON.stringify(payload, null, 2));
     } catch (e) {
       console.error('❌ [Daemon Storage] Failed to persist positions:', e);
     }
@@ -113,7 +151,7 @@ class BackgroundDaemon {
       }
       currentState[stateKey] = data;
       currentState.lastUpdated = Date.now();
-      fs.writeFileSync(this.scannerStateFile, JSON.stringify(currentState, null, 2), 'utf-8');
+      this.atomicWriteFileSync(this.scannerStateFile, JSON.stringify(currentState, null, 2));
     } catch (e) {
       console.error('❌ [Daemon Storage] Failed to persist scanner state:', e);
     }
@@ -133,26 +171,27 @@ class BackgroundDaemon {
     return null;
   }
 
-  private persistHeartbeat() {
+  private async persistHeartbeat() {
+    if (this.isHeartbeatWriting) return;
+    this.isHeartbeatWriting = true;
     try {
       const mem = process.memoryUsage();
       const heartbeatLog = path.join(this.dataDir, 'daemon_status.log');
       const now = new Date().toISOString().replace('T', ' ').replace('Z', '');
       const logLine = `[${now}] [DAEMON_ALIVE] Uptime: ${Math.round(process.uptime())}s | RSS: ${Math.round(mem.rss / 1024 / 1024)}MB | Heap: ${Math.round(mem.heapUsed / 1024 / 1024)}MB\n`;
-      
-      // 追加守护心跳日志
-      fs.appendFileSync(heartbeatLog, logLine, 'utf-8');
 
-      // 仅保持最后 2000 行
-      if (fs.existsSync(heartbeatLog)) {
-        const stat = fs.statSync(heartbeatLog);
-        if (stat.size > 2 * 1024 * 1024) { // 2MB 轮转
-          const content = fs.readFileSync(heartbeatLog, 'utf-8');
-          const lines = content.split('\n').slice(-1000).join('\n');
-          fs.writeFileSync(heartbeatLog, lines, 'utf-8');
-        }
+      await fs.promises.appendFile(heartbeatLog, logLine, 'utf-8');
+
+      const stat = await fs.promises.stat(heartbeatLog).catch(() => null);
+      if (stat && stat.size > 2 * 1024 * 1024) {
+        const content = await fs.promises.readFile(heartbeatLog, 'utf-8');
+        const lines = content.split('\n').slice(-1000).join('\n') + '\n';
+        await fs.promises.writeFile(heartbeatLog, lines, 'utf-8');
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      this.isHeartbeatWriting = false;
+    }
   }
 }
 

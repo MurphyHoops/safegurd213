@@ -189,6 +189,9 @@ export function analyzeList4Momentum(
         // ⚡ 复活与休眠状态闭锁感知：杜绝等待前NK期间的跨Tick离散跳闪
         const wasDormantOrRevived = item.momentum?.status === 'DORMANT' || item.momentum?.status === 'REVIVED' || (item as any).isDormant === true;
 
+        const antiChaseEnabled = config?.enableAntiChase === true;
+        const fuse1440Enabled = config?.enable1440Fuse === true;
+
         if (config.enableThresholds === true) {
             if (item.direction === 'LONG') {
                 const isDefenseBroken = currentPrice < midPoint;
@@ -212,7 +215,7 @@ export function analyzeList4Momentum(
                     momentumStatus = 'INVALID';
                     invalidReason = `【信号寿命耗尽】已达寿命根数(${Math.floor(lag)} >= ${list2Retention})`;
                 } else if (isBreakout) {
-                    if (isLongOverDeviated && config.enableAntiChase === true) {
+                    if (isLongOverDeviated) {
                         momentumStatus = 'INVALID';
                         invalidReason = `【突破偏离过大】价格超出 ${maxDevPct}% 振幅缓冲区 [${currentPrice.toFixed(4)} > ${maxAllowedLongPrice.toFixed(4)}]`;
                     } else if (!is3KPassed) {
@@ -258,7 +261,7 @@ export function analyzeList4Momentum(
                     momentumStatus = 'INVALID';
                     invalidReason = `【信号寿命耗尽】已达寿命根数(${Math.floor(lag)} >= ${list2Retention})`;
                 } else if (isBreakout) {
-                    if (isShortOverDeviated && config.enableAntiChase === true) {
+                    if (isShortOverDeviated) {
                         momentumStatus = 'INVALID';
                         invalidReason = `【突破偏离过大】价格跌破 ${maxDevPct}% 振幅缓冲区 [${currentPrice.toFixed(4)} < ${minAllowedShortPrice.toFixed(4)}]`;
                     } else if (!is3KPassed) {
@@ -281,6 +284,15 @@ export function analyzeList4Momentum(
                         momentumStatus = 'PENDING';
                     }
                 }
+            }
+        } else {
+            // 阈值限制关闭时：不再校验中轴防守与突破阈值，直接进入触发判断（仍尊重单独开启的前NK突破/5K推进/1440M熔断等独立开关）
+            if (!is3KPassed) {
+                momentumStatus = 'PENDING';
+                invalidReason = `【等待前${kCount}K突破】未越过前${kCount}K${item.direction === 'LONG' ? '高点' : '低点'}: ${formatN(item.direction === 'LONG' ? maxCloseN : minCloseN)}`;
+            } else {
+                momentumStatus = 'TRIGGERED';
+                invalidReason = '阈值限制已关闭：直通触发';
             }
         }
 
@@ -325,8 +337,8 @@ export function analyzeList4Momentum(
             }
         }
 
-        // 🚀 1440分钟 (24小时) 动能双层熔断门禁 (防过热/过冷 + 防追高/追跌)
-        if (config.enable1440Fuse !== false && momentumStatus !== 'INVALID') {
+        // 🚀 1440分钟 (24小时) 动能双层熔断门禁 (仅在明确开启 enable1440Fuse === true 时生效)
+        if (fuse1440Enabled && momentumStatus !== 'INVALID') {
             const { maxHigh1440, minLow1440, isValid } = get1440Extremes(item);
             if (isValid && currentPrice > 0) {
                 const longMaxAmp = config.fuse1440Config?.longMaxAmplitude ?? 15;
@@ -364,9 +376,20 @@ export function analyzeList4Momentum(
             }
         }
 
-        const isAnyFuseEnabled = !!(config.enableAntiChase || config.enableThrust || config.enableAutoDirGuard || config.enableAdvancedFilter || config.enable1440Fuse);
-        let fuseBlocked = isAnyFuseEnabled ? (item.fuseLatched || item.fuseBlocked || false) : false;
-        let fuseReason = (isAnyFuseEnabled && (item.fuseLatched || item.fuseBlocked)) ? (item.fuseReason || '已锁定') : '';
+        const isAnyFuseEnabled = !!(antiChaseEnabled || config?.enableThrust === true || config?.enableAutoDirGuard === true || config?.enableAdvancedFilter === true || fuse1440Enabled);
+        const rawCachedReason = item.fuseReason || '';
+        const isCachedAntiChaseReason = rawCachedReason.includes('追高') || rawCachedReason.includes('追跌');
+        const isCachedOverDeviatedReason = rawCachedReason.includes('偏离过大');
+        const isCached1440Reason = rawCachedReason.includes('1440M') || rawCachedReason.includes('1440分钟');
+        const thresholdsEnabled = config?.enableThresholds === true;
+        const canInheritCachedFuse =
+            isAnyFuseEnabled &&
+            !!(item.fuseLatched || item.fuseBlocked) &&
+            (!isCachedAntiChaseReason || antiChaseEnabled) &&
+            (!isCachedOverDeviatedReason || thresholdsEnabled) &&
+            (!isCached1440Reason || fuse1440Enabled);
+        let fuseBlocked = canInheritCachedFuse;
+        let fuseReason = canInheritCachedFuse ? (rawCachedReason || '已锁定') : '';
 
         if (momentumStatus === 'INVALID') {
             fuseBlocked = true;
@@ -386,7 +409,7 @@ export function analyzeList4Momentum(
             },
             fuseBlocked,
             fuseReason,
-            fuseDetails: isAnyFuseEnabled ? item.fuseDetails : undefined
+            fuseDetails: canInheritCachedFuse ? item.fuseDetails : undefined
         };
     }).filter(Boolean) as ScannerItem[];
 }

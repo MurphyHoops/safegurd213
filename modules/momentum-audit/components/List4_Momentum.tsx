@@ -68,14 +68,6 @@ const List4_Momentum: React.FC<Props> = ({ config, setConfig, list4, list3Config
     // 🛡️ [方案 1: DOM 节点防爆与按需物理渲染上限 - 默认初始显示前 30 个信号卡片]
     const [visibleWaitingCount, setVisibleWaitingCount] = useState(30);
 
-    if (!list3Config) {
-        return (
-            <div className={`flex flex-col h-full bg-slate-900 border-r border-slate-800 ${COLUMN_WIDTH_CLASS} items-center justify-center`}>
-                <span className="text-xs text-slate-500 flex items-center gap-2"><AlertTriangle size={12}/> 等待上游模块初始化...</span>
-            </div>
-        );
-    }
-
     return (
         <ErrorBoundary moduleName="动能审计">
             <div className={`flex flex-col h-full bg-slate-900 border-r border-slate-800 ${COLUMN_WIDTH_CLASS}`}>

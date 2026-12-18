@@ -21,9 +21,28 @@ import {
   copySignalStore,
   getNextDefaultScoutName,
 } from '../src/copySignal/copySignalStore';
+import { dualExchangeWsClient } from '../src/realtime/dualExchangeWsClient';
+import { scoutRealtimeEventBus } from '../src/realtime/scoutRealtimeEventBus';
+import { scoutSseClient } from '../src/realtime/scoutSseClient';
+import { formatFetchErrorMessage, resilientFetch } from '../src/utils/apiFetch';
+import { OkxWhitelistIpAlert } from './scout/OkxWhitelistIpAlert';
 import {
+  ArchivedFollowTargetRecord,
   CopySignalPersistedState,
+  detectPrivateLeadTarget,
+  FollowTargetConfig,
+  formatScoutDisplayLabel,
+  getEffectiveSameSymbolMode,
+  getEffectiveScoutCooperationMode,
+  LockedScoutExchange,
+  normalizeFollowTargets,
+  normalizeScoutRemark,
+  parseScoutTargetKey,
+  resolveLockedMultiTraderScout,
+  resolveScoutLockedExchange,
+  SameSymbolMultiTraderMode,
   ScoutAccountConfig,
+  ScoutCooperationMode,
   ScoutExchangeType,
   ScoutLeadInfo,
 } from '../src/copySignal/copySignalTypes';
@@ -32,6 +51,7 @@ import {
   LeadTraderSearchModal,
   RadarScoutSlotOption,
   RadarViewTab,
+  SearchAssignmentIntent,
   StandardizedLeadTrader,
 } from './LeadTraderSearchModal';
 import {
@@ -41,6 +61,7 @@ import {
 } from './TierAndActivationModal';
 import {
   BEGINNER_PRESETS,
+  buildScoutMonitorSyncBundle,
   buildScoutTaskPayloadHelper,
   ConnectionMode,
   DEFAULT_EXTRA_CONFIG,
@@ -73,6 +94,7 @@ import {
   getDefaultVirtualCapitalByExchange,
   GLOBAL_OPEN_PARAMS_STORAGE_KEY,
   GLOBAL_OPEN_PARAMS_UPDATED_EVENT,
+  InitialPositionPolicy,
   loadGlobalOpenParams,
   loadMainAccountControl,
   MAIN_CONTROL_STORAGE_KEY,
@@ -208,6 +230,30 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [searchModalInitialTab, setSearchModalInitialTab] =
     useState<RadarViewTab>('DISCOVERY');
+  const [searchAssignmentIntent, setSearchAssignmentIntent] = useState<SearchAssignmentIntent>({
+    mode: 'DEFAULT',
+  });
+  const [platformConflictModal, setPlatformConflictModal] = useState<{
+    trader: StandardizedLeadTrader;
+    scoutId: string;
+    currentLockedExchange: LockedScoutExchange;
+    intentMode: 'DEFAULT' | 'ADD' | 'SWITCH';
+    replacingTargetId?: string;
+    openPositionsCount: number;
+  } | null>(null);
+  const [switchOrAddModal, setSwitchOrAddModal] = useState<{
+    trader: StandardizedLeadTrader;
+    scoutId: string;
+    existingTargets: FollowTargetConfig[];
+    openPositionsCount: number;
+  } | null>(null);
+  const [switchDrainConfirmModal, setSwitchDrainConfirmModal] = useState<{
+    trader: StandardizedLeadTrader;
+    scoutId: string;
+    targetsToReplace: FollowTargetConfig[];
+    replacingTargetId?: string;
+    openPositionsCount: number;
+  } | null>(null);
   const [tierModalOpen, setTierModalOpen] = useState(false);
   const [tierModalInitTier, setTierModalInitTier] = useState<ScoutTier>('ADVANCED');
   const [tierModalInitAntiLiq, setTierModalInitAntiLiq] = useState(false);
@@ -426,68 +472,261 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     } catch {}
   }, []);
 
-  const fetchMonitorAndSimReport = useCallback(async (targetScoutId: string) => {
-    try {
-      const [monResp, simResp, liveResp] = await Promise.all([
-        fetch('/api/scout/monitor/state'),
-        fetch(
-          `/api/scout/simulation/report${
-            targetScoutId ? `?scoutId=${encodeURIComponent(targetScoutId)}` : ''
-          }`
-        ),
-        fetch('/api/scout/live/state'),
-      ]);
-      const [monJson, simJson, liveJson] = await Promise.all([
-        monResp.json().catch(() => null),
-        simResp.json().catch(() => null),
-        liveResp.json().catch(() => null),
-      ]);
-      if (monResp.ok && monJson?.success) {
-        setMonitorSnapshot(monJson);
+  const [monitorSyncError, setMonitorSyncError] = useState<string | null>(null);
+
+  const applyMonitorSnapshotPayload = useCallback((monJson: any) => {
+    if (!monJson) return;
+    setMonitorSnapshot(monJson);
+    setMonitorSyncError(null);
+    dualExchangeWsClient.ingestBackendSnapshot(monJson);
+    // 将后台 HIDDEN_API 探测到的最新余额、资金账户余额、探测轨迹与实时持仓回写至前端 store，避免界面停留旧持仓或旧 0.00
+    if (Array.isArray(monJson.tasks)) {
+      const currentScouts = copySignalStore.getState().scouts;
+      const tasksByParentId = new Map<string, any[]>();
+      for (const t of monJson.tasks) {
+        if (t.connectionMode !== 'HIDDEN_API') continue;
+        const pid = String(t.parentScoutId || t.scoutId || '');
+        if (!pid) continue;
+        const bucket = tasksByParentId.get(pid);
+        if (bucket) bucket.push(t);
+        else tasksByParentId.set(pid, [t]);
       }
-      if (simResp.ok && simJson?.success) {
-        setSimEngineReport(simJson);
+
+      for (const [targetId, groupTasks] of tasksByParentId.entries()) {
+        const existing = currentScouts.find((s) => s.id === targetId);
+        if (!existing) continue;
+
+        const primaryTask = groupTasks.find((t) => t.scoutId === targetId) || groupTasks[0];
+        const hasBalNum =
+          typeof primaryTask.subAccountAvailableUsdt === 'number' ||
+          typeof primaryTask.subAccountTotalUsdt === 'number' ||
+          typeof primaryTask.subAccountFundingUsdt === 'number' ||
+          Boolean(primaryTask.subAccountBalanceError);
+
+        const activeGroupTasks = groupTasks.filter((t) => t.status !== 'PAUSED');
+        let nextDetected: NonNullable<typeof existing.detectedPositions> | null = null;
+        if (activeGroupTasks.length > 0 && activeGroupTasks.every((t) => Array.isArray(t.detectedPositions))) {
+          const dedupMap = new Map<string, any>();
+          for (const gt of activeGroupTasks) {
+            for (const p of gt.detectedPositions || []) {
+              if (!p || Number(p.positionAmt || 0) <= 0) continue;
+              const sym = String(p.symbol || '').toUpperCase();
+              const side = (p.positionSide === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT';
+              const key = `${sym}_${side}`;
+              if (!dedupMap.has(key)) {
+                dedupMap.set(key, {
+                  symbol: sym,
+                  ...(typeof p.instId === 'string' && p.instId ? { instId: p.instId } : {}),
+                  positionSide: side,
+                  positionAmt: Math.abs(Number(p.positionAmt || 0)),
+                  ...(Number(p.contracts || 0) > 0 ? { contracts: Number(p.contracts) } : {}),
+                  entryPrice: Number(p.entryPrice || 0),
+                  markPrice: Number(p.markPrice || p.entryPrice || 0),
+                  unRealizedProfit: Number(p.unRealizedProfit || 0),
+                  ...(Number(p.leverage || 0) > 0 ? { leverage: Number(p.leverage) } : {}),
+                  ...(p.marginMode === 'ISOLATED' || p.marginMode === 'CROSS'
+                    ? { marginMode: p.marginMode as 'CROSS' | 'ISOLATED' }
+                    : {}),
+                  ...(Number(p.marginUsdt || 0) > 0 ? { marginUsdt: Number(p.marginUsdt) } : {}),
+                  ...(Number(p.notionalUsdt || 0) > 0 ? { notionalUsdt: Number(p.notionalUsdt) } : {}),
+                  ...(Number(p.liquidationPrice || 0) > 0
+                    ? { liquidationPrice: Number(p.liquidationPrice) }
+                    : {}),
+                  ...(Number(p.openTime || 0) > 0 ? { openTime: Number(p.openTime) } : {}),
+                  updateTime: Number(p.updateTime || gt.lastSuccessAt || Date.now()),
+                  source: typeof p.source === 'string' ? p.source : undefined,
+                  ...(p.isPrivacyMasked ? { isPrivacyMasked: true } : {}),
+                  ...(typeof p.plaintextRestoredFrom === 'string' && p.plaintextRestoredFrom
+                    ? { plaintextRestoredFrom: p.plaintextRestoredFrom }
+                    : {}),
+                });
+              }
+            }
+          }
+          nextDetected = Array.from(dedupMap.values());
+        } else if (groupTasks.length > 0 && activeGroupTasks.length === 0) {
+          nextDetected = [];
+        }
+
+        if (!hasBalNum && !Array.isArray(primaryTask.lastProbeTrace) && nextDetected === null) continue;
+        const nextAvail =
+          typeof primaryTask.subAccountAvailableUsdt === 'number'
+            ? primaryTask.subAccountAvailableUsdt
+            : existing.accountBalance?.availableMargin ?? 0;
+        const nextTotal =
+          typeof primaryTask.subAccountTotalUsdt === 'number'
+            ? primaryTask.subAccountTotalUsdt
+            : existing.accountBalance?.totalBalance ?? nextAvail;
+        const nextUsed =
+          typeof primaryTask.subAccountUsedMarginUsdt === 'number'
+            ? primaryTask.subAccountUsedMarginUsdt
+            : existing.accountBalance?.usedMargin ?? 0;
+        const nextFund =
+          typeof primaryTask.subAccountFundingUsdt === 'number'
+            ? primaryTask.subAccountFundingUsdt
+            : existing.accountBalance?.fundingBalance;
+        const nextBalErr = primaryTask.subAccountBalanceError || undefined;
+        const balChanged =
+          hasBalNum &&
+          (!existing.accountBalance ||
+            existing.accountBalance.availableMargin !== nextAvail ||
+            existing.accountBalance.totalBalance !== nextTotal ||
+            existing.accountBalance.usedMargin !== nextUsed ||
+            existing.accountBalance.fundingBalance !== nextFund ||
+            existing.accountBalance.balanceError !== nextBalErr);
+        const traceChanged =
+          Array.isArray(primaryTask.lastProbeTrace) &&
+          JSON.stringify(primaryTask.lastProbeTrace) !== JSON.stringify(existing.okxProbeTrace || []);
+        const posChanged =
+          nextDetected !== null &&
+          (primaryTask.status === 'RUNNING' ||
+            primaryTask.status === 'PAUSED' ||
+            (Array.isArray(existing.detectedPositions) && existing.detectedPositions.length > 0 && nextDetected.length === 0)) &&
+          JSON.stringify(
+            nextDetected.map((x: any) => [
+              x.symbol,
+              x.positionSide,
+              x.positionAmt,
+              x.entryPrice,
+              Boolean(x.isPrivacyMasked),
+              x.plaintextRestoredFrom || '',
+            ])
+          ) !==
+            JSON.stringify(
+              (existing.detectedPositions || []).map((x) => [
+                x.symbol,
+                x.positionSide,
+                x.positionAmt,
+                x.entryPrice,
+                Boolean(x.isPrivacyMasked),
+                x.plaintextRestoredFrom || '',
+              ])
+            );
+        if (balChanged || traceChanged || posChanged) {
+          copySignalStore.updateScoutPatch(existing.id, {
+            ...(balChanged
+              ? {
+                  accountBalance: {
+                    totalBalance: nextTotal,
+                    availableMargin: nextAvail,
+                    usedMargin: nextUsed,
+                    ...(nextFund !== undefined ? { fundingBalance: nextFund } : {}),
+                    ...(nextBalErr ? { balanceError: nextBalErr } : {}),
+                    balanceUpdatedAt: primaryTask.lastProbeAt || primaryTask.lastSuccessAt || Date.now(),
+                  },
+                }
+              : {}),
+            ...(posChanged && nextDetected ? { detectedPositions: nextDetected } : {}),
+            ...(traceChanged ? { okxProbeTrace: primaryTask.lastProbeTrace } : {}),
+            ...(primaryTask.lastProbeAt ? { lastProbeAt: primaryTask.lastProbeAt } : {}),
+            ...(primaryTask.channelMode ? { lastProbeChannel: primaryTask.channelMode } : {}),
+          });
+        }
       }
-      if (liveResp.ok && liveJson?.success) {
-        setLiveBridgeState(liveJson);
-      }
-    } catch {}
+    }
   }, []);
 
-  const syncTasksToBackend = useCallback(async () => {
+  const fetchMonitorAndSimReport = useCallback(async (targetScoutId: string) => {
+    try {
+      const [monSettled, simSettled, liveSettled] = await Promise.allSettled([
+        resilientFetch('/api/scout/monitor/state', { timeoutMs: 10000, retries: 2 }),
+        resilientFetch(
+          `/api/scout/simulation/report${
+            targetScoutId ? `?scoutId=${encodeURIComponent(targetScoutId)}` : ''
+          }`,
+          { timeoutMs: 10000, retries: 1, skipHealthProbeOnFail: true }
+        ),
+        resilientFetch('/api/scout/live/state', {
+          timeoutMs: 10000,
+          retries: 1,
+          skipHealthProbeOnFail: true,
+        }),
+      ]);
+
+      if (monSettled.status === 'fulfilled') {
+        const monResp = monSettled.value;
+        const monJson = await monResp.json().catch(() => null);
+        if (monResp.ok && monJson?.success) {
+          applyMonitorSnapshotPayload(monJson);
+        } else {
+          setMonitorSyncError(monJson?.error || `获取采集器状态失败 (HTTP ${monResp.status})`);
+        }
+      } else {
+        setMonitorSyncError(
+          formatFetchErrorMessage(monSettled.reason, '轮询后台侦察兵监控状态网络异常')
+        );
+      }
+
+      if (simSettled.status === 'fulfilled') {
+        const simResp = simSettled.value;
+        const simJson = await simResp.json().catch(() => null);
+        if (simResp.ok && simJson?.success) {
+          setSimEngineReport(simJson);
+        }
+      }
+      if (liveSettled.status === 'fulfilled') {
+        const liveResp = liveSettled.value;
+        const liveJson = await liveResp.json().catch(() => null);
+        if (liveResp.ok && liveJson?.success) {
+          setLiveBridgeState(liveJson);
+        }
+      }
+    } catch (err: any) {
+      setMonitorSyncError(formatFetchErrorMessage(err, '轮询后台侦察兵监控状态网络异常'));
+    }
+  }, [applyMonitorSnapshotPayload]);
+
+  const syncTasksToBackend = useCallback(async (forceReconcile = false) => {
     try {
       const state = copySignalStore.getState();
       const extras = loadProExtrasMap();
       const latestMainCtrl = loadMainAccountControl();
-      const payloadScouts = state.scouts.map((s) => {
-        const ex = extras[s.id] || DEFAULT_EXTRA_CONFIG;
-        return buildScoutTaskPayloadHelper(
-          s,
-          ex,
-          state.globalConfig.symbolBlacklist || [],
-          state.globalConfig.runMode,
-          latestMainCtrl
-        );
-      });
+      const syncBundle = buildScoutMonitorSyncBundle(
+        state.scouts,
+        extras,
+        state.globalConfig.symbolBlacklist || [],
+        state.globalConfig.runMode,
+        latestMainCtrl
+      );
 
-      const resp = await fetch('/api/scout/monitor/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          runMode: state.globalConfig.runMode,
-          globalBlacklist: state.globalConfig.symbolBlacklist || [],
-          activeScoutId: selectedScoutIdRef.current,
-          mainControl: latestMainCtrl,
-          scouts: payloadScouts,
-        }),
-      });
+      const postSync = (withReconcile: boolean) =>
+        resilientFetch('/api/scout/monitor/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            runMode: state.globalConfig.runMode,
+            globalBlacklist: state.globalConfig.symbolBlacklist || [],
+            activeScoutId: selectedScoutIdRef.current,
+            mainControl: syncBundle.mainControlWithMeta,
+            scouts: syncBundle.taskPayloads,
+            ...(withReconcile ? { forceReconcile: true } : {}),
+          }),
+          timeoutMs: withReconcile ? 16000 : 10000,
+          retries: withReconcile ? 1 : 2,
+        });
+
+      let resp: Response;
+      try {
+        resp = await postSync(forceReconcile);
+      } catch (firstErr) {
+        if (!forceReconcile) throw firstErr;
+        resp = await postSync(false);
+      }
+
       const data = await resp.json().catch(() => null);
       if (resp.ok && data?.success) {
-        if (data.monitor) setMonitorSnapshot(data.monitor);
+        if (data.monitor) {
+          applyMonitorSnapshotPayload(data.monitor);
+        }
         if (data.simulation) setSimEngineReport(data.simulation);
+        setMonitorSyncError(null);
+      } else {
+        setMonitorSyncError(data?.error || `同步后台采集任务失败 (HTTP ${resp.status})`);
       }
-    } catch {}
-  }, []);
+    } catch (err: any) {
+      setMonitorSyncError(formatFetchErrorMessage(err, '同步后台采集任务网络异常'));
+    }
+  }, [applyMonitorSnapshotPayload]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -525,12 +764,64 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   ]);
 
   useEffect(() => {
+    dualExchangeWsClient.syncScouts(storeState.scouts);
+  }, [storeState.scouts]);
+
+  useEffect(() => {
+    dualExchangeWsClient.registerScoutBackendReconnectHandler(() => {
+      void syncTasksToBackend(true);
+    });
+    return () => {
+      dualExchangeWsClient.registerScoutBackendReconnectHandler(null);
+    };
+  }, [syncTasksToBackend]);
+
+  useEffect(() => {
     if (!isVisible) return;
+    let queued = false;
+    const scheduleRefresh = () => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+      });
+    };
+    const unsubBus = scoutRealtimeEventBus.subscribeEvents((evt) => {
+      if (
+        evt.eventType === 'OPEN' ||
+        evt.eventType === 'ADD' ||
+        evt.eventType === 'REDUCE' ||
+        evt.eventType === 'CLOSE' ||
+        evt.eventType === 'FILL' ||
+        evt.eventType === 'RECONNECT_RECONCILE' ||
+        evt.eventType === 'STATUS_CHANGE'
+      ) {
+        scheduleRefresh();
+      }
+    });
+    const unsubSse = scoutSseClient.subscribe((msg) => {
+      if (msg.kind === 'monitor') {
+        if (msg.data && Array.isArray(msg.data.tasks)) {
+          // 0ms SSE 直推快照：无需再发 HTTP GET 等待回传
+          applyMonitorSnapshotPayload(msg.data);
+          return;
+        }
+        scheduleRefresh();
+      } else if (msg.kind === 'live' || msg.kind === 'sim') {
+        scheduleRefresh();
+      }
+    });
     const interval = window.setInterval(() => {
       void fetchMonitorAndSimReport(selectedScoutIdRef.current);
     }, 3000);
-    return () => window.clearInterval(interval);
-  }, [isVisible, fetchMonitorAndSimReport]);
+    return () => {
+      unsubBus();
+      unsubSse();
+      queued = false;
+      window.clearInterval(interval);
+    };
+  }, [isVisible, fetchMonitorAndSimReport, applyMonitorSnapshotPayload]);
 
   // 自动确保至少有 1 路侦察兵（默认自带 侦察兵1 · 公开免 API 直连）
   useEffect(() => {
@@ -549,6 +840,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         leadPortfolioId: '',
         leadTraderId: '',
         leadTraderName: '',
+        lockedExchange: null,
+        sameSymbolMultiTraderMode: initDefaults.sameSymbolMultiTraderMode ?? 'ALL_INDEPENDENT',
+        followTargets: [],
+        archivedFollowTargets: [],
         enabled: false,
         sizingMode: initDefaults.sizingMode,
         sizeRatio: initDefaults.sizeRatio,
@@ -568,6 +863,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           ...DEFAULT_EXTRA_CONFIG,
           connectionMode: 'PUBLIC_DIRECT',
           uiExchange: 'OKX',
+          lockedExchange: null,
+          sameSymbolMultiTraderMode: initDefaults.sameSymbolMultiTraderMode ?? 'ALL_INDEPENDENT',
+          followTargets: [],
           virtualCapitalUsdt: getDefaultVirtualCapitalByExchange('OKX'),
           virtualCapitalCustomized: false,
           leverageMode: initDefaults.leverageMode,
@@ -690,6 +988,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       leadPortfolioId: '',
       leadTraderId: '',
       leadTraderName: '',
+      lockedExchange: null,
+      sameSymbolMultiTraderMode: initDefaults.sameSymbolMultiTraderMode ?? 'ALL_INDEPENDENT',
+      followTargets: [],
+      archivedFollowTargets: [],
       enabled: false,
       sizingMode: initDefaults.sizingMode,
       sizeRatio: initDefaults.sizeRatio,
@@ -709,6 +1011,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         ...DEFAULT_EXTRA_CONFIG,
         connectionMode: 'PUBLIC_DIRECT',
         uiExchange: 'OKX',
+        lockedExchange: null,
+        sameSymbolMultiTraderMode: initDefaults.sameSymbolMultiTraderMode ?? 'ALL_INDEPENDENT',
+        followTargets: [],
         virtualCapitalUsdt: getDefaultVirtualCapitalByExchange('OKX'),
         virtualCapitalCustomized: false,
         leverageMode: initDefaults.leverageMode,
@@ -796,7 +1101,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         connectionMode: 'HIDDEN_API',
         uiExchange: payload.exchange,
       });
-      showToast('success', `已保存「${target.name}」的 ${payload.exchange} 小号只读 API 配置`);
+      showToast(
+        'success',
+        `已保存「${formatScoutDisplayLabel(target)}」的 ${payload.exchange} 小号只读 API 配置`
+      );
     },
     [storeState.scouts, updateScoutExtraById, showToast]
   );
@@ -806,10 +1114,325 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     void syncTasksToBackend();
   }, [syncTasksToBackend]);
 
-  // 指派全网带单员给指定侦察兵（保留 ① 区配置的通道属性并执行防呆校验；新指派带单员默认沿用全局开仓参数 + 平台默认模拟本金）
+  const getScoutNormalizedTargets = useCallback(
+    (scout: ScoutAccountConfig, extra?: ScoutProExtraConfig): FollowTargetConfig[] => {
+      return normalizeFollowTargets(
+        {
+          ...scout,
+          followTargets:
+            Array.isArray(scout.followTargets) && scout.followTargets.length > 0
+              ? scout.followTargets
+              : extra?.followTargets,
+        },
+        extra?.boundTrader
+      );
+    },
+    []
+  );
+
+  const getOpenPositionsCountForTarget = useCallback(
+    (scoutId: string, traderId?: string): number => {
+      let count = 0;
+      const storeSlots = copySignalStore.getState().slots;
+      const matchedSlotIds = new Set<string>();
+      for (const slot of storeSlots) {
+        if (slot.status !== 'ACTIVE') continue;
+        const parent = parseScoutTargetKey(slot.scoutId).parentScoutId;
+        if (parent !== scoutId) continue;
+        if (traderId && slot.traderId && slot.traderId !== traderId) continue;
+        matchedSlotIds.add(slot.slotId);
+        count += 1;
+      }
+
+      const simRep = simEngineReport?.reportsByScout?.[scoutId];
+      if (simRep) {
+        const simPos = [
+          ...(simRep.openPositions?.protected || []),
+          ...(simRep.openPositions?.baseline || []),
+        ];
+        for (const p of simPos) {
+          if (traderId && p.traderId && p.traderId !== traderId) continue;
+          const key = `SIM_${p.symbol}_${p.positionSide}_${p.traderId || ''}`;
+          if (!matchedSlotIds.has(key)) {
+            matchedSlotIds.add(key);
+            count += 1;
+          }
+        }
+      }
+
+      if (liveBridgeState?.activeSlots) {
+        for (const ls of liveBridgeState.activeSlots) {
+          if (ls.status !== 'ACTIVE') continue;
+          const parent = parseScoutTargetKey(ls.parentScoutId || ls.scoutId).parentScoutId;
+          if (parent !== scoutId) continue;
+          if (traderId && ls.traderId && ls.traderId !== traderId) continue;
+          const key = `LIVE_${ls.lotId || ls.slotId}`;
+          if (!matchedSlotIds.has(key)) {
+            matchedSlotIds.add(key);
+            count += 1;
+          }
+        }
+      }
+
+      if (count === 0 && monitorSnapshot?.tasks) {
+        for (const t of monitorSnapshot.tasks) {
+          if (t.status === 'PAUSED') continue;
+          const parsed = parseScoutTargetKey(t.scoutId);
+          const parent = t.parentScoutId || parsed.parentScoutId;
+          if (parent !== scoutId) continue;
+          const tTraderId = parsed.targetTraderId || t.leadPortfolioId;
+          if (traderId && tTraderId && tTraderId !== traderId) continue;
+          count += Number(t.activeTrackedCount || t.detectedPositions?.length || 0);
+        }
+      }
+      return count;
+    },
+    [simEngineReport, liveBridgeState, monitorSnapshot]
+  );
+
+  const buildArchiveRecord = useCallback(
+    (
+      target: FollowTargetConfig,
+      reason: ArchivedFollowTargetRecord['reason']
+    ): ArchivedFollowTargetRecord => ({
+      archiveId: `ARCH_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      targetId: target.targetId,
+      traderId: target.traderId,
+      nickname: target.nickname,
+      exchange: target.exchange,
+      reason,
+      addedAt: target.addedAt,
+      archivedAt: Date.now(),
+    }),
+    []
+  );
+
+  const commitBindTraderToScout = useCallback(
+    (
+      targetScout: ScoutAccountConfig,
+      trader: StandardizedLeadTrader,
+      opts: {
+        action: 'ADD' | 'SWITCH';
+        replacingTargetId?: string;
+        keepOldDraining?: boolean;
+        forceClearPlatform?: boolean;
+      }
+    ) => {
+      const savedExtra = proExtrasMap[targetScout.id];
+      const targetMode: ConnectionMode =
+        savedExtra?.connectionMode ||
+        (targetScout.exchange === 'BINANCE_LEAD' ||
+        (!targetScout.apiKey && !targetScout.apiSecret)
+          ? 'PUBLIC_DIRECT'
+          : 'HIDDEN_API');
+
+      const existingTargets = getScoutNormalizedTargets(targetScout, savedExtra);
+      const existingArchive = Array.isArray(targetScout.archivedFollowTargets)
+        ? targetScout.archivedFollowTargets
+        : [];
+      const nextArchive = [...existingArchive];
+      const now = Date.now();
+
+      const privateEval = detectPrivateLeadTarget({
+        isPrivate: trader.isPrivate,
+        inviteCode: trader.inviteCode,
+        isPositionPublic: trader.isPositionPublic,
+        privateDetectReason: trader.privateDetectReason,
+      });
+
+      const newTarget: FollowTargetConfig = {
+        targetId: `TRG_${trader.traderId}`,
+        traderId: trader.traderId,
+        nickname: trader.nickname,
+        exchange: trader.exchange,
+        connectionMode: targetMode,
+        isPositionPublic: trader.isPositionPublic,
+        status: 'ACTIVE',
+        addedAt: now,
+        updatedAt: now,
+        roi30d: trader.roi30d,
+        winRate: trader.winRate,
+        maxDrawdown: trader.maxDrawdown,
+        scoutScore: trader.scoutScore,
+        isPrivate: privateEval.isPrivate,
+        ...(trader.inviteCode?.trim() ? { inviteCode: trader.inviteCode.trim() } : {}),
+        ...(privateEval.reason ? { privateDetectReason: privateEval.reason } : {}),
+      };
+
+      let nextTargets: FollowTargetConfig[] = [];
+      if (opts.forceClearPlatform) {
+        copySignalEngine.invalidateTargetSnapshotCache(targetScout.id);
+        for (const t of existingTargets) {
+          nextArchive.unshift(buildArchiveRecord(t, 'CLEARED_PLATFORM'));
+        }
+        nextTargets = [newTarget];
+      } else if (opts.action === 'ADD') {
+        const filtered = existingTargets.filter((t) => t.traderId !== trader.traderId);
+        nextTargets = [...filtered, newTarget];
+      } else {
+        // SWITCH
+        const targetToReplace = opts.replacingTargetId
+          ? existingTargets.find(
+              (t) => t.targetId === opts.replacingTargetId || t.traderId === opts.replacingTargetId
+            )
+          : undefined;
+
+        for (const t of existingTargets) {
+          const isBeingReplaced = targetToReplace
+            ? t.targetId === targetToReplace.targetId
+            : t.traderId !== trader.traderId;
+          if (!isBeingReplaced) {
+            if (t.traderId !== trader.traderId) {
+              nextTargets.push(t);
+            }
+            continue;
+          }
+          if (opts.keepOldDraining && t.traderId !== trader.traderId) {
+            nextTargets.push({
+              ...t,
+              status: 'DRAINING_CLOSE_ONLY',
+              updatedAt: now,
+              drainedReason: '切换新带单员，旧仓位保留盯平仓至空仓',
+            });
+          } else {
+            copySignalEngine.invalidateTargetSnapshotCache(targetScout.id, t.traderId);
+            nextArchive.unshift(buildArchiveRecord(t, 'SWITCHED'));
+          }
+        }
+        if (!nextTargets.some((t) => t.traderId === trader.traderId)) {
+          nextTargets.unshift(newTarget);
+        } else {
+          nextTargets = nextTargets.map((t) =>
+            t.traderId === trader.traderId ? { ...newTarget, addedAt: t.addedAt || now } : t
+          );
+        }
+      }
+
+      const primaryActive =
+        nextTargets.find((t) => t.status === 'ACTIVE') || nextTargets[0] || newTarget;
+      const effectiveSameMode = getEffectiveSameSymbolMode(
+        targetScout.sameSymbolMultiTraderMode ??
+          savedExtra?.sameSymbolMultiTraderMode ??
+          globalOpenParams.sameSymbolMultiTraderMode
+      );
+      const preservedCustomParams = savedExtra?.customOpenParams || undefined;
+      const effectiveOpenParams = preservedCustomParams ?? globalOpenParams;
+
+      const virtualCapitalUsdt = savedExtra?.virtualCapitalCustomized
+        ? Math.max(
+            100,
+            Number(savedExtra.virtualCapitalUsdt) ||
+              getDefaultVirtualCapitalByExchange(trader.exchange)
+          )
+        : getDefaultVirtualCapitalByExchange(trader.exchange);
+
+      const mappedExchange: ScoutExchangeType =
+        targetMode === 'PUBLIC_DIRECT'
+          ? trader.exchange === 'OKX'
+            ? 'OKX'
+            : 'BINANCE_LEAD'
+          : trader.exchange === 'OKX'
+            ? 'OKX'
+            : 'BINANCE';
+
+      copySignalStore.updateScoutPatch(targetScout.id, {
+        exchange: mappedExchange,
+        lockedExchange: trader.exchange,
+        sameSymbolMultiTraderMode: effectiveSameMode,
+        followTargets: nextTargets,
+        archivedFollowTargets: nextArchive.slice(0, 50),
+        leadPortfolioId: primaryActive.traderId,
+        leadTraderId: primaryActive.traderId,
+        leadTraderName: primaryActive.nickname,
+        leadInfo: {
+          portfolioId: primaryActive.traderId,
+          nickname: primaryActive.nickname,
+          positionShow: primaryActive.isPositionPublic,
+        },
+        sizingMode: effectiveOpenParams.sizingMode,
+        notionalUsdt: effectiveOpenParams.fixedMarginUsdt,
+        sizeRatio: effectiveOpenParams.sizeRatio,
+        maxNotionalUsdt: effectiveOpenParams.maxTotalCapitalUsdt,
+        maxSlippagePct: effectiveOpenParams.maxSlippagePct,
+      });
+
+      updateScoutExtraById(targetScout, {
+        uiExchange: trader.exchange,
+        lockedExchange: trader.exchange,
+        sameSymbolMultiTraderMode: effectiveSameMode,
+        followTargets: nextTargets,
+        connectionMode: targetMode,
+        leadTraderId: primaryActive.traderId,
+        leadTraderName: primaryActive.nickname,
+        customOpenParams: preservedCustomParams,
+        virtualCapitalUsdt,
+        virtualCapitalCustomized: Boolean(savedExtra?.virtualCapitalCustomized),
+        leverageMode: effectiveOpenParams.leverageMode,
+        leverage: effectiveOpenParams.leverage,
+        maxTotalCapitalUsdt: effectiveOpenParams.maxTotalCapitalUsdt,
+        maxConcurrentPositions: effectiveOpenParams.maxConcurrentPositions,
+        boundTrader: {
+          traderId: primaryActive.traderId,
+          nickname: primaryActive.nickname,
+          exchange: primaryActive.exchange,
+          isPositionPublic: primaryActive.isPositionPublic,
+          roi30d: primaryActive.roi30d ?? trader.roi30d,
+          winRate: primaryActive.winRate ?? trader.winRate,
+          maxDrawdown: primaryActive.maxDrawdown ?? trader.maxDrawdown,
+          scoutScore: primaryActive.scoutScore ?? trader.scoutScore,
+          ...(primaryActive.isPrivate ? { isPrivate: true } : {}),
+          ...(primaryActive.inviteCode ? { inviteCode: primaryActive.inviteCode } : {}),
+          ...(primaryActive.privateDetectReason
+            ? { privateDetectReason: primaryActive.privateDetectReason }
+            : {}),
+        },
+      });
+
+      setSelectedScoutId(targetScout.id);
+      setSearchAssignmentIntent({ mode: 'DEFAULT' });
+
+      const activeCount = nextTargets.filter((t) => t.status === 'ACTIVE').length;
+      if (targetMode === 'HIDDEN_API' && !targetScout.apiKey.trim()) {
+        showToast(
+          'warn',
+          `已将【${trader.nickname}】挂载至「${formatScoutDisplayLabel(targetScout)}」，请前往 ① 账户与基建补全 ${trader.exchange} 小号只读 API 密钥`
+        );
+      } else if (opts.action === 'ADD') {
+        showToast(
+          'success',
+          `已在「${formatScoutDisplayLabel(targetScout)}（${trader.exchange}）」同平台追加带单员【${trader.nickname}】（当前共 ${activeCount} 位监听中）`
+        );
+      } else {
+        showToast(
+          'success',
+          `已为「${formatScoutDisplayLabel(targetScout)}」切换为【${trader.nickname}（${trader.exchange}）】${
+            opts.keepOldDraining ? '，旧带单员在途仓位已转入「仅平仓收尾」' : ''
+          }`
+        );
+      }
+      window.setTimeout(() => {
+        void syncTasksToBackend();
+      }, 60);
+    },
+    [
+      proExtrasMap,
+      getScoutNormalizedTargets,
+      buildArchiveRecord,
+      globalOpenParams,
+      updateScoutExtraById,
+      setSelectedScoutId,
+      showToast,
+      syncTasksToBackend,
+    ]
+  );
+
+  // 指派全网带单员给指定侦察兵（单平台锁定 + 跨平台拦截 + 新增/切换隔离流转）
   const handleSelectLeadTrader = (trader: StandardizedLeadTrader, targetScoutId?: string) => {
+    const resolvedScoutId =
+      targetScoutId ||
+      (searchAssignmentIntent.mode !== 'DEFAULT' ? searchAssignmentIntent.scoutId : undefined);
     const targetScout =
-      (targetScoutId ? storeState.scouts.find((s) => s.id === targetScoutId) : activeScout) ||
+      (resolvedScoutId ? storeState.scouts.find((s) => s.id === resolvedScoutId) : activeScout) ||
       activeScout;
     if (!targetScout) return;
 
@@ -824,102 +1447,625 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     if (!trader.isPositionPublic && targetMode === 'PUBLIC_DIRECT') {
       showToast(
         'warn',
-        `指派拦截：「${trader.nickname}」未公开实时持仓，而「${targetScout.name}」在 ① 区设为「公开免 API 直连」，请先前往 ① 账户与基建配置小号只读 API`
+        `指派拦截：「${trader.nickname}」未公开实时持仓，而「${formatScoutDisplayLabel(targetScout)}」在 ① 区设为「公开免 API 直连」，请先前往 ① 账户与基建配置小号只读 API`
       );
       return;
     }
 
-    setSelectedScoutId(targetScout.id);
+    const existingTargets = getScoutNormalizedTargets(targetScout, savedExtra);
+    const activeTargets = existingTargets.filter(
+      (t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY'
+    );
+    const lockedEx = resolveScoutLockedExchange(
+      { ...targetScout, followTargets: existingTargets },
+      savedExtra?.boundTrader
+    );
 
-    const prevTraderId =
-      (targetScout.leadPortfolioId || '').trim() ||
-      (targetScout.leadTraderId || '').trim() ||
-      (savedExtra?.leadTraderId || '').trim() ||
-      (savedExtra?.boundTrader?.traderId || '').trim();
-    const isNewTraderAssigned = prevTraderId !== trader.traderId;
-    const preservedCustomParams = isNewTraderAssigned
-      ? undefined
-      : savedExtra?.customOpenParams || undefined;
-    const effectiveOpenParams = preservedCustomParams ?? globalOpenParams;
+    // 1. 若已在当前侦察兵的激活队列中，直接刷新激活
+    if (existingTargets.some((t) => t.traderId === trader.traderId && t.status === 'ACTIVE')) {
+      commitBindTraderToScout(targetScout, trader, { action: 'ADD' });
+      return;
+    }
 
-    const nextUiExchange: 'OKX' | 'BINANCE' =
-      targetMode === 'PUBLIC_DIRECT'
-        ? trader.exchange
-        : savedExtra?.uiExchange || (targetScout.exchange === 'OKX' ? 'OKX' : 'BINANCE');
-    const virtualCapitalUsdt =
-      !isNewTraderAssigned && savedExtra?.virtualCapitalCustomized
-        ? Math.max(100, Number(savedExtra.virtualCapitalUsdt) || getDefaultVirtualCapitalByExchange(trader.exchange))
-        : savedExtra?.virtualCapitalCustomized && !isNewTraderAssigned
-          ? savedExtra.virtualCapitalUsdt
-          : getDefaultVirtualCapitalByExchange(trader.exchange);
-    const virtualCapitalCustomized = isNewTraderAssigned
-      ? false
-      : Boolean(savedExtra?.virtualCapitalCustomized);
+    // 2. 跨平台冲突硬拦截（1 路侦察兵同一时间仅锁定单一平台 BINANCE 或 OKX）
+    if (lockedEx && lockedEx !== trader.exchange && activeTargets.length > 0) {
+      setPlatformConflictModal({
+        trader,
+        scoutId: targetScout.id,
+        currentLockedExchange: lockedEx,
+        intentMode: searchAssignmentIntent.mode,
+        replacingTargetId: searchAssignmentIntent.replacingTargetId,
+        openPositionsCount: getOpenPositionsCountForTarget(targetScout.id),
+      });
+      return;
+    }
 
-    const mappedExchange: ScoutExchangeType =
-      targetMode === 'PUBLIC_DIRECT'
-        ? trader.exchange === 'OKX'
-          ? 'OKX'
-          : 'BINANCE_LEAD'
-        : targetScout.exchange === 'OKX'
-          ? 'OKX'
-          : 'BINANCE';
+    // 3. 显式「增加同平台带单员」
+    if (searchAssignmentIntent.mode === 'ADD') {
+      commitBindTraderToScout(targetScout, trader, { action: 'ADD' });
+      return;
+    }
 
-    copySignalStore.updateScoutPatch(targetScout.id, {
-      exchange: mappedExchange,
-      leadPortfolioId: trader.traderId,
-      leadTraderId: trader.traderId,
-      leadTraderName: trader.nickname,
-      leadInfo: {
-        portfolioId: trader.traderId,
-        nickname: trader.nickname,
-        positionShow: trader.isPositionPublic,
-      },
-      sizingMode: effectiveOpenParams.sizingMode,
-      notionalUsdt: effectiveOpenParams.fixedMarginUsdt,
-      sizeRatio: effectiveOpenParams.sizeRatio,
-      maxNotionalUsdt: effectiveOpenParams.maxTotalCapitalUsdt,
-      maxSlippagePct: effectiveOpenParams.maxSlippagePct,
-    });
+    // 4. 显式「切换带单员」：若旧目标存在在途仓位，弹出收尾模式确认
+    if (searchAssignmentIntent.mode === 'SWITCH') {
+      const targetsToReplace = searchAssignmentIntent.replacingTargetId
+        ? activeTargets.filter(
+            (t) =>
+              t.targetId === searchAssignmentIntent.replacingTargetId ||
+              t.traderId === searchAssignmentIntent.replacingTargetId
+          )
+        : activeTargets;
+      const openCnt = targetsToReplace.reduce(
+        (sum, t) => sum + getOpenPositionsCountForTarget(targetScout.id, t.traderId),
+        0
+      );
+      if (targetsToReplace.length > 0 && openCnt > 0) {
+        setSwitchDrainConfirmModal({
+          trader,
+          scoutId: targetScout.id,
+          targetsToReplace,
+          replacingTargetId: searchAssignmentIntent.replacingTargetId,
+          openPositionsCount: openCnt,
+        });
+        return;
+      }
+      commitBindTraderToScout(targetScout, trader, {
+        action: 'SWITCH',
+        replacingTargetId: searchAssignmentIntent.replacingTargetId,
+        keepOldDraining: false,
+      });
+      return;
+    }
 
-    updateScoutExtraById(targetScout, {
-      uiExchange: nextUiExchange,
-      connectionMode: targetMode,
-      leadTraderId: trader.traderId,
-      leadTraderName: trader.nickname,
-      customOpenParams: preservedCustomParams,
-      virtualCapitalUsdt,
-      virtualCapitalCustomized,
-      leverageMode: effectiveOpenParams.leverageMode,
-      leverage: effectiveOpenParams.leverage,
-      maxTotalCapitalUsdt: effectiveOpenParams.maxTotalCapitalUsdt,
-      maxConcurrentPositions: effectiveOpenParams.maxConcurrentPositions,
-      boundTrader: {
+    // 5. 默认入口点击选中：若侦察兵已有其他在途带单员，询问「切换」或「同平台追加」
+    const otherActive = activeTargets.filter((t) => t.traderId !== trader.traderId);
+    if (otherActive.length > 0) {
+      setSwitchOrAddModal({
+        trader,
+        scoutId: targetScout.id,
+        existingTargets: otherActive,
+        openPositionsCount: getOpenPositionsCountForTarget(targetScout.id),
+      });
+      return;
+    }
+
+    // 6. 空槽位首次挂载（自动锁定交易所为 trader.exchange）
+    commitBindTraderToScout(targetScout, trader, { action: 'SWITCH', keepOldDraining: false });
+  };
+
+  const handleCreatePlatformExclusiveScout = useCallback(
+    (trader: StandardizedLeadTrader) => {
+      if (storeState.scouts.length >= 8) {
+        showToast('warn', '侦察兵编制已满 8 路，请先在现有槽位中选择「清空当前平台带单并切换」');
+        return;
+      }
+      if (ENABLE_COMMERCIAL_LIMIT && storeState.scouts.length >= maxSimScouts) {
+        showToast(
+          'warn',
+          `当前【${licenseStatus?.tierName || '免费试用版'}】最多支持 ${maxSimScouts} 路侦察兵槽位，请先清理空余槽位或升级版本`
+        );
+        openTierModal('ADVANCED', false);
+        return;
+      }
+
+      const newId = `SCOUT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const initDefaults = loadGlobalOpenParams();
+      const sameMode = getEffectiveSameSymbolMode(initDefaults.sameSymbolMultiTraderMode);
+      const exLabel = trader.exchange === 'OKX' ? '欧易' : '币安';
+      const now = Date.now();
+      const privateEval = detectPrivateLeadTarget({
+        isPrivate: trader.isPrivate,
+        inviteCode: trader.inviteCode,
+        isPositionPublic: trader.isPositionPublic,
+        privateDetectReason: trader.privateDetectReason,
+      });
+      const targetItem: FollowTargetConfig = {
+        targetId: `TRG_${trader.traderId}`,
         traderId: trader.traderId,
         nickname: trader.nickname,
         exchange: trader.exchange,
+        connectionMode: trader.isPositionPublic ? 'PUBLIC_DIRECT' : 'HIDDEN_API',
         isPositionPublic: trader.isPositionPublic,
+        status: 'ACTIVE',
+        addedAt: now,
+        updatedAt: now,
         roi30d: trader.roi30d,
         winRate: trader.winRate,
         maxDrawdown: trader.maxDrawdown,
         scoutScore: trader.scoutScore,
-      },
-    });
+        isPrivate: privateEval.isPrivate,
+        ...(trader.inviteCode?.trim() ? { inviteCode: trader.inviteCode.trim() } : {}),
+        ...(privateEval.reason ? { privateDetectReason: privateEval.reason } : {}),
+      };
 
-    if (targetMode === 'HIDDEN_API' && !targetScout.apiKey.trim()) {
-      showToast(
-        'warn',
-        `已将【${trader.nickname}】指派给「${targetScout.name}」，请前往 ① 账户与基建补全小号只读 API 密钥`
-      );
-    } else {
+      const newScout: ScoutAccountConfig = {
+        id: newId,
+        name: getNextDefaultScoutName(storeState.scouts),
+        remark: `${exLabel}专属`,
+        exchange: trader.exchange === 'OKX' ? 'OKX' : 'BINANCE_LEAD',
+        targetExchange: 'ACTIVE',
+        lockedExchange: trader.exchange,
+        sameSymbolMultiTraderMode: sameMode,
+        followTargets: [targetItem],
+        archivedFollowTargets: [],
+        apiKey: '',
+        apiSecret: '',
+        passphrase: '',
+        leadPortfolioId: trader.traderId,
+        leadTraderId: trader.traderId,
+        leadTraderName: trader.nickname,
+        leadInfo: {
+          portfolioId: trader.traderId,
+          nickname: trader.nickname,
+          positionShow: trader.isPositionPublic,
+        },
+        enabled: false,
+        sizingMode: initDefaults.sizingMode,
+        sizeRatio: initDefaults.sizeRatio,
+        maxNotionalUsdt: initDefaults.maxTotalCapitalUsdt,
+        minNotionalPolicy: 'SKIP',
+        notionalUsdt: initDefaults.fixedMarginUsdt,
+        maxSlippagePct: initDefaults.maxSlippagePct,
+        onlyFirstEntryPerSymbol: true,
+        exitStrategy: 'ASYMMETRIC_RESCUE',
+        rescueTriggerLossPct: -8,
+        wsStatus: 'DISCONNECTED',
+      };
+
+      pendingExtrasSaveRef.current = true;
+      setProExtrasMap((prev) => ({
+        ...prev,
+        [newId]: {
+          ...DEFAULT_EXTRA_CONFIG,
+          connectionMode: trader.isPositionPublic ? 'PUBLIC_DIRECT' : 'HIDDEN_API',
+          uiExchange: trader.exchange,
+          lockedExchange: trader.exchange,
+          sameSymbolMultiTraderMode: sameMode,
+          followTargets: [targetItem],
+          leadTraderId: trader.traderId,
+          leadTraderName: trader.nickname,
+          boundTrader: {
+            traderId: trader.traderId,
+            nickname: trader.nickname,
+            exchange: trader.exchange,
+            isPositionPublic: trader.isPositionPublic,
+            roi30d: trader.roi30d,
+            winRate: trader.winRate,
+            maxDrawdown: trader.maxDrawdown,
+            scoutScore: trader.scoutScore,
+            ...(targetItem.isPrivate ? { isPrivate: true } : {}),
+            ...(targetItem.inviteCode ? { inviteCode: targetItem.inviteCode } : {}),
+            ...(targetItem.privateDetectReason
+              ? { privateDetectReason: targetItem.privateDetectReason }
+              : {}),
+          },
+          virtualCapitalUsdt: getDefaultVirtualCapitalByExchange(trader.exchange),
+          virtualCapitalCustomized: false,
+          leverageMode: initDefaults.leverageMode,
+          leverage: initDefaults.leverage,
+          maxTotalCapitalUsdt: initDefaults.maxTotalCapitalUsdt,
+          maxConcurrentPositions: initDefaults.maxConcurrentPositions,
+        },
+      }));
+      copySignalStore.addScout(newScout);
+      setSelectedScoutId(newId);
+      setPlatformConflictModal(null);
+      setSearchAssignmentIntent({ mode: 'DEFAULT' });
       showToast(
         'success',
-        `已将【${trader.nickname}】指派给「${targetScout.name}（${
-          targetMode === 'HIDDEN_API' ? '小号只读 API' : '免 API 直连'
-        }）」，默认模拟资金 ${virtualCapitalUsdt.toLocaleString()}U`
+        `已新建「${formatScoutDisplayLabel(newScout)}」并锁定 ${exLabel} 平台，成功挂载【${trader.nickname}】`
       );
-    }
-  };
+    },
+    [
+      storeState.scouts,
+      maxSimScouts,
+      licenseStatus?.tierName,
+      openTierModal,
+      setSelectedScoutId,
+      showToast,
+    ]
+  );
+
+  const handleDrainFollowTarget = useCallback(
+    (scout: ScoutAccountConfig, target: FollowTargetConfig) => {
+      const savedExtra = proExtrasMap[scout.id];
+      const targets = getScoutNormalizedTargets(scout, savedExtra);
+      const nextTargets = targets.map((t) =>
+        t.targetId === target.targetId || t.traderId === target.traderId
+          ? {
+              ...t,
+              status: 'DRAINING_CLOSE_ONLY' as const,
+              updatedAt: Date.now(),
+              drainedReason: '手动设为仅平仓收尾',
+            }
+          : t
+      );
+      copySignalStore.updateScoutPatch(scout.id, {
+        followTargets: nextTargets,
+      });
+      updateScoutExtraById(scout, {
+        followTargets: nextTargets,
+      });
+      showToast(
+        'warn',
+        `已将【${target.nickname}】设为「仅平仓至平仓」：将屏蔽后续开仓/加仓，保留旧仓位跟踪平仓直至空仓`
+      );
+    },
+    [proExtrasMap, getScoutNormalizedTargets, updateScoutExtraById, showToast]
+  );
+
+  // 在 2 区手动新增或编辑带单员（支持公域 / 私域带单类型及邀请码保存、编辑、清除）
+  const handleUpsertFollowTarget = useCallback(
+    (
+      scout: ScoutAccountConfig,
+      payload: {
+        traderId: string;
+        nickname: string;
+        exchange: 'BINANCE' | 'OKX';
+        isPrivate: boolean;
+        inviteCode?: string;
+        privateDetectReason?: string;
+        isPositionPublic?: boolean;
+      },
+      editingTargetId?: string
+    ) => {
+      const cleanTraderId = String(payload.traderId || '').trim();
+      if (!cleanTraderId) {
+        showToast('warn', '请输入有效的带单员 ID 或粘贴带单/邀请链接');
+        return;
+      }
+
+      const savedExtra = proExtrasMap[scout.id];
+      const existingTargets = getScoutNormalizedTargets(scout, savedExtra);
+      const activeOthers = existingTargets.filter(
+        (t) =>
+          (t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY') &&
+          t.targetId !== editingTargetId &&
+          t.traderId !== cleanTraderId
+      );
+      const lockedEx = resolveScoutLockedExchange(
+        { ...scout, followTargets: existingTargets },
+        savedExtra?.boundTrader
+      );
+
+      if (lockedEx && lockedEx !== payload.exchange && activeOthers.length > 0) {
+        showToast(
+          'warn',
+          `「${formatScoutDisplayLabel(scout)}」已锁定 ${lockedEx === 'OKX' ? '欧易 OKX' : '币安 Binance'}，同一侦察兵不可混跟跨平台带单员`
+        );
+        return;
+      }
+
+      const targetMode: ConnectionMode =
+        savedExtra?.connectionMode ||
+        (scout.exchange === 'BINANCE_LEAD' || (!scout.apiKey && !scout.apiSecret)
+          ? 'PUBLIC_DIRECT'
+          : 'HIDDEN_API');
+      const now = Date.now();
+      const cleanInviteCode = String(payload.inviteCode || '').trim() || undefined;
+      const cleanNickname = String(payload.nickname || '').trim() || cleanTraderId;
+      const existingMatch = existingTargets.find(
+        (t) =>
+          (editingTargetId && (t.targetId === editingTargetId || t.traderId === editingTargetId)) ||
+          t.traderId === cleanTraderId
+      );
+
+      const privateEval = detectPrivateLeadTarget({
+        isPrivate: payload.isPrivate,
+        inviteCode: cleanInviteCode,
+        isPositionPublic: payload.isPositionPublic ?? existingMatch?.isPositionPublic,
+        privateDetectReason: payload.privateDetectReason,
+      });
+
+      const nextTarget: FollowTargetConfig = {
+        ...(existingMatch || {}),
+        targetId: existingMatch?.targetId || `TRG_${cleanTraderId}`,
+        traderId: cleanTraderId,
+        nickname: cleanNickname,
+        exchange: payload.exchange,
+        connectionMode: existingMatch?.connectionMode || targetMode,
+        isPositionPublic:
+          payload.isPositionPublic ??
+          (payload.isPrivate ? false : existingMatch?.isPositionPublic ?? targetMode === 'PUBLIC_DIRECT'),
+        status: existingMatch?.status || 'ACTIVE',
+        addedAt: existingMatch?.addedAt || now,
+        updatedAt: now,
+        isPrivate: payload.isPrivate || privateEval.isPrivate,
+        inviteCode: cleanInviteCode,
+        privateDetectReason: payload.isPrivate ? privateEval.reason : undefined,
+      };
+
+      let nextTargets: FollowTargetConfig[];
+      if (existingMatch) {
+        nextTargets = existingTargets.map((t) =>
+          t.targetId === existingMatch.targetId ? nextTarget : t
+        );
+      } else {
+        nextTargets = [...existingTargets, nextTarget];
+      }
+
+      const primaryActive =
+        nextTargets.find((t) => t.status === 'ACTIVE') || nextTargets[0] || nextTarget;
+
+      const mappedExchange: ScoutExchangeType =
+        targetMode === 'PUBLIC_DIRECT'
+          ? payload.exchange === 'OKX'
+            ? 'OKX'
+            : 'BINANCE_LEAD'
+          : payload.exchange === 'OKX'
+            ? 'OKX'
+            : 'BINANCE';
+
+      copySignalStore.updateScoutPatch(scout.id, {
+        exchange: mappedExchange,
+        lockedExchange: payload.exchange,
+        followTargets: nextTargets,
+        leadPortfolioId: primaryActive.traderId,
+        leadTraderId: primaryActive.traderId,
+        leadTraderName: primaryActive.nickname,
+        leadInfo: {
+          portfolioId: primaryActive.traderId,
+          nickname: primaryActive.nickname,
+          positionShow: primaryActive.isPositionPublic,
+        },
+      });
+
+      updateScoutExtraById(scout, {
+        uiExchange: payload.exchange,
+        lockedExchange: payload.exchange,
+        followTargets: nextTargets,
+        leadTraderId: primaryActive.traderId,
+        leadTraderName: primaryActive.nickname,
+        boundTrader: {
+          traderId: primaryActive.traderId,
+          nickname: primaryActive.nickname,
+          exchange: primaryActive.exchange,
+          isPositionPublic: primaryActive.isPositionPublic,
+          roi30d: primaryActive.roi30d ?? savedExtra?.boundTrader?.roi30d,
+          winRate: primaryActive.winRate ?? savedExtra?.boundTrader?.winRate,
+          maxDrawdown: primaryActive.maxDrawdown ?? savedExtra?.boundTrader?.maxDrawdown,
+          scoutScore: primaryActive.scoutScore ?? savedExtra?.boundTrader?.scoutScore,
+          ...(primaryActive.isPrivate ? { isPrivate: true } : {}),
+          ...(primaryActive.inviteCode ? { inviteCode: primaryActive.inviteCode } : {}),
+          ...(primaryActive.privateDetectReason
+            ? { privateDetectReason: primaryActive.privateDetectReason }
+            : {}),
+        },
+      });
+
+      if (nextTarget.isPrivate) {
+        showToast(
+          nextTarget.inviteCode ? 'success' : 'warn',
+          nextTarget.inviteCode
+            ? `已保存私域带单【${cleanNickname}】并绑定邀请码（${nextTarget.inviteCode}），请确认小号已在交易所端受邀加入`
+            : `已将【${cleanNickname}】设为「私域带单」，当前暂未填写邀请码，建议补充邀请码或确认受邀状态`
+        );
+      } else {
+        showToast('success', `已保存公域带单【${cleanNickname}】（${payload.exchange}）`);
+      }
+    },
+    [proExtrasMap, getScoutNormalizedTargets, updateScoutExtraById, showToast]
+  );
+
+  const handleStopFollowTarget = useCallback(
+    (scout: ScoutAccountConfig, target: FollowTargetConfig) => {
+      const savedExtra = proExtrasMap[scout.id];
+      const openCnt = getOpenPositionsCountForTarget(scout.id, target.traderId);
+      if (openCnt > 0 && target.status === 'ACTIVE') {
+        const targets = getScoutNormalizedTargets(scout, savedExtra);
+        const nextTargets = targets.map((t) =>
+          t.targetId === target.targetId || t.traderId === target.traderId
+            ? {
+                ...t,
+                status: 'DRAINING_CLOSE_ONLY' as const,
+                updatedAt: Date.now(),
+                drainedReason: '存在在途仓位，自动转为仅平仓至平仓',
+              }
+            : t
+        );
+        copySignalStore.updateScoutPatch(scout.id, { followTargets: nextTargets });
+        updateScoutExtraById(scout, { followTargets: nextTargets });
+        showToast(
+          'warn',
+          `【${target.nickname}】当前仍有 ${openCnt} 个在途持仓，已自动转入「仅平仓至平仓」；若需立即强制移除请再次点击「停止」`
+        );
+        return;
+      }
+
+      copySignalEngine.invalidateTargetSnapshotCache(scout.id, target.traderId);
+      const targets = getScoutNormalizedTargets(scout, savedExtra);
+      const nextTargets = targets.filter(
+        (t) => t.targetId !== target.targetId && t.traderId !== target.traderId
+      );
+      const nextArchive = [
+        buildArchiveRecord(target, 'STOPPED'),
+        ...(scout.archivedFollowTargets || []),
+      ].slice(0, 50);
+
+      if (nextTargets.length === 0) {
+        if (scout.enabled) {
+          copySignalEngine.stopScoutWatcher(scout.id, true);
+        }
+        copySignalStore.updateScoutPatch(scout.id, {
+          enabled: false,
+          lockedExchange: null,
+          followTargets: [],
+          archivedFollowTargets: nextArchive,
+          leadPortfolioId: '',
+          leadTraderId: '',
+          leadTraderName: '',
+          leadInfo: undefined,
+        });
+        updateScoutExtraById(scout, {
+          lockedExchange: null,
+          followTargets: [],
+          leadTraderId: undefined,
+          leadTraderName: undefined,
+          boundTrader: undefined,
+        });
+        showToast('success', `已停止并移除【${target.nickname}】，平台锁定已解除`);
+      } else {
+        const primary = nextTargets.find((t) => t.status === 'ACTIVE') || nextTargets[0];
+        copySignalStore.updateScoutPatch(scout.id, {
+          followTargets: nextTargets,
+          archivedFollowTargets: nextArchive,
+          leadPortfolioId: primary.traderId,
+          leadTraderId: primary.traderId,
+          leadTraderName: primary.nickname,
+          leadInfo: {
+            portfolioId: primary.traderId,
+            nickname: primary.nickname,
+            positionShow: primary.isPositionPublic,
+          },
+        });
+        updateScoutExtraById(scout, {
+          followTargets: nextTargets,
+          leadTraderId: primary.traderId,
+          leadTraderName: primary.nickname,
+          boundTrader: {
+            traderId: primary.traderId,
+            nickname: primary.nickname,
+            exchange: primary.exchange,
+            isPositionPublic: primary.isPositionPublic,
+            roi30d: primary.roi30d ?? 0,
+            winRate: primary.winRate ?? 0,
+            maxDrawdown: primary.maxDrawdown ?? 0,
+            scoutScore: primary.scoutScore ?? 0,
+          },
+        });
+        showToast('success', `已停止并移除【${target.nickname}】的跟单监听`);
+      }
+    },
+    [
+      proExtrasMap,
+      getOpenPositionsCountForTarget,
+      getScoutNormalizedTargets,
+      buildArchiveRecord,
+      updateScoutExtraById,
+      showToast,
+    ]
+  );
+
+  const handleClearScoutPlatformTargets = useCallback(
+    (scout: ScoutAccountConfig) => {
+      const savedExtra = proExtrasMap[scout.id];
+      const existingTargets = getScoutNormalizedTargets(scout, savedExtra);
+      if (scout.enabled) {
+        copySignalEngine.stopScoutWatcher(scout.id, true);
+      }
+      copySignalEngine.invalidateTargetSnapshotCache(scout.id);
+
+      const nextArchive = [
+        ...existingTargets.map((t) => buildArchiveRecord(t, 'CLEARED_PLATFORM')),
+        ...(scout.archivedFollowTargets || []),
+      ].slice(0, 50);
+
+      copySignalStore.updateScoutPatch(scout.id, {
+        enabled: false,
+        lockedExchange: null,
+        followTargets: [],
+        archivedFollowTargets: nextArchive,
+        leadPortfolioId: '',
+        leadTraderId: '',
+        leadTraderName: '',
+        leadInfo: undefined,
+      });
+      updateScoutExtraById(scout, {
+        lockedExchange: null,
+        followTargets: [],
+        leadTraderId: undefined,
+        leadTraderName: undefined,
+        boundTrader: undefined,
+      });
+      showToast(
+        'success',
+        `已清空「${formatScoutDisplayLabel(scout)}」的全部带单员并解除平台锁定`
+      );
+    },
+    [proExtrasMap, getScoutNormalizedTargets, buildArchiveRecord, updateScoutExtraById, showToast]
+  );
+
+  const handleUpdateScoutSameSymbolMode = useCallback(
+    (scout: ScoutAccountConfig, mode: SameSymbolMultiTraderMode) => {
+      const effectiveMode = getEffectiveSameSymbolMode(mode);
+      copySignalStore.updateScoutPatch(scout.id, {
+        sameSymbolMultiTraderMode: effectiveMode,
+      });
+      updateScoutExtraById(scout, {
+        sameSymbolMultiTraderMode: effectiveMode,
+      });
+      const nextGlobal = saveGlobalOpenParams(
+        {
+          ...globalOpenParams,
+          sameSymbolMultiTraderMode: effectiveMode,
+        },
+        instanceId
+      );
+      setGlobalOpenParams(nextGlobal);
+      showToast(
+        'success',
+        `已切换同币种多带单策略为【${
+          effectiveMode === 'ALL_INDEPENDENT'
+            ? '每个带单员独立全开（各自独立开平仓）'
+            : '同币种仅开首位带单员'
+        }】`
+      );
+    },
+    [updateScoutExtraById, globalOpenParams, instanceId, showToast]
+  );
+
+  const handleUpdateScoutCooperationMode = useCallback(
+    (mode: ScoutCooperationMode) => {
+      const effectiveMode = getEffectiveScoutCooperationMode(mode);
+      const nextGlobal = saveGlobalOpenParams(
+        {
+          ...globalOpenParams,
+          scoutCooperationMode: effectiveMode,
+        },
+        instanceId
+      );
+      setGlobalOpenParams(nextGlobal);
+
+      const currentScouts = copySignalStore.getState().scouts;
+      const lockedInfo = resolveLockedMultiTraderScout(currentScouts, proExtrasMap);
+      const lockedLabel = lockedInfo.lockedScout
+        ? formatScoutDisplayLabel(lockedInfo.lockedScout)
+        : '';
+
+      const nextMain = saveMainAccountControl(
+        {
+          ...mainControl,
+          scoutCooperationMode: effectiveMode,
+          lockedMultiScoutId: lockedInfo.lockedScoutId,
+          lockedMultiScoutLabel: lockedLabel,
+          scoutTargetCounts: lockedInfo.scoutTargetCounts,
+        },
+        instanceId
+      );
+      setMainControl(nextMain);
+      copySignalStore.updateGlobalConfig({ scoutCooperationMode: effectiveMode });
+
+      if (effectiveMode === 'MULTI_TRADER_SINGLE_SCOUT') {
+        if (lockedInfo.lockedScout) {
+          showToast(
+            'success',
+            `已切换为【多带单侦察兵（主账号仅跟单个）】：默认锁定「${lockedLabel}」（${lockedInfo.lockedScoutTargetCount}位带单），已自动拦截其他侦察兵新开仓防重开`
+          );
+        } else {
+          showToast(
+            'warn',
+            '已切换为【多带单侦察兵（主账号仅跟单个）】：当前暂无挂载 2 位及以上带单员的侦察兵，请先点击「+ 增加带单」挂载'
+          );
+        }
+      } else {
+        showToast(
+          'success',
+          '已切换为【单带单侦察兵（主账号可多侦察兵跟随）】：允许主账号并发跟随多个单带单侦察兵开平仓'
+        );
+      }
+    },
+    [globalOpenParams, instanceId, mainControl, proExtrasMap, showToast]
+  );
 
   const handleExchangeSwitch = (ex: 'OKX' | 'BINANCE') => {
     if (!activeScout) return;
@@ -971,7 +2117,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       });
       showToast(
         'success',
-        `已为「${activeScout.name}」绑定只读小号【${account.label}】`
+        `已为「${formatScoutDisplayLabel(activeScout)}」绑定只读小号【${account.label}】`
       );
     },
     [
@@ -1004,13 +2150,27 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const activeMonitorTask: MonitorTaskStatusData | null = useMemo(() => {
     if (!activeScout || !monitorSnapshot) return null;
-    return monitorSnapshot.tasks.find((t) => t.scoutId === activeScout.id) || null;
+    const matched = monitorSnapshot.tasks.filter(
+      (t) =>
+        t.scoutId === activeScout.id ||
+        t.parentScoutId === activeScout.id ||
+        parseScoutTargetKey(t.scoutId).parentScoutId === activeScout.id
+    );
+    return (
+      matched.find((t) => t.status === 'RUNNING' || t.status === 'CONNECTING') ||
+      matched[0] ||
+      null
+    );
   }, [activeScout, monitorSnapshot]);
 
   const activeRejectedReason = useMemo(() => {
     if (!activeScout || !monitorSnapshot) return null;
     return (
-      monitorSnapshot.rejectedTasks.find((r) => r.scoutId === activeScout.id)?.reason ||
+      monitorSnapshot.rejectedTasks.find(
+        (r) =>
+          r.scoutId === activeScout.id ||
+          parseScoutTargetKey(r.scoutId).parentScoutId === activeScout.id
+      )?.reason ||
       activeMonitorTask?.lastError ||
       null
     );
@@ -1079,7 +2239,27 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     (next: ScoutOpenParamsConfig) => {
       const saved = saveGlobalOpenParams(next, instanceId);
       setGlobalOpenParams(saved);
+      const effectiveCoopMode = getEffectiveScoutCooperationMode(saved.scoutCooperationMode);
+      const effectiveInitialPolicy: InitialPositionPolicy =
+        saved.initialPositionPolicy === 'MARKET_CATCHUP' ? 'MARKET_CATCHUP' : 'IGNORE_OLD';
+      const ignoreOld = effectiveInitialPolicy !== 'MARKET_CATCHUP';
       const currentScouts = copySignalStore.getState().scouts;
+      const lockedInfo = resolveLockedMultiTraderScout(currentScouts, proExtrasMap);
+      const savedMainWithCoop = saveMainAccountControl(
+        {
+          ...mainControl,
+          scoutCooperationMode: effectiveCoopMode,
+          initialPositionPolicy: effectiveInitialPolicy,
+          lockedMultiScoutId: lockedInfo.lockedScoutId,
+          lockedMultiScoutLabel: lockedInfo.lockedScout
+            ? formatScoutDisplayLabel(lockedInfo.lockedScout)
+            : '',
+          scoutTargetCounts: lockedInfo.scoutTargetCounts,
+        },
+        instanceId
+      );
+      setMainControl(savedMainWithCoop);
+      copySignalStore.updateGlobalConfig({ scoutCooperationMode: effectiveCoopMode });
       pendingExtrasSaveRef.current = true;
       setProExtrasMap((prev) => {
         const nextMap: Record<string, ScoutProExtraConfig> = { ...prev };
@@ -1089,21 +2269,26 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             uiExchange: s.exchange === 'OKX' ? ('OKX' as const) : ('BINANCE' as const),
             ...nextMap[s.id],
           };
-          if (!curEx.customOpenParams) {
-            nextMap[s.id] = {
-              ...curEx,
-              leverageMode: saved.leverageMode,
-              leverage: saved.leverage,
-              maxTotalCapitalUsdt: saved.maxTotalCapitalUsdt,
-              maxConcurrentPositions: saved.maxConcurrentPositions,
-            };
-          }
+          nextMap[s.id] = {
+            ...curEx,
+            ignoreHistoricalPositions: ignoreOld,
+            ...(!curEx.customOpenParams
+              ? {
+                  sameSymbolMultiTraderMode: saved.sameSymbolMultiTraderMode,
+                  leverageMode: saved.leverageMode,
+                  leverage: saved.leverage,
+                  maxTotalCapitalUsdt: saved.maxTotalCapitalUsdt,
+                  maxConcurrentPositions: saved.maxConcurrentPositions,
+                }
+              : {}),
+          };
         }
         return nextMap;
       });
       for (const s of currentScouts) {
         if (!proExtrasMap[s.id]?.customOpenParams) {
           copySignalStore.updateScoutPatch(s.id, {
+            sameSymbolMultiTraderMode: saved.sameSymbolMultiTraderMode,
             sizingMode: saved.sizingMode,
             notionalUsdt: saved.fixedMarginUsdt,
             sizeRatio: saved.sizeRatio,
@@ -1112,9 +2297,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           });
         }
       }
-      showToast('success', '已保存全局默认实盘开仓参数（所有未自定义的带单员已自动继承）');
+      showToast(
+        'success',
+        `已保存「跟单号实盘开仓设置」（老数据策略：${
+          ignoreOld ? '仅跟新开仓 · 老数据不自动跟' : '老数据也自动跟'
+        }）`
+      );
     },
-    [instanceId, proExtrasMap, showToast]
+    [instanceId, mainControl, proExtrasMap, showToast]
   );
 
   const handleSaveMainControl = useCallback(
@@ -1123,6 +2313,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       setMainControl(saved);
       const followAdd = saved.addPositionPolicy === 'SYNC_ADD';
       const ignoreOld = saved.initialPositionPolicy !== 'MARKET_CATCHUP';
+      const syncedOpenParams = saveGlobalOpenParams(
+        {
+          ...globalOpenParams,
+          initialPositionPolicy: saved.initialPositionPolicy,
+        },
+        instanceId
+      );
+      setGlobalOpenParams(syncedOpenParams);
       const currentScouts = copySignalStore.getState().scouts;
       pendingExtrasSaveRef.current = true;
       setProExtrasMap((prev) => {
@@ -1151,10 +2349,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         'success',
         `已保存主账号实盘开仓总控（冲突处理：${
           saved.conflictMode === 'TAGGED_ISOLATED' ? '独立分账（唯一标记）' : '首单独占'
-        }）`
+        } · 老数据：${ignoreOld ? '不自动跟' : '自动补跟'}）`
       );
     },
-    [instanceId, showToast]
+    [globalOpenParams, instanceId, showToast]
   );
 
   const handleSaveScoutOpenParams = useCallback(
@@ -1177,8 +2375,8 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       showToast(
         'success',
         customParams
-          ? `已保存「${scout.name}」的独立开仓参数`
-          : `「${scout.name}」已恢复沿用全局默认开仓参数`
+          ? `已保存「${formatScoutDisplayLabel(scout)}」的独立开仓参数`
+          : `「${formatScoutDisplayLabel(scout)}」已恢复沿用全局默认开仓参数`
       );
     },
     [globalOpenParams, updateScoutExtraById, showToast]
@@ -1202,7 +2400,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           (extra.connectionMode === 'HIDDEN_API' && scout.apiKey.trim())
       );
       if (!hasBinding) {
-        showToast('warn', `请先为「${scout.name}」指派一位带单员`);
+        showToast('warn', `请先为「${formatScoutDisplayLabel(scout)}」指派一位带单员`);
         return;
       }
       if (
@@ -1212,7 +2410,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           (extra.uiExchange === 'OKX' && !(scout.passphrase || '').trim()))
       ) {
         setActiveZone('infra');
-        showToast('warn', `请先在 ① 账户与基建补全「${scout.name}」的小号只读 API 密钥`);
+        showToast(
+          'warn',
+          `请先在 ① 账户与基建补全「${formatScoutDisplayLabel(scout)}」的小号只读 API 密钥`
+        );
         return;
       }
 
@@ -1239,7 +2440,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       copySignalStore.updateScoutPatch(scout.id, { enabled: true });
       showToast(
         'success',
-        `🧪 已启动「${scout.name}」模拟跟单（初始模拟本金 ${capitalUsdt.toLocaleString()} USDT）`
+        `🧪 已启动「${formatScoutDisplayLabel(scout)}」模拟跟单（初始模拟本金 ${capitalUsdt.toLocaleString()} USDT）`
       );
     },
     [proExtrasMap, showToast, updateScoutExtraById]
@@ -1248,7 +2449,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const handlePauseSimulation = useCallback(
     (scout: ScoutAccountConfig) => {
       copySignalEngine.stopScoutWatcher(scout.id, true);
-      showToast('warn', `⏸ 已暂停「${scout.name}」的模拟跟单任务`);
+      showToast('warn', `⏸ 已暂停「${formatScoutDisplayLabel(scout)}」的模拟跟单任务`);
     },
     [showToast]
   );
@@ -1274,7 +2475,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           !scout.apiSecret.trim() ||
           (extra.uiExchange === 'OKX' && !(scout.passphrase || '').trim()))
       ) {
-        showToast('warn', `请先在 ① 账户与基建补全「${scout.name}」的小号只读 API 密钥`);
+        showToast(
+          'warn',
+          `请先在 ① 账户与基建补全「${formatScoutDisplayLabel(scout)}」的小号只读 API 密钥`
+        );
         return false;
       }
 
@@ -1315,20 +2519,29 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
       setIsGraduating(true);
       try {
-        const cfgPayload = buildScoutTaskPayloadHelper(
-          nextScout,
-          nextExtra,
+        const graduateBundle = buildScoutMonitorSyncBundle(
+          [nextScout],
+          { [nextScout.id]: nextExtra },
           storeState.globalConfig.symbolBlacklist || [],
           'LIVE',
           mainControl
         );
+        const cfgPayload =
+          graduateBundle.taskPayloads[0] ||
+          buildScoutTaskPayloadHelper(
+            nextScout,
+            nextExtra,
+            storeState.globalConfig.symbolBlacklist || [],
+            'LIVE',
+            mainControl
+          );
         const scoutSimReport = simEngineReport?.reportsByScout?.[scout.id];
         const resp = await fetch('/api/scout/live/graduate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             config: cfgPayload,
-            mainControl,
+            mainControl: graduateBundle.mainControlWithMeta,
             globalBlacklist: storeState.globalConfig.symbolBlacklist || [],
             simNetRoiPct: scoutSimReport?.protected.netRoiPct ?? 0,
             startMonitorNow: true,
@@ -1365,7 +2578,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
         showToast(
           'success',
-          `💰 「${scout.name}」已启动实盘跟单（剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
+          `💰 「${formatScoutDisplayLabel(scout)}」已启动实盘跟单（剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
         );
         return true;
       } catch {
@@ -1405,7 +2618,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       } catch {}
       showToast(
         'warn',
-        `⏹ 已停止「${scout.name}」的实盘跟单并释放实盘席位（已开存量仓位仍受主防爆仓引擎保护）`
+        `⏹ 已停止「${formatScoutDisplayLabel(scout)}」的实盘跟单并释放实盘席位（已开存量仓位仍受主防爆仓引擎保护）`
       );
     },
     [updateScoutExtraById, showToast]
@@ -1432,7 +2645,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       copySignalStore.updateScoutPatch(scout.id, { enabled: true });
       showToast(
         'success',
-        `已将「${scout.name}」切回【🧪 模拟跟单】（存量实盘仓位仍保留独立防爆仓保护）`
+        `已将「${formatScoutDisplayLabel(scout)}」切回【🧪 模拟跟单】（存量实盘仓位仍保留独立防爆仓保护）`
       );
     },
     [proExtrasMap, updateScoutExtraById, showToast]
@@ -1447,7 +2660,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       });
       showToast(
         'success',
-        `已更新「${scout.name}」模拟初始本金为 ${sanitized.toLocaleString()} USDT`
+        `已更新「${formatScoutDisplayLabel(scout)}」模拟初始本金为 ${sanitized.toLocaleString()} USDT`
       );
     },
     [updateScoutExtraById, showToast]
@@ -1458,7 +2671,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       if (scout.enabled) {
         copySignalEngine.stopScoutWatcher(scout.id, true);
       }
+      copySignalEngine.invalidateTargetSnapshotCache(scout.id);
       const extra = proExtrasMap[scout.id];
+      const existingTargets = getScoutNormalizedTargets(scout, extra);
+      const nextArchive = [
+        ...existingTargets.map((t) => buildArchiveRecord(t, 'CLEARED_PLATFORM')),
+        ...(scout.archivedFollowTargets || []),
+      ].slice(0, 50);
+
       if (extra?.runMode === 'LIVE') {
         void fetch('/api/scout/live/demote', {
           method: 'POST',
@@ -1473,6 +2693,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       }
       copySignalStore.updateScoutPatch(scout.id, {
         enabled: false,
+        lockedExchange: null,
+        followTargets: [],
+        archivedFollowTargets: nextArchive,
         leadPortfolioId: '',
         leadTraderId: '',
         leadTraderName: '',
@@ -1480,15 +2703,17 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       });
       updateScoutExtraById(scout, {
         runMode: 'SIMULATION',
+        lockedExchange: null,
+        followTargets: [],
         leadTraderId: undefined,
         leadTraderName: undefined,
         boundTrader: undefined,
         customOpenParams: undefined,
         virtualCapitalCustomized: false,
       });
-      showToast('success', `已解绑「${scout.name}」当前指派的带单员`);
+      showToast('success', `已解绑「${formatScoutDisplayLabel(scout)}」当前指派的带单员并解除平台锁定`);
     },
-    [proExtrasMap, updateScoutExtraById, showToast]
+    [proExtrasMap, getScoutNormalizedTargets, buildArchiveRecord, updateScoutExtraById, showToast]
   );
 
   const handleRunModeSwitch = async (mode: 'SIMULATION' | 'LIVE') => {
@@ -1506,7 +2731,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       } catch {}
       showToast(
         'success',
-        `已将「${activeScout.name}」切回【模拟沙盒试运行】（存量实盘仓位仍保留独立风控保护）`
+        `已将「${formatScoutDisplayLabel(activeScout)}」切回【模拟沙盒试运行】（存量实盘仓位仍保留独立风控保护）`
       );
       return;
     }
@@ -1528,19 +2753,28 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     if (isGraduating) return;
     setIsGraduating(true);
     try {
-      const cfgPayload = buildScoutTaskPayloadHelper(
-        activeScout,
-        { ...activeExtra, runMode: 'LIVE' },
+      const graduateBundle = buildScoutMonitorSyncBundle(
+        [activeScout],
+        { [activeScout.id]: { ...activeExtra, runMode: 'LIVE' } },
         storeState.globalConfig.symbolBlacklist || [],
         'LIVE',
         mainControl
       );
+      const cfgPayload =
+        graduateBundle.taskPayloads[0] ||
+        buildScoutTaskPayloadHelper(
+          activeScout,
+          { ...activeExtra, runMode: 'LIVE' },
+          storeState.globalConfig.symbolBlacklist || [],
+          'LIVE',
+          mainControl
+        );
       const resp = await fetch('/api/scout/live/graduate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           config: cfgPayload,
-          mainControl,
+          mainControl: graduateBundle.mainControlWithMeta,
           globalBlacklist: storeState.globalConfig.symbolBlacklist || [],
           simNetRoiPct: sandboxReport.protectedNetRoi,
           startMonitorNow: activeScout.enabled,
@@ -1566,7 +2800,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         : '未含防爆仓权限，将仅按基础独立止盈止损执行';
       showToast(
         'success',
-        `「${activeScout.name}」已毕业转实盘并继承全部模拟参数（${protectDesc}，剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
+        `「${formatScoutDisplayLabel(activeScout)}」已毕业转实盘并继承全部模拟参数（${protectDesc}，剩余实盘席位 ${data.remainingLiveSlots ?? '-'} 路）`
       );
     } catch {
       showToast('error', '毕业转实盘请求失败，请检查后端服务状态');
@@ -1608,7 +2842,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       const data = await resp.json().catch(() => null);
       if (resp.ok && data?.success) {
         setSimEngineReport(data);
-        showToast('success', `已清零重置「${activeScout.name}」的双轨模拟沙盒账本`);
+        showToast(
+          'success',
+          `已清零重置「${formatScoutDisplayLabel(activeScout)}」的双轨模拟沙盒账本`
+        );
       }
     } catch {
       showToast('error', '重置模拟账本失败，请稍后重试');
@@ -1679,21 +2916,28 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           }
         } else if (uiExchange === 'OKX') {
           endpoint = '/api/okx/copy-positions';
-          body = JSON.stringify({ apiKey, apiSecret, passphrase });
+          body = JSON.stringify({
+            apiKey,
+            apiSecret,
+            passphrase,
+            ...(leadPortfolioId ? { leadTraderId: leadPortfolioId } : {}),
+          });
         } else {
           endpoint = '/api/binance/copy-positions';
           body = JSON.stringify({ apiKey, apiSecret });
         }
 
-        const res = await fetch(
+        const res = await resilientFetch(
           endpoint,
           method === 'POST'
             ? {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body,
+                timeoutMs: 22000,
+                retries: 1,
               }
-            : { method: 'GET' }
+            : { method: 'GET', timeoutMs: 15000, retries: 2 }
         );
         const data = await res.json().catch(() => null);
         const latencyMs = Date.now() - startTime;
@@ -1701,6 +2945,10 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         if (res.ok && data?.success) {
           const rawPosList = Array.isArray(data.positions) ? data.positions : [];
           const posCount = rawPosList.length;
+          const respTs = Number(data.timestamp || Date.now());
+          const okxProbeTrace = Array.isArray(data.okxProbeTrace)
+            ? data.okxProbeTrace.map(String)
+            : undefined;
           const rawLead = data.leadInfo;
           const leadInfo: ScoutLeadInfo | undefined =
             rawLead && typeof rawLead === 'object' && rawLead.portfolioId
@@ -1712,22 +2960,68 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
                 }
               : undefined;
 
-          if (!isPublic && data.accountBalance) {
-            copySignalStore.updateScoutPatch(scout.id, {
-              accountBalance: {
-                totalBalance: Number(data.accountBalance.totalBalance || 0),
-                availableMargin: Number(data.accountBalance.availableMargin || 0),
-                usedMargin: Number(data.accountBalance.usedMargin || 0),
-              },
-            });
-          }
-          if (leadInfo) {
-            copySignalStore.updateScoutPatch(scout.id, {
-              leadInfo,
-              leadTraderId: leadInfo.portfolioId,
-              ...(leadInfo.nickname ? { leadTraderName: leadInfo.nickname } : {}),
-            });
-          }
+          const normalizedDetected = rawPosList
+            .filter((item: any) => item && Math.abs(Number(item.positionAmt || 0)) > 0)
+            .map((item: any) => ({
+              symbol: String(item.symbol || '').toUpperCase(),
+              ...(typeof item.instId === 'string' && item.instId ? { instId: item.instId } : {}),
+              positionSide: (item.positionSide === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
+              positionAmt: Math.abs(Number(item.positionAmt || 0)),
+              ...(Number(item.contracts || 0) > 0 ? { contracts: Number(item.contracts) } : {}),
+              entryPrice: Number(item.entryPrice || 0),
+              markPrice: Number(item.markPrice || item.entryPrice || 0),
+              unRealizedProfit: Number(item.unRealizedProfit || 0),
+              ...(Number(item.leverage || 0) > 0 ? { leverage: Number(item.leverage) } : {}),
+              ...(item.marginMode === 'ISOLATED' || item.marginMode === 'CROSS'
+                ? { marginMode: item.marginMode as 'CROSS' | 'ISOLATED' }
+                : {}),
+              ...(Number(item.marginUsdt || 0) > 0 ? { marginUsdt: Number(item.marginUsdt) } : {}),
+              ...(Number(item.notionalUsdt || 0) > 0 ? { notionalUsdt: Number(item.notionalUsdt) } : {}),
+              ...(Number(item.liquidationPrice || 0) > 0
+                ? { liquidationPrice: Number(item.liquidationPrice) }
+                : {}),
+              ...(Number(item.openTime || 0) > 0 ? { openTime: Number(item.openTime) } : {}),
+              updateTime: Number(item.updateTime || respTs),
+              source: typeof item.source === 'string' ? item.source : undefined,
+              ...(item.isPrivacyMasked ? { isPrivacyMasked: true } : {}),
+              ...(typeof item.plaintextRestoredFrom === 'string' && item.plaintextRestoredFrom
+                ? { plaintextRestoredFrom: item.plaintextRestoredFrom }
+                : {}),
+            }));
+
+          copySignalStore.updateScoutPatch(scout.id, {
+            detectedPositions: normalizedDetected,
+            ...(okxProbeTrace ? { okxProbeTrace } : {}),
+            lastProbeAt: respTs,
+            lastProbeChannel: String(data.channelSource || 'REST'),
+            ...(!isPublic && data.accountBalance
+              ? {
+                  accountBalance: {
+                    totalBalance: Number(data.accountBalance.totalBalance || 0),
+                    availableMargin: Number(data.accountBalance.availableMargin || 0),
+                    usedMargin: Number(data.accountBalance.usedMargin || 0),
+                    ...(Number.isFinite(Number(data.accountBalance.fundingBalance))
+                      ? { fundingBalance: Number(data.accountBalance.fundingBalance) }
+                      : {}),
+                    ...(typeof (data.accountBalance.balanceError || data.balanceError) === 'string'
+                      ? {
+                          balanceError: String(
+                            data.accountBalance.balanceError || data.balanceError
+                          ),
+                        }
+                      : {}),
+                    balanceUpdatedAt: respTs,
+                  },
+                }
+              : {}),
+            ...(leadInfo
+              ? {
+                  leadInfo,
+                  leadTraderId: leadInfo.portfolioId,
+                  ...(leadInfo.nickname ? { leadTraderName: leadInfo.nickname } : {}),
+                }
+              : {}),
+          });
 
           if (data.positionHidden) {
             const warnText = `⚠️ ${data.warning || '该带单员已关闭公开持仓展示，请切换小号只读 API 模式'}`;
@@ -1742,22 +3036,29 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               ...prev,
               [scout.id]: { testing: false, ok: true, text: okText },
             }));
-            showToast('success', `「${scout.name}」${okText}`);
+            showToast('success', `「${formatScoutDisplayLabel(scout)}」${okText}`);
           }
         } else {
           const errText = data?.error || `连接校验失败 (HTTP ${res.status})`;
           setVerifyStateMap((prev) => ({
             ...prev,
-            [scout.id]: { testing: false, ok: false, text: errText },
+            [scout.id]: {
+              testing: false,
+              ok: false,
+              text: errText,
+              okxSeenIp: data?.okxSeenIp || null,
+              expectedEgressIp: data?.expectedEgressIp || null,
+            },
           }));
-          showToast('error', `「${scout.name}」验证失败：${errText}`);
+          showToast('error', `「${formatScoutDisplayLabel(scout)}」验证失败：${errText}`);
         }
       } catch (err: any) {
-        const msg = err?.message || '网络请求异常';
+        const msg = formatFetchErrorMessage(err, '网络请求异常');
         setVerifyStateMap((prev) => ({
           ...prev,
           [scout.id]: { testing: false, ok: false, text: msg },
         }));
+        showToast('error', `「${formatScoutDisplayLabel(scout)}」验证异常：${msg}`);
       }
     },
     [proExtrasMap, showToast]
@@ -1895,14 +3196,34 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           : s.exchange === 'BINANCE_LEAD' || (!s.apiKey && !s.apiSecret)
             ? 'PUBLIC_DIRECT'
             : 'HIDDEN_API';
+        const targets = normalizeFollowTargets(
+          {
+            ...s,
+            followTargets:
+              Array.isArray(s.followTargets) && s.followTargets.length > 0
+                ? s.followTargets
+                : ex?.followTargets,
+          },
+          ex?.boundTrader
+        );
+        const activeTargetCount = targets.filter(
+          (t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY'
+        ).length;
+        const lockedExchange = resolveScoutLockedExchange(
+          { ...s, followTargets: targets },
+          ex?.boundTrader
+        );
         const { leadTraderName, leadTraderId } = getBoundLeadTraderDisplay(s, ex);
         return {
           id: s.id,
           name: s.name,
+          remark: normalizeScoutRemark(s.remark),
           connectionMode: mode,
           boundTraderName:
             leadTraderName || (leadTraderId ? `ID:${leadTraderId.slice(0, 8)}` : undefined),
           hasApiKey: Boolean(s.apiKey.trim() && s.apiSecret.trim()),
+          lockedExchange,
+          activeTargetCount,
         };
       }),
     [storeState.scouts, proExtrasMap]
@@ -1931,9 +3252,20 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const totalScoutsCount = storeState.scouts.length;
   const boundScoutsCount = storeState.scouts.filter((s) => {
     const ex = proExtrasMap[s.id];
+    const targets = normalizeFollowTargets(
+      {
+        ...s,
+        followTargets:
+          Array.isArray(s.followTargets) && s.followTargets.length > 0
+            ? s.followTargets
+            : ex?.followTargets,
+      },
+      ex?.boundTrader
+    );
     const { leadTraderId, leadTraderName } = getBoundLeadTraderDisplay(s, ex);
     return Boolean(
-      ex?.boundTrader ||
+      targets.some((t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY') ||
+        ex?.boundTrader ||
         leadTraderId ||
         leadTraderName ||
         (ex?.connectionMode === 'HIDDEN_API' && s.apiKey.trim())
@@ -2060,7 +3392,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     if (!activeScout) return;
     if (activeScout.enabled) {
       copySignalEngine.stopScoutWatcher(activeScout.id, true);
-      showToast('warn', `已暂停侦察兵「${activeScout.name}」的监听任务`);
+      showToast('warn', `已暂停侦察兵「${formatScoutDisplayLabel(activeScout)}」的监听任务`);
       return;
     }
     if (!hasLeadOrApi) {
@@ -2074,7 +3406,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       return;
     }
     updateActiveScout({ enabled: true });
-    showToast('success', `侦察兵「${activeScout.name}」已启动后台盯盘！`);
+    showToast('success', `侦察兵「${formatScoutDisplayLabel(activeScout)}」已启动后台盯盘！`);
   };
 
   return (
@@ -2093,7 +3425,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
                 </h1>
                 {activeScout && (
                   <span className="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[11px] font-bold">
-                    当前焦点：{activeScout.name}
+                    当前焦点：{formatScoutDisplayLabel(activeScout)}
                     {(() => {
                       const { leadTraderName } = getBoundLeadTraderDisplay(
                         activeScout,
@@ -2294,9 +3626,30 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           </div>
         )}
 
+        {monitorSyncError && (
+          <div className="mx-5 mt-3 shrink-0">
+            <div className="px-4 py-2 rounded-xl border bg-rose-950/60 border-rose-500/50 text-rose-200 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={15} className="text-rose-400 shrink-0" />
+                <span>后台采集同步异常：{monitorSyncError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void syncTasksToBackend();
+                  void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-rose-600/40 hover:bg-rose-600/60 text-white font-bold cursor-pointer"
+              >
+                重试同步
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Toast Feedback */}
         {toast && (
-          <div className="mx-5 mt-3 shrink-0">
+          <div className="mx-5 mt-3 shrink-0 space-y-1.5">
             <div
               className={`px-4 py-2 rounded-xl border text-xs font-bold flex items-center gap-2 ${
                 toast.type === 'success'
@@ -2313,6 +3666,13 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               )}
               <span>{toast.text}</span>
             </div>
+            {toast.type === 'error' && (
+              <OkxWhitelistIpAlert
+                variant="compact"
+                errorText={toast.text}
+                onCopied={(ip) => showToast('success', `已复制 IP：${ip}`)}
+              />
+            )}
           </div>
         )}
 
@@ -2365,6 +3725,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             isGraduating={isGraduating}
             onSelectScoutId={setSelectedScoutId}
             onOpenSearchModal={(initialTab = 'DISCOVERY') => {
+              setSearchAssignmentIntent({ mode: 'DEFAULT' });
               setSearchModalInitialTab(initialTab);
               setSearchModalOpen(true);
             }}
@@ -2381,6 +3742,24 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onSwitchLiveToSim={handleSwitchLiveToSim}
             onUpdateVirtualCapital={handleUpdateVirtualCapital}
             onUnassignScout={handleUnassignScout}
+            onOpenAddTargetModal={(scoutId) => {
+              setSelectedScoutId(scoutId);
+              setSearchAssignmentIntent({ mode: 'ADD', scoutId });
+              setSearchModalInitialTab('DISCOVERY');
+              setSearchModalOpen(true);
+            }}
+            onOpenSwitchTargetModal={(scoutId, replacingTargetId) => {
+              setSelectedScoutId(scoutId);
+              setSearchAssignmentIntent({ mode: 'SWITCH', scoutId, replacingTargetId });
+              setSearchModalInitialTab('DISCOVERY');
+              setSearchModalOpen(true);
+            }}
+            onStopFollowTarget={handleStopFollowTarget}
+            onDrainFollowTarget={handleDrainFollowTarget}
+            onClearScoutPlatformTargets={handleClearScoutPlatformTargets}
+            onUpsertFollowTarget={handleUpsertFollowTarget}
+            onUpdateScoutSameSymbolMode={handleUpdateScoutSameSymbolMode}
+            onUpdateScoutCooperationMode={handleUpdateScoutCooperationMode}
           />
         )}
 
@@ -2419,6 +3798,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onGoToSelectionZone={() => setActiveZone('selection')}
             activeLiveSlotsCount={liveBridgeState?.activeSlots.length ?? 0}
             onEmergencyCloseAllLive={handleEmergencyCloseAllLive}
+            liveBridgeState={liveBridgeState}
+            simEngineReport={simEngineReport}
+            getMarkPrice={getMarkPrice}
+            onShowToast={showToast}
+            onRetrySync={() => {
+              void syncTasksToBackend(true);
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+            }}
           />
         )}
 
@@ -2445,6 +3832,11 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             leadTraderMode={leadTraderMode}
             systemSettings={systemSettings}
             getMarkPrice={getMarkPrice}
+            monitorSyncError={monitorSyncError}
+            onRetrySync={() => {
+              void syncTasksToBackend(true);
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+            }}
             onSelectScoutId={setSelectedScoutId}
             onRunModeSwitch={handleRunModeSwitch}
             onResetSandboxLedger={handleResetSandboxLedger}
@@ -2458,7 +3850,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
               {activeScout.enabled ? (
                 <span className="text-emerald-300 font-bold truncate">
-                  🟢 「{activeScout.name}」正在后台运行中（{activeRunMode === 'LIVE' ? '实盘' : '模拟沙盒'}）
+                  🟢 「{formatScoutDisplayLabel(activeScout)}」正在后台运行中（{activeRunMode === 'LIVE' ? '实盘' : '模拟沙盒'}）
                 </span>
               ) : !hasLeadOrApi ? (
                 <span className="text-amber-300 font-bold truncate">
@@ -2470,7 +3862,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
                 </span>
               ) : (
                 <span className="text-emerald-300 font-bold truncate">
-                  ✅ 「{activeScout.name}」就绪，可随时启动或进入 ④ 查看双轨战报（{activeRunMode === 'LIVE' ? '实盘' : '模拟沙盒'}）
+                  ✅ 「{formatScoutDisplayLabel(activeScout)}」就绪，可随时启动或进入 ④ 查看双轨战报（{activeRunMode === 'LIVE' ? '实盘' : '模拟沙盒'}）
                 </span>
               )}
 
@@ -2518,11 +3910,11 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             >
               {activeScout.enabled ? (
                 <>
-                  <Pause size={15} /> ⏸️ 暂停「{activeScout.name}」
+                  <Pause size={15} /> ⏸️ 暂停「{formatScoutDisplayLabel(activeScout)}」
                 </>
               ) : (
                 <>
-                  <Play size={15} /> ▶️ 启动「{activeScout.name}」
+                  <Play size={15} /> ▶️ 启动「{formatScoutDisplayLabel(activeScout)}」
                 </>
               )}
             </button>
@@ -2533,17 +3925,294 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       {/* Shared Sub-Modals */}
       <LeadTraderSearchModal
         isOpen={searchModalOpen}
-        onClose={() => setSearchModalOpen(false)}
+        onClose={() => {
+          setSearchModalOpen(false);
+          setSearchAssignmentIntent({ mode: 'DEFAULT' });
+        }}
         initialExchange={activeExtra.uiExchange}
         initialViewTab={searchModalInitialTab}
+        assignmentIntent={searchAssignmentIntent}
         onSelectTrader={handleSelectLeadTrader}
         scoutSlots={radarScoutSlots}
-        selectedScoutId={activeScout?.id}
+        selectedScoutId={
+          searchAssignmentIntent.mode !== 'DEFAULT' && searchAssignmentIntent.scoutId
+            ? searchAssignmentIntent.scoutId
+            : activeScout?.id
+        }
         onNavigateToInfra={(scoutId) => {
           if (scoutId) setSelectedScoutId(scoutId);
           setActiveZone('infra');
         }}
       />
+
+      {/* 跨平台冲突硬拦截确认弹窗 */}
+      {platformConflictModal && (
+        <div className="fixed inset-0 z-[10065] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-rose-500/60 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-300 shrink-0">
+                  <ShieldAlert size={18} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">跨平台跟单冲突拦截</h3>
+                  <p className="text-[11px] text-rose-300 mt-0.5">
+                    一个侦察兵同一时间仅允许锁定单一交易所平台
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPlatformConflictModal(null)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {(() => {
+              const curLabel =
+                platformConflictModal.currentLockedExchange === 'OKX' ? '欧易 (OKX)' : '币安 (BINANCE)';
+              const nextLabel =
+                platformConflictModal.trader.exchange === 'OKX' ? '欧易 (OKX)' : '币安 (BINANCE)';
+              const targetScout = storeState.scouts.find(
+                (s) => s.id === platformConflictModal.scoutId
+              );
+              return (
+                <>
+                  <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-1.5 leading-relaxed">
+                    <p>
+                      目标槽位{' '}
+                      <strong className="text-cyan-300">
+                        {formatScoutDisplayLabel(targetScout)}
+                      </strong>{' '}
+                      当前已锁定跟单{' '}
+                      <strong className="text-amber-300">{curLabel}</strong> 平台带单员；您本次选择的{' '}
+                      <strong className="text-white">【{platformConflictModal.trader.nickname}】</strong>{' '}
+                      属于 <strong className="text-sky-300">{nextLabel}</strong>。
+                    </p>
+                    {platformConflictModal.openPositionsCount > 0 && (
+                      <p className="text-[11px] text-amber-300 font-bold">
+                        ⚠️ 提示：当前槽位仍有 {platformConflictModal.openPositionsCount} 笔在途跟单持仓。若清空切换将终止旧带单员监控并清理其快照缓存；建议新建专属侦察兵保留原平台跟单。
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!targetScout) return;
+                        commitBindTraderToScout(targetScout, platformConflictModal.trader, {
+                          action: 'SWITCH',
+                          forceClearPlatform: true,
+                          keepOldDraining: false,
+                        });
+                        setPlatformConflictModal(null);
+                      }}
+                      className="w-full py-2.5 px-3 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+                    >
+                      <span>
+                        1. 清空当前{platformConflictModal.currentLockedExchange === 'OKX' ? '欧易' : '币安'}带单后切换{platformConflictModal.trader.exchange === 'OKX' ? '欧易' : '币安'}
+                      </span>
+                      <span className="text-[10px] font-normal text-rose-100">立即切换平台</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCreatePlatformExclusiveScout(platformConflictModal.trader)}
+                      className="w-full py-2.5 px-3 rounded-xl bg-cyan-600/90 hover:bg-cyan-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+                    >
+                      <span>
+                        2. 新建一个{platformConflictModal.trader.exchange === 'OKX' ? '欧易' : '币安'}专属侦察兵
+                      </span>
+                      <span className="text-[10px] font-normal text-cyan-100">互不干扰（推荐）</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPlatformConflictModal(null)}
+                      className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* 默认绑定入口检测到同平台已有带单员：询问「切换」或「同平台追加」 */}
+      {switchOrAddModal && (
+        <div className="fixed inset-0 z-[10065] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-indigo-500/60 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-black text-white">当前侦察兵已挂载带单员</h3>
+                <p className="text-[11px] text-indigo-300 mt-0.5">
+                  请选择将【{switchOrAddModal.trader.nickname}】作为同平台新增，还是替换已有带单员
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSwitchOrAddModal(null)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-1">
+              <div>
+                当前已挂载（{switchOrAddModal.existingTargets.length} 位）：{' '}
+                <strong className="text-white">
+                  {switchOrAddModal.existingTargets.map((t) => t.nickname).join('、')}
+                </strong>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                新带单员【{switchOrAddModal.trader.nickname}】与当前槽位同属{' '}
+                <span className="font-mono text-cyan-300">{switchOrAddModal.trader.exchange}</span>，可直接同平台多带单并行独立跟单。
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const scout = storeState.scouts.find((s) => s.id === switchOrAddModal.scoutId);
+                  if (!scout) return;
+                  commitBindTraderToScout(scout, switchOrAddModal.trader, { action: 'ADD' });
+                  setSwitchOrAddModal(null);
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+              >
+                <span>+ 增加带单员（同平台多跟单并行独立）</span>
+                <span className="text-[10px] font-normal text-emerald-100">保留原持仓与快照</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const scout = storeState.scouts.find((s) => s.id === switchOrAddModal.scoutId);
+                  if (!scout) return;
+                  const payload = switchOrAddModal;
+                  setSwitchOrAddModal(null);
+                  if (payload.openPositionsCount > 0) {
+                    setSwitchDrainConfirmModal({
+                      trader: payload.trader,
+                      scoutId: payload.scoutId,
+                      targetsToReplace: payload.existingTargets,
+                      openPositionsCount: payload.openPositionsCount,
+                    });
+                  } else {
+                    commitBindTraderToScout(scout, payload.trader, {
+                      action: 'SWITCH',
+                      keepOldDraining: false,
+                    });
+                  }
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+              >
+                <span>⇄ 切换带单员（替换当前带单员）</span>
+                <span className="text-[10px] font-normal text-indigo-100">停止旧开仓并更换</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSwitchOrAddModal(null)}
+                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 切换带单员时检测到旧带单仍有在途持仓：选择「仅平仓收尾」或「立即结束」 */}
+      {switchDrainConfirmModal && (
+        <div className="fixed inset-0 z-[10065] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-300 shrink-0">
+                  <AlertTriangle size={18} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">旧带单员仍有在途持仓</h3>
+                  <p className="text-[11px] text-amber-300 mt-0.5">
+                    检测到 {switchDrainConfirmModal.openPositionsCount} 笔未平仓位，请决定旧带单处理方式
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSwitchDrainConfirmModal(null)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 leading-relaxed">
+              即将切换为新带单员 <strong className="text-cyan-300">【{switchDrainConfirmModal.trader.nickname}】</strong>。
+              被替换的旧带单员（{switchDrainConfirmModal.targetsToReplace.map((t) => t.nickname).join('、')}）尚有在途仓位。
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const scout = storeState.scouts.find(
+                    (s) => s.id === switchDrainConfirmModal.scoutId
+                  );
+                  if (!scout) return;
+                  commitBindTraderToScout(scout, switchDrainConfirmModal.trader, {
+                    action: 'SWITCH',
+                    replacingTargetId: switchDrainConfirmModal.replacingTargetId,
+                    keepOldDraining: true,
+                  });
+                  setSwitchDrainConfirmModal(null);
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-amber-600/90 hover:bg-amber-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+              >
+                <span>保留旧仓位监控至平仓（推荐）</span>
+                <span className="text-[10px] font-normal text-amber-100">屏蔽新开，仅盯平仓</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const scout = storeState.scouts.find(
+                    (s) => s.id === switchDrainConfirmModal.scoutId
+                  );
+                  if (!scout) return;
+                  commitBindTraderToScout(scout, switchDrainConfirmModal.trader, {
+                    action: 'SWITCH',
+                    replacingTargetId: switchDrainConfirmModal.replacingTargetId,
+                    keepOldDraining: false,
+                  });
+                  setSwitchDrainConfirmModal(null);
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-black transition-colors cursor-pointer text-left flex items-center justify-between"
+              >
+                <span>立即结束旧带单并清理缓存</span>
+                <span className="text-[10px] font-normal text-rose-100">不再跟踪旧带单平仓</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSwitchDrainConfirmModal(null)}
+                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <TierAndActivationModal
         isOpen={tierModalOpen}

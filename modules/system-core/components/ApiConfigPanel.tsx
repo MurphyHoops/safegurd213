@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Key, ShieldCheck, ShieldAlert, Loader2, X, Globe, Copy, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
 import { audioService } from '../../../services/audioService';
+import { OkxWhitelistIpAlert } from '../../../components/scout/OkxWhitelistIpAlert';
 
 interface Props {
     settings: any;
@@ -18,6 +19,8 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
         message: string;
         marginBalance?: number;
         exchange?: 'BINANCE' | 'OKX';
+        okxSeenIp?: string | null;
+        expectedEgressIp?: string | null;
     } | null>(null);
 
     const [serverIp, setServerIp] = useState<string>('');
@@ -319,6 +322,8 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                     show: true,
                     success: false,
                     exchange: 'OKX',
+                    okxSeenIp: data?.okxSeenIp || null,
+                    expectedEgressIp: data?.expectedEgressIp || null,
                     message: `❌ 欧易 OKX 校验失败: ${data.error || '密钥或 Passphrase 无效'}`
                 });
                 audioService.speak('欧易 API 校验失败', true);
@@ -747,7 +752,7 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
             {/* Verification Results Modal */}
             {validationResult && validationResult.show && (
                 <div className="fixed inset-0 z-[10000] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-lg p-4 shadow-2xl relative animate-in fade-in zoom-in-95 duration-150">
+                    <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-lg p-4 shadow-2xl relative animate-in fade-in zoom-in-95 duration-150">
                         <button 
                             onClick={() => setValidationResult(null)}
                             className="absolute top-2 right-2 p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors"
@@ -764,9 +769,18 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                             <h3 className="text-xs font-bold text-white">API 校验结果</h3>
                         </div>
 
-                        <div className="bg-slate-950/50 p-3 rounded border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-line leading-relaxed">
+                        <div className="bg-slate-950/50 p-3 rounded border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-line leading-relaxed break-words">
                             {validationResult.message}
                         </div>
+
+                        {!validationResult.success && (
+                            <OkxWhitelistIpAlert
+                                variant="compact"
+                                errorText={validationResult.message}
+                                okxSeenIp={validationResult.okxSeenIp}
+                                expectedEgressIp={validationResult.expectedEgressIp}
+                            />
+                        )}
 
                         {validationResult.success && validationResult.marginBalance !== undefined && (
                             <p className="mt-2 text-[9px] text-slate-500 text-center">

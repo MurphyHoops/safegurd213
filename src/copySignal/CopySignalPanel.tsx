@@ -5,6 +5,9 @@ import { copySignalStore, getNextDefaultScoutName } from './copySignalStore';
 import {
   CopySignalPersistedState,
   ExitStrategyMode,
+  formatScoutDisplayLabel,
+  normalizeScoutRemark,
+  resolveScoutDisplayById,
   ScoutAccountConfig,
   ScoutExchangeType,
   ScoutLeadInfo,
@@ -12,6 +15,7 @@ import {
   ScoutSizingMode,
 } from './copySignalTypes';
 import { SystemSettings } from '../../types';
+import { OkxWhitelistIpAlert } from '../../components/scout/OkxWhitelistIpAlert';
 
 const SCOUT_MINIMIZED_KEY = 'SCOUT_MODAL_MINIMIZED';
 const broadcastScoutMinimized = (minimized: boolean) => {
@@ -596,7 +600,12 @@ export function CopySignalMappingBody({
           : '/api/binance/copy-positions';
       const payload =
         scoutExchange === 'OKX'
-          ? { apiKey, apiSecret, passphrase }
+          ? {
+              apiKey,
+              apiSecret,
+              passphrase,
+              ...(leadPortfolioId ? { leadTraderId: leadPortfolioId } : {}),
+            }
           : scoutExchange === 'BINANCE_LEAD'
           ? { portfolioId: leadPortfolioId }
           : { apiKey, apiSecret };
@@ -616,13 +625,19 @@ export function CopySignalMappingBody({
           .filter((item: any) => item && Math.abs(Number(item.positionAmt || 0)) > 0)
           .map((item: any) => ({
             symbol: String(item.symbol || '').toUpperCase(),
+            ...(typeof item.instId === 'string' && item.instId ? { instId: item.instId } : {}),
             positionSide: (item.positionSide === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
             positionAmt: Math.abs(Number(item.positionAmt || 0)),
+            ...(Number(item.contracts || 0) > 0 ? { contracts: Number(item.contracts) } : {}),
             entryPrice: Number(item.entryPrice || 0),
             markPrice: Number(item.markPrice || item.entryPrice || 0),
             unRealizedProfit: Number(item.unRealizedProfit || 0),
             updateTime: Number(item.updateTime || Date.now()),
             source: typeof item.source === 'string' ? item.source : undefined,
+            ...(item.isPrivacyMasked ? { isPrivacyMasked: true } : {}),
+            ...(typeof item.plaintextRestoredFrom === 'string' && item.plaintextRestoredFrom
+              ? { plaintextRestoredFrom: item.plaintextRestoredFrom }
+              : {}),
           }));
         const rawBal = data.accountBalance;
         const okxProbeTrace: string[] | undefined = Array.isArray(data.okxProbeTrace)
@@ -649,6 +664,8 @@ export function CopySignalMappingBody({
               }
             : {}),
           ...(okxProbeTrace ? { okxProbeTrace } : {}),
+          lastProbeAt: Number(data.timestamp || Date.now()),
+          lastProbeChannel: String(data.channelSource || 'REST'),
           ...(!data.positionHidden && !scout.enabled
             ? {
                 errorMsg: undefined,
@@ -661,6 +678,15 @@ export function CopySignalMappingBody({
                   totalBalance: Number.isFinite(Number(rawBal.totalBalance)) ? Number(rawBal.totalBalance) : 0,
                   availableMargin: Number.isFinite(Number(rawBal.availableMargin)) ? Number(rawBal.availableMargin) : 0,
                   usedMargin: Number.isFinite(Number(rawBal.usedMargin)) ? Number(rawBal.usedMargin) : 0,
+                  ...(Number.isFinite(Number(rawBal.fundingBalance))
+                    ? { fundingBalance: Number(rawBal.fundingBalance) }
+                    : {}),
+                  ...(typeof (rawBal.balanceError || data.balanceError) === 'string'
+                    ? { balanceError: String(rawBal.balanceError || data.balanceError) }
+                    : {}),
+                  ...(Number.isFinite(Number(rawBal.balanceUpdatedAt))
+                    ? { balanceUpdatedAt: Number(rawBal.balanceUpdatedAt) }
+                    : {}),
                 },
               }
             : {}),
@@ -673,7 +699,9 @@ export function CopySignalMappingBody({
             [scout.id]: { testing: false, ok: false, text: warnText },
           }));
           copySignalStore.appendLog({
+            scoutId: scout.id,
             scoutName: scout.name,
+            scoutRemark: normalizeScoutRemark(scout.remark),
             symbol: 'SYSTEM',
             side: 'LONG',
             action: '持仓展示已关闭',
@@ -688,7 +716,9 @@ export function CopySignalMappingBody({
             [scout.id]: { testing: false, ok: true, text: okText },
           }));
           copySignalStore.appendLog({
+            scoutId: scout.id,
             scoutName: scout.name,
+            scoutRemark: normalizeScoutRemark(scout.remark),
             symbol: 'SYSTEM',
             side: 'LONG',
             action: '验证连接成功',
@@ -1173,6 +1203,11 @@ export function CopySignalMappingBody({
                               当前槽位
                             </span>
                           )}
+                          {scout.remark && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0">
+                              {scout.remark}
+                            </span>
+                          )}
                           <input
                             type="text"
                             value={scout.name}
@@ -1259,22 +1294,30 @@ export function CopySignalMappingBody({
                         return (
                           <>
                             {showVerifyBox && verifyState?.text && (
-                              <div
-                                className={`text-xs px-2.5 py-1.5 rounded border ${
-                                  verifyState.ok
-                                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
-                                    : isVerifyWarn
-                                      ? 'bg-amber-950/45 border-amber-500/40 text-amber-200'
-                                      : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
-                                }`}
-                              >
-                                {verifyState.text}
+                              <div className="space-y-1.5">
+                                <div
+                                  className={`text-xs px-2.5 py-1.5 rounded border ${
+                                    verifyState.ok
+                                      ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                                      : isVerifyWarn
+                                        ? 'bg-amber-950/45 border-amber-500/40 text-amber-200'
+                                        : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                                  }`}
+                                >
+                                  {verifyState.text}
+                                </div>
+                                {!verifyState.ok && (
+                                  <OkxWhitelistIpAlert variant="compact" errorText={verifyState.text} />
+                                )}
                               </div>
                             )}
 
                             {showScoutErrorBox && (
-                              <div className="text-xs text-amber-200 bg-amber-950/45 border border-amber-500/40 px-2.5 py-1.5 rounded">
-                                {formattedScoutErr}
+                              <div className="space-y-1.5">
+                                <div className="text-xs text-amber-200 bg-amber-950/45 border border-amber-500/40 px-2.5 py-1.5 rounded">
+                                  {formattedScoutErr}
+                                </div>
+                                <OkxWhitelistIpAlert variant="compact" errorText={scoutErrText} />
                               </div>
                             )}
                           </>
@@ -1636,7 +1679,9 @@ export function CopySignalMappingBody({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-bold text-cyan-300 truncate">{scout.name}</span>
+                          <span className="font-bold text-cyan-300 truncate">
+                            {formatScoutDisplayLabel(scout)}
+                          </span>
                           <span className="text-[11px] text-slate-400 shrink-0">
                             ·{' '}
                             {(scout.exchange || 'BINANCE') === 'OKX'
@@ -1837,9 +1882,15 @@ export function CopySignalMappingBody({
                             ? (currentPrice - slot.entryPrice) * slot.exactQty
                             : (slot.entryPrice - currentPrice) * slot.exactQty
                           : 0;
+                      const slotDisplay = resolveScoutDisplayById(
+                        scouts,
+                        slot.scoutId,
+                        slot.scoutName,
+                        slot.scoutRemark
+                      );
                       return (
                         <tr key={slot.slotId} className="border-b border-slate-800/60 hover:bg-slate-800/30">
-                          <td className="py-2 px-2 font-medium text-cyan-300">{slot.scoutName}</td>
+                          <td className="py-2 px-2 font-medium text-cyan-300">{slotDisplay.label}</td>
                           <td className="py-2 px-2">
                             <span className="font-bold">{slot.symbol}</span>{' '}
                             <span
@@ -1917,12 +1968,20 @@ export function CopySignalMappingBody({
               {logs.length === 0 ? (
                 <div className="text-slate-500">等待信号接入...</div>
               ) : (
-                logs.map((log) => (
+                logs.map((log) => {
+                  const resolvedLog = resolveScoutDisplayById(
+                    scouts,
+                    log.scoutId,
+                    log.scoutName,
+                    log.scoutRemark,
+                    true
+                  );
+                  return (
                   <div key={log.id} className="flex items-start gap-2 text-slate-300">
                     <span className="text-slate-500 shrink-0">
                       [{new Date(log.timestamp).toLocaleTimeString()}]
                     </span>
-                    <span className="text-cyan-400 shrink-0">[{log.scoutName}]</span>
+                    <span className="text-cyan-400 shrink-0">[{resolvedLog.label}]</span>
                     <span className="font-bold shrink-0">[{log.symbol}]</span>
                     <span
                       className={
@@ -1938,7 +1997,8 @@ export function CopySignalMappingBody({
                       {log.action}：{log.detail}
                     </span>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>

@@ -10,7 +10,11 @@
  */
 
 import { MainAccountBridgeAdapter } from './copySignalEngine';
-import { VirtualPositionSlot } from './copySignalTypes';
+import { copySignalStore } from './copySignalStore';
+import { normalizeScoutRemark, VirtualPositionSlot } from './copySignalTypes';
+import type { UnifiedRealtimeEvent } from '../realtime/realtimeWsTypes';
+import { scoutRealtimeEventBus } from '../realtime/scoutRealtimeEventBus';
+import { scoutSseClient } from '../realtime/scoutSseClient';
 
 interface MainAccountControlSnapshot {
   bufferMode: 'PERCENT' | 'FIXED_USDT';
@@ -32,7 +36,12 @@ interface LiveDispatchCommandPayload {
   commandId: string;
   slotId: string;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   action: 'OPEN' | 'ADD' | 'REDUCE' | 'CLOSE' | 'HANDOFF_ANTI_LIQ';
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
@@ -67,7 +76,13 @@ const RECONCILE_INTERVAL_MS = 10000;
 class ScoutLiveConsumer {
   private adapter: MainAccountBridgeAdapter | null = null;
   private pollTimer: number | null = null;
+  private immediateDispatchTimer: number | null = null;
+  private postCloseReconcileTimer: number | null = null;
+  private unsubscribeEventBus: (() => void) | null = null;
+  private unsubscribeSse: (() => void) | null = null;
   private isPolling = false;
+  private pendingImmediatePoll = false;
+  private pendingForceReconcile = false;
   private processingCommandIds = new Set<string>();
   private lastReconcileAt = 0;
   private latestMainControl: MainAccountControlSnapshot | null = null;
@@ -78,6 +93,26 @@ class ScoutLiveConsumer {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.postCloseReconcileTimer !== null) {
+      window.clearTimeout(this.postCloseReconcileTimer);
+      this.postCloseReconcileTimer = null;
+    }
+    if (this.unsubscribeEventBus) {
+      this.unsubscribeEventBus();
+      this.unsubscribeEventBus = null;
+    }
+    if (this.unsubscribeSse) {
+      this.unsubscribeSse();
+      this.unsubscribeSse = null;
+    }
+    this.unsubscribeEventBus = scoutRealtimeEventBus.subscribeEvents((evt) => {
+      this.handleRealtimeEvent(evt);
+    });
+    this.unsubscribeSse = scoutSseClient.subscribe((msg) => {
+      if (msg.kind === 'live') {
+        this.triggerImmediateDispatchPoll(false);
+      }
+    });
     this.pollTimer = window.setInterval(() => {
       void this.pollAndExecute();
     }, POLL_INTERVAL_MS);
@@ -89,8 +124,100 @@ class ScoutLiveConsumer {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.immediateDispatchTimer !== null) {
+      window.clearTimeout(this.immediateDispatchTimer);
+      this.immediateDispatchTimer = null;
+    }
+    if (this.postCloseReconcileTimer !== null) {
+      window.clearTimeout(this.postCloseReconcileTimer);
+      this.postCloseReconcileTimer = null;
+    }
+    if (this.unsubscribeEventBus) {
+      this.unsubscribeEventBus();
+      this.unsubscribeEventBus = null;
+    }
+    if (this.unsubscribeSse) {
+      this.unsubscribeSse();
+      this.unsubscribeSse = null;
+    }
     this.processingCommandIds.clear();
+    this.pendingImmediatePoll = false;
+    this.pendingForceReconcile = false;
     this.isPolling = false;
+  }
+
+  private schedulePostCloseReconcile(): void {
+    if (!this.adapter) return;
+    if (this.postCloseReconcileTimer !== null) {
+      window.clearTimeout(this.postCloseReconcileTimer);
+      this.postCloseReconcileTimer = null;
+    }
+    this.postCloseReconcileTimer = window.setTimeout(() => {
+      this.postCloseReconcileTimer = null;
+      this.triggerImmediateDispatchPoll(true);
+    }, 1200);
+  }
+
+  private handleRealtimeEvent(evt: UnifiedRealtimeEvent): void {
+    if (!this.adapter) return;
+    if (
+      evt.accountRole === 'SCOUT' &&
+      (evt.eventType === 'OPEN' ||
+        evt.eventType === 'ADD' ||
+        evt.eventType === 'REDUCE' ||
+        evt.eventType === 'CLOSE' ||
+        evt.eventType === 'FILL' ||
+        evt.eventType === 'RECONNECT_RECONCILE')
+    ) {
+      this.triggerImmediateDispatchPoll(false);
+      return;
+    }
+    if (
+      evt.accountRole === 'MAIN_ACCOUNT' &&
+      (evt.eventType === 'CLOSE' ||
+        evt.eventType === 'FILL' ||
+        evt.eventType === 'ORDER_UPDATE' ||
+        evt.eventType === 'RECONNECT_RECONCILE')
+    ) {
+      this.triggerImmediateDispatchPoll(true);
+    }
+  }
+
+  public triggerImmediateDispatchPoll(forceReconcile = false): void {
+    if (!this.adapter) return;
+    if (forceReconcile) {
+      this.pendingForceReconcile = true;
+    }
+    if (this.isPolling) {
+      this.pendingImmediatePoll = true;
+      return;
+    }
+    if (this.immediateDispatchTimer !== null) return;
+    this.immediateDispatchTimer = window.setTimeout(() => {
+      this.immediateDispatchTimer = null;
+      const shouldForce = this.pendingForceReconcile;
+      this.pendingForceReconcile = false;
+      void this.pollAndExecute(shouldForce);
+    }, 40);
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init?: RequestInit,
+    timeoutMs: number = 6000
+  ): Promise<Response> {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, {
+        ...(init || {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
   }
 
   private async postAck(
@@ -98,11 +225,11 @@ class ScoutLiveConsumer {
     payload: { success: boolean; filledQty?: number; avgPrice?: number; errorMsg?: string }
   ): Promise<void> {
     try {
-      await fetch('/api/scout/live/dispatch-ack', {
+      await this.fetchWithTimeout('/api/scout/live/dispatch-ack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ commandId, ...payload }),
-      });
+      }, 6000);
     } catch (err) {
       console.warn('[ScoutLiveConsumer] 提交指令回执失败:', err);
     }
@@ -252,16 +379,54 @@ class ScoutLiveConsumer {
           reduceOnly: cmd.reduceOnly ?? true,
           tagId: cmd.tagId,
         });
-        await this.postAck(cmd.commandId, {
-          success: ok,
-          filledQty: ok ? safeQty : 0,
-          errorMsg: ok ? undefined : '主账号平仓下单失败',
-        });
+        if (ok) {
+          await this.postAck(cmd.commandId, {
+            success: true,
+            filledQty: safeQty,
+          });
+          this.schedulePostCloseReconcile();
+        } else {
+          const remainingQty = this.adapter.getMainAccountActualQty(
+            cmd.symbol,
+            cmd.positionSide,
+            cmd.targetExchange
+          );
+          if (remainingQty <= 0) {
+            await this.postAck(cmd.commandId, {
+              success: true,
+              filledQty: 0,
+            });
+            this.schedulePostCloseReconcile();
+          } else {
+            await this.postAck(cmd.commandId, {
+              success: false,
+              filledQty: 0,
+              errorMsg: '主账号平仓下单失败',
+            });
+          }
+        }
       } catch (err: any) {
-        await this.postAck(cmd.commandId, {
-          success: false,
-          errorMsg: err?.message || '主账号实盘平仓异常',
-        });
+        const errMsg = String(err?.message || '主账号实盘平仓异常');
+        const remainingQty = this.adapter.getMainAccountActualQty(
+          cmd.symbol,
+          cmd.positionSide,
+          cmd.targetExchange
+        );
+        if (
+          remainingQty <= 0 ||
+          /-2022|51023|51169|reduceonly|no position|position.*0|already closed|已归零|无持仓|不存在/i.test(errMsg)
+        ) {
+          await this.postAck(cmd.commandId, {
+            success: true,
+            filledQty: 0,
+          });
+          this.schedulePostCloseReconcile();
+        } else {
+          await this.postAck(cmd.commandId, {
+            success: false,
+            errorMsg: errMsg,
+          });
+        }
       }
       return;
     }
@@ -275,10 +440,21 @@ class ScoutLiveConsumer {
         return;
       }
 
+      const resolvedScoutId = cmd.parentScoutId || cmd.scoutId;
+      const matchedScout = copySignalStore
+        .getState()
+        .scouts.find((s) => s.id === resolvedScoutId || s.id === cmd.scoutId);
+
       const virtualSlot: VirtualPositionSlot = {
         slotId: cmd.slotId,
-        scoutId: cmd.scoutId,
-        scoutName: cmd.scoutName,
+        scoutId: resolvedScoutId,
+        scoutName: matchedScout?.name || cmd.scoutName,
+        scoutRemark: normalizeScoutRemark(matchedScout?.remark),
+        traderId: cmd.traderId,
+        traderNickname: cmd.traderNickname,
+        exchange: cmd.targetExchange,
+        lotId: cmd.lotId,
+        isolationKey: cmd.isolationKey,
         sourceOrderId: cmd.tagId || cmd.commandId,
         symbol: cmd.symbol,
         positionSide: cmd.positionSide,
@@ -296,10 +472,10 @@ class ScoutLiveConsumer {
     }
   }
 
-  private async reconcileIfNeeded(activeSlots: ActiveSlotSummary[]): Promise<void> {
+  private async reconcileIfNeeded(activeSlots: ActiveSlotSummary[], force = false): Promise<void> {
     if (!this.adapter) return;
     const now = Date.now();
-    if (now - this.lastReconcileAt < RECONCILE_INTERVAL_MS) return;
+    if (!force && now - this.lastReconcileAt < RECONCILE_INTERVAL_MS) return;
     this.lastReconcileAt = now;
 
     const deduped = new Map<string, ActiveSlotSummary>();
@@ -321,19 +497,24 @@ class ScoutLiveConsumer {
     const marginStatus = this.adapter.getMarginStatus();
 
     try {
-      await fetch('/api/scout/live/reconcile', {
+      await this.fetchWithTimeout('/api/scout/live/reconcile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ actualPositions, marginStatus }),
-      });
+      }, 6000);
     } catch {}
   }
 
-  private async pollAndExecute(): Promise<void> {
-    if (!this.adapter || this.isPolling) return;
+  private async pollAndExecute(forceReconcile = false): Promise<void> {
+    if (!this.adapter) return;
+    if (this.isPolling) {
+      this.pendingImmediatePoll = true;
+      if (forceReconcile) this.pendingForceReconcile = true;
+      return;
+    }
     this.isPolling = true;
     try {
-      const resp = await fetch('/api/scout/live/dispatch-queue');
+      const resp = await this.fetchWithTimeout('/api/scout/live/dispatch-queue', undefined, 6000);
       if (!resp.ok) return;
       const data = await resp.json().catch(() => null);
       if (!data?.success) return;
@@ -345,9 +526,11 @@ class ScoutLiveConsumer {
       const commands: LiveDispatchCommandPayload[] = Array.isArray(data.commands) ? data.commands : [];
       // 按时间先后顺序执行挂起指令（最老的先执行）
       const ordered = [...commands].reverse();
+      let executedAnyCommand = false;
       for (const cmd of ordered) {
         if (!cmd?.commandId || this.processingCommandIds.has(cmd.commandId)) continue;
         this.processingCommandIds.add(cmd.commandId);
+        executedAnyCommand = true;
         try {
           await this.executeSingleCommand(cmd);
         } finally {
@@ -356,11 +539,17 @@ class ScoutLiveConsumer {
       }
 
       const activeSlots: ActiveSlotSummary[] = Array.isArray(data.activeSlots) ? data.activeSlots : [];
-      await this.reconcileIfNeeded(activeSlots);
+      await this.reconcileIfNeeded(activeSlots, forceReconcile || executedAnyCommand);
     } catch {
       // ignore transient network errors on background poll
     } finally {
       this.isPolling = false;
+      if (this.pendingImmediatePoll) {
+        this.pendingImmediatePoll = false;
+        const shouldForce = this.pendingForceReconcile;
+        this.pendingForceReconcile = false;
+        void this.pollAndExecute(shouldForce);
+      }
     }
   }
 }

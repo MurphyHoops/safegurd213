@@ -9,6 +9,16 @@ import { TimeframeDiagnosticsModal } from './TimeframeDiagnosticsModal';
 import { TimeframeDiagnosticRecord } from '../types';
 import { ANT_ACCUMULATION_PARAM_BOUNDS } from '../../../services/rules/list2_ant';
 import { resolveEma10x30Enabled, resolveSingleK4EmaEnabled } from '../../../services/triggerSourceUtils';
+import { GoldenSurgeCard } from '../../../components/GoldenSurgeCard';
+import {
+    ExternalFilterDirection,
+    GOLDEN_SURGE_CONFIG_EVENT,
+    GOLDEN_SURGE_EXTERNAL_DIRECTION_EVENT,
+    GoldenSurgeConfig,
+    readGoldenSurgeConfig,
+    sanitizeExternalFilterDirection,
+    writeGoldenSurgeConfig,
+} from '../../../services/goldenSurgeEngine';
 
 interface List2PanelProps {
     config: List2Config;
@@ -27,12 +37,45 @@ interface List2PanelProps {
     totalScanCount?: number;
     list2Items?: any[];
     setChartData?: (data: any) => void;
+    strategyId?: string;
 }
 
-export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, activeScanTfs, scanningSymbols, pollingStatus, diagnostics = {}, totalScanCount = 0, list2Items = [], setChartData }) => {
+export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, activeScanTfs, scanningSymbols, pollingStatus, diagnostics = {}, totalScanCount = 0, list2Items = [], setChartData, strategyId }) => {
     const [showHistory, setShowHistory] = useState(false);
     const [showDiagnosticsModal, setShowDiagnosticsModal] = useState(false);
     const [isCollapsed, setIsCollapsed] = useState(() => localStorage.getItem('list2_control_collapsed') === 'true');
+    const [goldenSurgeConfig, setGoldenSurgeConfig] = useState<GoldenSurgeConfig>(() => readGoldenSurgeConfig(strategyId));
+
+    React.useEffect(() => {
+        const cleanId = (strategyId || 'strat-1').trim() || 'strat-1';
+        setGoldenSurgeConfig(readGoldenSurgeConfig(cleanId));
+        const onCfgEvent = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            if (!detail || (detail.strategyId || 'strat-1') !== cleanId) return;
+            setGoldenSurgeConfig(readGoldenSurgeConfig(cleanId));
+        };
+        window.addEventListener(GOLDEN_SURGE_CONFIG_EVENT, onCfgEvent);
+        return () => window.removeEventListener(GOLDEN_SURGE_CONFIG_EVENT, onCfgEvent);
+    }, [strategyId]);
+
+    const handleGoldenSurgeChange = (next: GoldenSurgeConfig) => {
+        const saved = writeGoldenSurgeConfig(strategyId, next);
+        setGoldenSurgeConfig(saved);
+    };
+
+    React.useEffect(() => {
+        const cleanId = (strategyId || 'strat-1').trim() || 'strat-1';
+        const externalDirection: ExternalFilterDirection = sanitizeExternalFilterDirection(config?.viewMode);
+        try {
+            window.dispatchEvent(
+                new CustomEvent(GOLDEN_SURGE_EXTERNAL_DIRECTION_EVENT, {
+                    detail: { strategyId: cleanId, externalDirection },
+                })
+            );
+        } catch {
+            // ignore event dispatch errors
+        }
+    }, [config?.viewMode, strategyId]);
 
     const toggleCollapse = () => {
         setIsCollapsed(prev => {
@@ -197,6 +240,12 @@ export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, sca
                                 <div className="text-[7px] text-amber-300/75 italic mt-1 leading-none">独立引擎 · 跳过9宫格</div>
                             </div>
                         </div>
+
+                        {/* 5. 黄金涨跌幅瞬时开仓（独立第 5 并列模式） */}
+                        <GoldenSurgeCard
+                            config={goldenSurgeConfig}
+                            onChange={handleGoldenSurgeChange}
+                        />
 
                         {/* 🐜 蚂蚁建仓专属参数面板（开启后展开） */}
                         {config.requireAntAccumulation && (() => {

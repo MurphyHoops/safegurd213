@@ -30,6 +30,8 @@ interface ShardSocket {
   hasConnectedOnce?: boolean;   // 是否曾成功连通过（用于识别断线重连缺口）
   pingTimer?: any;
   reconnectTimer?: any;
+  handshakeTimer?: any;
+  lastMessageAt?: number;
   reconnectAttempts: number;
   createdTime: number;
 }
@@ -43,6 +45,7 @@ class WebSocketShardManager {
   private reconnectListeners: Set<(streams: string[]) => void> = new Set();
   private protectedPositionStreams: Set<string> = new Set();
   private scannerTargetStreams: Set<string> = new Set();
+  private extraTargetStreamsBySource: Map<string, Set<string>> = new Map();
 
   private unsubDebounceTimers: Map<string, any> = new Map();
 
@@ -51,8 +54,12 @@ class WebSocketShardManager {
   private pendingLiveUpdates: Map<string, WsKlineUpdate> = new Map();
   private flushTimer: any = null;
   private flushRafId: number | null = null;
+  private sliceTimer: any = null;
   private isFlushing: boolean = false;
   private readonly MAX_UPDATES_PER_SLICE = 60;
+
+  private powerResumeListener: (() => void) | null = null;
+  private onlineListener: (() => void) | null = null;
 
   // 🔒 [10m 双 5m 精确合成快照池]: key = `${symbol}-${tenMinTime}`，存储当前 10m 窗口前半根 5m (time % 600000 === 0) 的完整 OHLCV 快照
   private firstHalf5mSnapshots: Map<string, {
@@ -68,6 +75,22 @@ class WebSocketShardManager {
 
   constructor() {
     this.startRateLimitDispatcher();
+    if (typeof window !== 'undefined') {
+      const handleWakeOrOnline = () => {
+        for (const shard of this.sockets.values()) {
+          if (shard.streams.size === 0) continue;
+          const stale = !shard.lastMessageAt || Date.now() - shard.lastMessageAt > 25_000;
+          if (!shard.connected || stale) {
+            shard.reconnectAttempts = 0;
+            this.connectShard(shard);
+          }
+        }
+      };
+      this.powerResumeListener = handleWakeOrOnline;
+      this.onlineListener = handleWakeOrOnline;
+      window.addEventListener('savior-power-resume', handleWakeOrOnline);
+      window.addEventListener('online', handleWakeOrOnline);
+    }
   }
 
   public addListener(cb: KlineCallback): () => void {
@@ -87,14 +110,30 @@ class WebSocketShardManager {
       cleanSym += 'USDT';
     }
     const tfLower = tf.toLowerCase();
-    if (tfLower === '10m') {
+    const canonicalTf =
+      tfLower === '60m' ? '1h' :
+      tfLower === '120m' ? '2h' :
+      tfLower === '240m' ? '4h' :
+      tfLower === '360m' ? '6h' :
+      tfLower === '480m' ? '8h' :
+      tfLower === '720m' ? '12h' :
+      tfLower === '1440m' ? '1d' :
+      tfLower;
+    if (canonicalTf === '10m') {
       return `${cleanSym.toLowerCase()}@kline_5m`;
     }
     const validTfs = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w'];
-    if (!validTfs.includes(tfLower)) {
+    if (!validTfs.includes(canonicalTf)) {
       return null;
     }
-    return `${cleanSym.toLowerCase()}@kline_${tfLower}`;
+    return `${cleanSym.toLowerCase()}@kline_${canonicalTf}`;
+  }
+
+  private isExtraStream(stream: string): boolean {
+    for (const set of this.extraTargetStreamsBySource.values()) {
+      if (set.has(stream)) return true;
+    }
+    return false;
   }
 
   public isProtectedStream(symbol: string, tf: string): boolean {
@@ -124,7 +163,7 @@ class WebSocketShardManager {
       const s = this.formatStreamName(symbol, tf);
       if (s && this.protectedPositionStreams.has(s)) {
         this.protectedPositionStreams.delete(s);
-        if (!this.scannerTargetStreams.has(s)) {
+        if (!this.scannerTargetStreams.has(s) && !this.isExtraStream(s)) {
           toUnsub.push(s);
         }
       }
@@ -163,7 +202,7 @@ class WebSocketShardManager {
     if (toAdd.length > 0) {
       this.subscribe(toAdd);
     }
-    const safeToUnsub = toRemove.filter(s => !this.scannerTargetStreams.has(s));
+    const safeToUnsub = toRemove.filter(s => !this.scannerTargetStreams.has(s) && !this.isExtraStream(s));
     if (safeToUnsub.length > 0) {
       this.unsubscribe(safeToUnsub);
     }
@@ -258,12 +297,29 @@ class WebSocketShardManager {
       if (shard && shard.ws && shard.ws.readyState === WebSocket.OPEN) {
         for (let i = 0; i < unsubList.length; i += BATCH_SIZE) {
           const chunk = unsubList.slice(i, i + BATCH_SIZE);
-          shard.ws.send(JSON.stringify({
-            method: 'UNSUBSCRIBE',
-            params: chunk,
-            id: Date.now() + i
-          }));
+          try {
+            shard.ws.send(JSON.stringify({
+              method: 'UNSUBSCRIBE',
+              params: chunk,
+              id: Date.now() + i
+            }));
+          } catch (_) {}
         }
+      }
+      // 清理已完全退空的冗余 Socket 分片，避免句柄长期驻留
+      if (shard && shard.streams.size === 0 && this.sockets.size > 1) {
+        this.clearShardTimers(shard);
+        if (shard.ws) {
+          try {
+            shard.ws.onopen = null;
+            shard.ws.onmessage = null;
+            shard.ws.onerror = null;
+            shard.ws.onclose = null;
+            shard.ws.close();
+          } catch (_) {}
+          shard.ws = null;
+        }
+        this.sockets.delete(shardId);
       }
     });
   }
@@ -298,6 +354,12 @@ class WebSocketShardManager {
       }
     }
 
+    for (const extraSet of this.extraTargetStreamsBySource.values()) {
+      for (const eSub of extraSet) {
+        targetStreams.add(eSub);
+      }
+    }
+
     const currentSubbed = this.getAllSubscribedStreams();
     const toUnsub: string[] = [];
     for (const sub of currentSubbed) {
@@ -319,6 +381,51 @@ class WebSocketShardManager {
 
     if (toSub.length > 0) {
       this.subscribe(toSub);
+    }
+  }
+
+  /**
+   * 独立模块增量订阅同步（如黄金涨跌幅瞬时开仓）：按 sourceKey 隔离维护，互不覆盖 List 2 主订阅
+   */
+  public syncExtraSubscriptions(sourceKey: string, requiredPairs: { symbol: string; tf: string }[]): void {
+    const prevSet = this.extraTargetStreamsBySource.get(sourceKey) || new Set<string>();
+    const nextSet = new Set<string>();
+    for (const item of requiredPairs) {
+      const stream = this.formatStreamName(item.symbol, item.tf);
+      if (stream) {
+        nextSet.add(stream);
+      }
+    }
+
+    if (nextSet.size === 0) {
+      this.extraTargetStreamsBySource.delete(sourceKey);
+    } else {
+      this.extraTargetStreamsBySource.set(sourceKey, nextSet);
+    }
+
+    const toSub: string[] = [];
+    for (const s of nextSet) {
+      if (!this.isSubscribed(s)) {
+        toSub.push(s);
+      }
+    }
+    if (toSub.length > 0) {
+      this.subscribe(toSub);
+    }
+
+    const toUnsub: string[] = [];
+    for (const oldS of prevSet) {
+      if (
+        !nextSet.has(oldS) &&
+        !this.scannerTargetStreams.has(oldS) &&
+        !this.protectedPositionStreams.has(oldS) &&
+        !this.isExtraStream(oldS)
+      ) {
+        toUnsub.push(oldS);
+      }
+    }
+    if (toUnsub.length > 0) {
+      this.unsubscribe(toUnsub);
     }
   }
 
@@ -363,13 +470,18 @@ class WebSocketShardManager {
 
     streams.forEach(s => targetShard!.streams.add(s));
 
-    if (targetShard.ws && targetShard.connected) {
+    if (targetShard.ws && targetShard.connected && targetShard.ws.readyState === WebSocket.OPEN) {
       const payload = {
         method: 'SUBSCRIBE',
         params: streams,
         id: Date.now()
       };
-      targetShard.ws.send(JSON.stringify(payload));
+      try {
+        targetShard.ws.send(JSON.stringify(payload));
+      } catch (_) {
+        targetShard.connected = false;
+        this.scheduleShardReconnect(targetShard);
+      }
     }
   }
 
@@ -393,6 +505,10 @@ class WebSocketShardManager {
     if (shard.reconnectTimer) {
       clearTimeout(shard.reconnectTimer);
       shard.reconnectTimer = undefined;
+    }
+    if (shard.handshakeTimer) {
+      clearTimeout(shard.handshakeTimer);
+      shard.handshakeTimer = undefined;
     }
   }
 
@@ -450,24 +566,48 @@ class WebSocketShardManager {
     try {
       const ws = new WebSocket('wss://fstream.binance.com/ws');
       shard.ws = ws;
+      shard.lastMessageAt = Date.now();
+
+      // 握手超时看门狗：防止网络挂起导致长期停留在 CONNECTING
+      shard.handshakeTimer = setTimeout(() => {
+        shard.handshakeTimer = undefined;
+        if (shard.ws !== ws) return;
+        if (ws.readyState === WebSocket.CONNECTING) {
+          shard.connecting = false;
+          shard.connected = false;
+          try { ws.close(); } catch (_) {}
+          this.scheduleShardReconnect(shard);
+        }
+      }, 15000);
 
       ws.onopen = () => {
+        if (shard.handshakeTimer) {
+          clearTimeout(shard.handshakeTimer);
+          shard.handshakeTimer = undefined;
+        }
         if (shard.ws !== ws) return;
         shard.connecting = false;
         shard.connected = true;
         shard.reconnectAttempts = 0;
+        shard.lastMessageAt = Date.now();
         const isReconnect = !!shard.hasConnectedOnce;
         shard.hasConnectedOnce = true;
 
-        if (shard.streams.size > 0) {
+        if (shard.streams.size > 0 && ws.readyState === WebSocket.OPEN) {
           const streamArray = Array.from(shard.streams);
           for (let i = 0; i < streamArray.length; i += BATCH_SIZE) {
             const batch = streamArray.slice(i, i + BATCH_SIZE);
-            ws.send(JSON.stringify({
-              method: 'SUBSCRIBE',
-              params: batch,
-              id: Date.now() + i
-            }));
+            try {
+              ws.send(JSON.stringify({
+                method: 'SUBSCRIBE',
+                params: batch,
+                id: Date.now() + i
+              }));
+            } catch (_) {
+              shard.connected = false;
+              this.scheduleShardReconnect(shard);
+              return;
+            }
           }
           if (isReconnect) {
             this.reconnectListeners.forEach(cb => {
@@ -479,6 +619,7 @@ class WebSocketShardManager {
 
       ws.onmessage = (event) => {
         if (shard.ws !== ws) return;
+        shard.lastMessageAt = Date.now();
         try {
           const msg = JSON.parse(event.data);
           const data = msg.data || msg;
@@ -504,10 +645,24 @@ class WebSocketShardManager {
         try { ws.close(); } catch (_) {}
       };
 
-      // 20 秒心跳 Ping-Pong 存活检测
+      // 20 秒心跳 Ping-Pong 存活检测 + 65 秒静默僵尸连接强制重连
       shard.pingTimer = setInterval(() => {
+        if (shard.ws !== ws) return;
+        const lastMsg = shard.lastMessageAt || shard.createdTime;
+        if (shard.streams.size > 0 && shard.connected && Date.now() - lastMsg > 65000) {
+          console.warn(`[WS分片 ${shard.id}] 超过 65 秒无任何下行帧，判定半开僵尸连接并强制重连`);
+          shard.connected = false;
+          shard.connecting = false;
+          this.connectShard(shard);
+          return;
+        }
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ method: 'PING' }));
+          try {
+            ws.send(JSON.stringify({ method: 'PING' }));
+          } catch (_) {
+            shard.connected = false;
+            this.scheduleShardReconnect(shard);
+          }
         }
       }, 20000);
 
@@ -748,7 +903,10 @@ class WebSocketShardManager {
           this.dispatchSingleKlineUpdate(dispatchQueue[cursor]);
         }
         if (cursor < dispatchQueue.length) {
-          setTimeout(processSlice, 16);
+          this.sliceTimer = setTimeout(() => {
+            this.sliceTimer = null;
+            processSlice();
+          }, 16);
         } else {
           this.isFlushing = false;
           if (this.pendingClosedUpdates.length > 0 || this.pendingLiveUpdates.size > 0) {
@@ -764,9 +922,23 @@ class WebSocketShardManager {
   }
 
   public destroy(): void {
+    if (typeof window !== 'undefined') {
+      if (this.powerResumeListener) {
+        window.removeEventListener('savior-power-resume', this.powerResumeListener);
+        this.powerResumeListener = null;
+      }
+      if (this.onlineListener) {
+        window.removeEventListener('online', this.onlineListener);
+        this.onlineListener = null;
+      }
+    }
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
+    }
+    if (this.sliceTimer !== null) {
+      clearTimeout(this.sliceTimer);
+      this.sliceTimer = null;
     }
     if (this.flushRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.flushRafId);

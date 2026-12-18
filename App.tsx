@@ -54,7 +54,19 @@ import {
 } from './services/binanceLogger';
 
 // 🔒 @LOCKED: 模块内部直接绑定币安审计 Fetch，防范特定浏览器/iframe环境对 window.fetch 的只读限制
-const fetch = binanceFetch;
+import { resolveApiUrl } from './src/utils/apiFetch';
+const fetch: typeof binanceFetch = (input, init) => {
+    const resolved = typeof input === 'string' && input.startsWith('/api/') ? resolveApiUrl(input) : input;
+    return binanceFetch(resolved as RequestInfo | URL, init);
+};
+const resolveWsUrl = (path = ''): string => {
+    if (typeof window === 'undefined' || !window.location) return `ws://127.0.0.1:3000${path}`;
+    if (window.location.protocol === 'file:' || !window.location.origin.startsWith('http')) {
+        return `ws://127.0.0.1:3000${path}`;
+    }
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}${path}`;
+};
 
 import { DEFAULT_SETTINGS } from './config/defaultSettings';
 
@@ -62,6 +74,17 @@ import { deepMerge, loadState, saveState, saveStateDebounced } from './utils/per
 import { copySignalEngine, MainAccountBridgeAdapter } from './src/copySignal/copySignalEngine';
 import { copySignalStore } from './src/copySignal/copySignalStore';
 import { scoutLiveConsumer } from './src/copySignal/scoutLiveConsumer';
+import {
+    buildScoutMonitorSyncBundle,
+    DEFAULT_EXTRA_CONFIG,
+    loadProExtrasMap
+} from './components/ScoutConfigPanel';
+import { loadMainAccountControl } from './components/scout/scoutOpenParamsStorage';
+import { dualExchangeWsClient } from './src/realtime/dualExchangeWsClient';
+import { scoutRealtimeEventBus } from './src/realtime/scoutRealtimeEventBus';
+import { scoutSseClient } from './src/realtime/scoutSseClient';
+import { resilientFetch } from './src/utils/apiFetch';
+import { sanitizeApiCredential } from './utils/binanceIpWhitelist';
 
 const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
     if (prev.length !== next.length) return false;
@@ -72,9 +95,13 @@ const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
             p.entryId !== n.entryId ||
             p.symbol !== n.symbol ||
             p.side !== n.side ||
+            p.exchange !== n.exchange ||
             p.amount !== n.amount ||
             p.entryPrice !== n.entryPrice ||
             p.markPrice !== n.markPrice ||
+            p.liquidationPrice !== n.liquidationPrice ||
+            p.leverage !== n.leverage ||
+            p.isBeingClosed !== n.isBeingClosed ||
             p.unrealizedPnL !== n.unrealizedPnL ||
             p.isHedged !== n.isHedged ||
             p.mainPositionId !== n.mainPositionId ||
@@ -243,6 +270,7 @@ const AppContent: React.FC = () => {
     const [networkStatus, setNetworkStatus] = useState<'healthy' | 'delayed' | 'disconnected'>('disconnected');
     const [backtestPositions, setBacktestPositions] = useState<Position[]>([]);
     const [binanceRealPositions, setBinanceRealPositions] = useState<Position[]>([]);
+    const [rawExchangePositions, setRawExchangePositions] = useState<Position[]>([]);
     const [crashRecoveryData, setCrashRecoveryData] = useState<{ crash: CrashDumpRecord; actions: any[] } | null>(null);
     
     const handleBacktestPositionsUpdate = useCallback((newPos: Position[]) => {
@@ -264,6 +292,30 @@ const AppContent: React.FC = () => {
         }
         return [...positions, ...backtestPositions].filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
     }, [settings.system.realTrading, settings.system.okxSimulated, settings.system.activeExchange, positions, backtestPositions]);
+
+    // 🛡️ 交易日志专用持仓快照：保留 0.1 U 等极小残值（只要 > 0 即视为未完全平仓），防止残值仓位在日志中被误标为“已完结仓位”
+    const tradeLogPositions = React.useMemo(() => {
+        const isOkxSimActive = !!settings.system.okxSimulated && (settings.system.activeExchange || 'BINANCE') === 'OKX';
+        const baseList = (settings.system.realTrading || isOkxSimActive)
+            ? positions
+            : [...positions, ...backtestPositions];
+        const mergedMap = new Map<string, Position>();
+        for (const p of baseList) {
+            if (!p || (p.amount || 0) <= 0 || p.isAmputatedToZero || p.isBeingClosed) continue;
+            const key = `${p.exchange || 'BINANCE'}_${normalizeSymbol(p.symbol)}_${p.side}`;
+            mergedMap.set(key, p);
+        }
+        if (settings.system.realTrading || isOkxSimActive) {
+            for (const ep of rawExchangePositions) {
+                if (!ep || (ep.amount || 0) <= 0 || ep.isAmputatedToZero || ep.isBeingClosed) continue;
+                const key = `${ep.exchange || 'BINANCE'}_${normalizeSymbol(ep.symbol)}_${ep.side}`;
+                if (!mergedMap.has(key)) {
+                    mergedMap.set(key, ep);
+                }
+            }
+        }
+        return Array.from(mergedMap.values());
+    }, [settings.system.realTrading, settings.system.okxSimulated, settings.system.activeExchange, positions, backtestPositions, rawExchangePositions]);
 
     // ⚡ 全局持仓 Set 同步供全系统 O(1) 检索
     useEffect(() => {
@@ -811,6 +863,7 @@ const AppContent: React.FC = () => {
                                 binance_order_id: resData.orderId ? String(resData.orderId) : undefined,
                                 status: 'OPEN',
                                 is_hedge: false,
+                                log_role: 'MAIN_OPEN',
                                 entry_timestamp: Date.now(),
                                 direction: side,
                                 cost_usdt: finalCost,
@@ -975,6 +1028,7 @@ const AppContent: React.FC = () => {
                                 binance_order_id: resData.orderId ? String(resData.orderId) : undefined,
                                 status: 'OPEN',
                                 is_hedge: false,
+                                log_role: 'MAIN_OPEN',
                                 entry_timestamp: Date.now(),
                                 direction: side,
                                 cost_usdt: finalCost,
@@ -1278,8 +1332,7 @@ const AppContent: React.FC = () => {
         let disconnectLogTimer: any = null;
 
         const connectWebSocket = () => {
-            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            ws = new WebSocket(`${protocol}//${window.location.host}`);
+            ws = new WebSocket(resolveWsUrl());
             
             ws.onopen = () => {
                 console.log('✅ Connected to Trading Engine Server');
@@ -1297,8 +1350,19 @@ const AppContent: React.FC = () => {
                     if (ws && ws.readyState === WebSocket.OPEN) {
                         try {
                             ws.send(JSON.stringify({ type: 'PING' }));
-                            if (settingsRef.current?.system?.binanceApiKey) {
-                                ws.send(JSON.stringify({ type: 'REGISTER_BINANCE_API', apiKey: settingsRef.current.system.binanceApiKey }));
+                            const curSys = settingsRef.current?.system;
+                            const cleanBnKey = sanitizeApiCredential(curSys?.binanceApiKey);
+                            if (curSys?.realTrading && cleanBnKey) {
+                                ws.send(JSON.stringify({ type: 'REGISTER_BINANCE_API', apiKey: cleanBnKey }));
+                            }
+                            if ((curSys?.realTrading || curSys?.okxSimulated) && curSys?.okxApiKey && curSys?.okxApiSecret && curSys?.okxPassphrase) {
+                                ws.send(JSON.stringify({
+                                    type: 'REGISTER_OKX_API',
+                                    apiKey: curSys.okxApiKey,
+                                    apiSecret: curSys.okxApiSecret,
+                                    passphrase: curSys.okxPassphrase,
+                                    isSimulated: Boolean(curSys.okxSimulated),
+                                }));
                             }
                         } catch (e) {}
                     }
@@ -1326,11 +1390,18 @@ const AppContent: React.FC = () => {
                         console.log('Server message:', data.message);
                     } else if (data.type === 'BINANCE_USER_STREAM_RECOVERED') {
                         triggerNetworkRecoverySnapshotSyncRef.current('币安用户流重连');
+                        dualExchangeWsClient.reportBinanceMainEvent('USER_STREAM_RECOVERED', data);
+                    } else if (data.type === 'BINANCE_TRADE_LITE' && data.data) {
+                        const hasDedicatedStream = Boolean(settingsRef.current?.system?.realTrading && settingsRef.current?.system?.binanceApiKey);
+                        if (!hasDedicatedStream) {
+                            dualExchangeWsClient.reportBinanceMainEvent('TRADE_LITE', data.data);
+                        }
                     } else if (data.type === 'BINANCE_ORDER_TRADE_UPDATE' && data.data) {
                         // 实盘已启用专属 UserStream WS 监听时，避免两条 WS 对同一事件重复触发 UI 派发与日志写入
                         const hasDedicatedStream = Boolean(settingsRef.current?.system?.realTrading && settingsRef.current?.system?.binanceApiKey);
                         if (!hasDedicatedStream) {
                             logBinancePushEvent('TRADE_UPDATE', data.data);
+                            dualExchangeWsClient.reportBinanceMainEvent('ORDER_TRADE_UPDATE', data.data);
                             try {
                                 window.dispatchEvent(new CustomEvent("BINANCE_TRADE_CONFIRMED", { detail: data.data }));
                             } catch (e) {}
@@ -1339,6 +1410,7 @@ const AppContent: React.FC = () => {
                         const hasDedicatedStream = Boolean(settingsRef.current?.system?.realTrading && settingsRef.current?.system?.binanceApiKey);
                         if (!hasDedicatedStream) {
                             logBinancePushEvent('ACCOUNT_UPDATE', data.data);
+                            dualExchangeWsClient.reportBinanceMainEvent('ACCOUNT_UPDATE', data.data);
                         }
                     }
                 } catch (e) {
@@ -1706,6 +1778,8 @@ const AppContent: React.FC = () => {
     const onRealReopenRef = useRef<any>(null);
     const pendingHedgesRef = useRef<Set<string>>(new Set());
     const pendingClosesRef = useRef<Set<string>>(new Set());
+    const lastBinanceWsMutationAtRef = useRef<number>(0);
+    const lastOkxWsMutationAtRef = useRef<number>(0);
     const recentlyOpenedHedgesRef = useRef<Map<string, number>>(new Map());
     const recentlyClosedPositionsRef = useRef<Map<string, number>>(new Map());
     const recentlyOpenedPositionsRef = useRef<Map<string, number>>(new Map());
@@ -2084,158 +2158,497 @@ const AppContent: React.FC = () => {
         }
     }, [settings]);
 
-    // --- ⚡ REAL-TIME BINANCE USER DATA STREAM (Instant Trade Execution WebSocket) ---
+    // --- ⚡ REAL-TIME DUAL-EXCHANGE USER DATA STREAM (Binance + OKX Backend Proxy WS + SSE Wakeup) ---
     useEffect(() => {
-        const apiKey = settings.system.binanceApiKey;
+        const apiKey = sanitizeApiCredential(settings.system.binanceApiKey);
+        const okxApiKey = sanitizeApiCredential(settings.system.okxApiKey);
+        const okxApiSecret = sanitizeApiCredential(settings.system.okxApiSecret);
+        const okxPassphrase = sanitizeApiCredential(settings.system.okxPassphrase);
         const isReal = settings.system.realTrading;
+        const isOkxSimulated = !!settings.system.okxSimulated;
 
-        if (!isReal || !apiKey) {
+        const binanceStreamActive = Boolean(isReal && apiKey);
+        const okxStreamActive = Boolean((isReal || isOkxSimulated) && okxApiKey && okxApiSecret && okxPassphrase);
+
+        if (!binanceStreamActive) {
+            dualExchangeWsClient.registerBinanceMainReconnectHandler(null);
+            dualExchangeWsClient.reportBinanceMainStatus({
+                status: 'DISCONNECTED',
+                statusText: '⚪ 未配置币安主账户密钥或未启用实盘',
+                configured: false,
+            });
+        }
+        if (!okxStreamActive) {
+            dualExchangeWsClient.registerOkxMainBackendReconnectHandler(null);
+            fetch('/api/okx/user-stream/stop', { method: 'POST' }).catch(() => {});
+        }
+
+        if (!binanceStreamActive && !okxStreamActive) {
             return;
         }
 
-        // 1. Tell backend to initialize user data stream for this apiKey
-        fetch("/api/binance/user-stream/start", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ apiKey })
-        }).catch(err => console.warn("[User Stream Start Error]:", err));
+        const startBackendBinanceUserStream = (forceReset = false) => {
+            if (!binanceStreamActive || !apiKey) return;
+            fetch('/api/binance/user-stream/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ apiKey, force: forceReset }),
+            })
+                .then((r) => r.json().catch(() => null))
+                .then((res) => {
+                    if (res?.status) {
+                        applyServerBinanceStreamStatus(res.status);
+                    }
+                })
+                .catch((err) => console.warn('[User Stream Start Error]:', err));
+        };
 
-        // 2. Connect to backend WebSocket to receive instant BINANCE_ORDER_TRADE_UPDATE events
+        const startBackendOkxUserStream = () => {
+            if (!okxStreamActive || !okxApiKey || !okxApiSecret || !okxPassphrase) return;
+            fetch('/api/okx/user-stream/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    apiKey: okxApiKey,
+                    apiSecret: okxApiSecret,
+                    passphrase: okxPassphrase,
+                    isSimulated: isOkxSimulated,
+                }),
+            })
+                .then((r) => r.json().catch(() => null))
+                .then((res) => {
+                    if (res?.status) {
+                        dualExchangeWsClient.reportOkxMainBackendStatus(res.status);
+                    }
+                })
+                .catch((err) => console.warn('[OKX Main Stream Start Error]:', err));
+        };
+
+        const applyServerBinanceStreamStatus = (payload: any) => {
+            if (!payload || typeof payload !== 'object' || !binanceStreamActive) return;
+            const rawStatus = String(payload.status || 'CONNECTING').toUpperCase();
+            const mappedStatus =
+                rawStatus === 'CONNECTED'
+                    ? 'CONNECTED'
+                    : rawStatus === 'AUTH_ERROR'
+                      ? 'AUTH_ERROR'
+                      : rawStatus === 'RECONNECTING'
+                        ? 'RECONNECTING'
+                        : rawStatus === 'DISCONNECTED'
+                          ? 'DISCONNECTED'
+                          : 'CONNECTING';
+            dualExchangeWsClient.reportBinanceMainStatus({
+                status: mappedStatus,
+                statusText: payload.statusText || '🟡 等待币安 UserData Stream 状态...',
+                lastHeartbeatAt: payload.lastHeartbeatAt || payload.lastConnectedAt,
+                lastReconcileAt: payload.lastEventAt,
+                reconnectAttempts: payload.reconnectAttempts ?? 0,
+                errorDetail: payload.errorDetail,
+                errorCode: payload.errorCode,
+                requestIp: payload.requestIp ?? null,
+                expectedEgressIp: payload.expectedEgressIp ?? null,
+            });
+        };
+
+        // 1. Trigger backend stream startups immediately
+        startBackendBinanceUserStream(false);
+        startBackendOkxUserStream();
+
+        // 2. Connect to backend WebSocket to receive instant BINANCE_* & OKX_MAIN_* events
         let ws: WebSocket | null = null;
         let reconnectTimer: any = null;
         let pingTimer: any = null;
         let isClosed = false;
         let hasConnectedUserStreamOnce = false;
+        let reconnectAttempts = 0;
+
+        if (binanceStreamActive) {
+            dualExchangeWsClient.reportBinanceMainStatus({
+                status: 'CONNECTING',
+                statusText: '🟡 正在建立币安 UserData Stream WS...',
+                reconnectAttempts: 0,
+            });
+        }
+
+        const getNextBackoffMs = (attempt: number) => {
+            const base = Math.min(1000 * Math.pow(1.6, Math.min(Math.max(0, attempt - 1), 5)), 15000);
+            return Math.round(base + Math.random() * 500);
+        };
+
+        const cleanupCurrentWs = () => {
+            if (ws) {
+                try {
+                    ws.onopen = null;
+                    ws.onmessage = null;
+                    ws.onerror = null;
+                    ws.onclose = null;
+                    ws.close();
+                } catch (e) {}
+                ws = null;
+            }
+        };
+
+        const registerChannelsOnSocket = (socket: WebSocket) => {
+            if (socket.readyState !== WebSocket.OPEN) return;
+            try {
+                if (binanceStreamActive && apiKey) {
+                    socket.send(JSON.stringify({ type: 'REGISTER_BINANCE_API', apiKey }));
+                }
+                if (okxStreamActive && okxApiKey && okxApiSecret && okxPassphrase) {
+                    socket.send(
+                        JSON.stringify({
+                            type: 'REGISTER_OKX_API',
+                            apiKey: okxApiKey,
+                            apiSecret: okxApiSecret,
+                            passphrase: okxPassphrase,
+                            isSimulated: isOkxSimulated,
+                        })
+                    );
+                }
+            } catch (e) {}
+        };
 
         const connectStreamWs = () => {
             if (isClosed) return;
+            cleanupCurrentWs();
             try {
-                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                const wsUrl = `${protocol}//${window.location.host}`;
-                ws = new WebSocket(wsUrl);
+                const wsUrl = resolveWsUrl();
+                const nextWs = new WebSocket(wsUrl);
+                ws = nextWs;
 
-                ws.onopen = () => {
-                    console.log("⚡ [Binance UserStream WS] Connected to backend real-time stream");
+                nextWs.onopen = () => {
+                    if (isClosed || ws !== nextWs) return;
+                    console.log('⚡ [Main UserStream WS] Connected to backend real-time gateway');
+                    reconnectAttempts = 0;
+                    // 只说明本地后端网关已连接，币安上游 UserDataStream 真实状态由服务端 BINANCE_USER_STREAM_STATUS 权威驱动，严禁假绿
+                    if (binanceStreamActive && scoutRealtimeEventBus.getChannel('MAIN::BINANCE')?.status !== 'CONNECTED') {
+                        dualExchangeWsClient.reportBinanceMainStatus({
+                            status: 'CONNECTING',
+                            statusText: '🟡 网关已连，等待币安 listenKey UserStream 就绪...',
+                            reconnectAttempts: 0,
+                        });
+                    }
                     if (hasConnectedUserStreamOnce) {
-                        triggerNetworkRecoverySnapshotSyncRef.current('币安UserStream重连');
+                        triggerNetworkRecoverySnapshotSyncRef.current('主账号实时流重连');
                     }
                     hasConnectedUserStreamOnce = true;
-                    try {
-                        ws?.send(JSON.stringify({ type: "REGISTER_BINANCE_API", apiKey }));
-                    } catch (e) {}
+                    registerChannelsOnSocket(nextWs);
                     if (pingTimer) clearInterval(pingTimer);
                     pingTimer = setInterval(() => {
-                        if (ws && ws.readyState === WebSocket.OPEN) {
-                            try { ws.send(JSON.stringify({ type: "PING" })); } catch (e) {}
+                        if (ws === nextWs && nextWs.readyState === WebSocket.OPEN) {
+                            try {
+                                nextWs.send(JSON.stringify({ type: 'PING' }));
+                                registerChannelsOnSocket(nextWs);
+                            } catch (e) {}
                         }
                     }, 8000);
                 };
 
-                ws.onmessage = (event) => {
+                nextWs.onmessage = (event) => {
+                    if (isClosed || ws !== nextWs) return;
                     try {
                         const msg = JSON.parse(event.data);
-                        if (msg.type === "PONG") {
-                            // Backend heartbeat alive
+                        if (msg.type === 'PONG') {
+                            if (binanceStreamActive) {
+                                const cur = scoutRealtimeEventBus.getChannel('MAIN::BINANCE');
+                                if (cur && cur.status === 'CONNECTED') {
+                                    dualExchangeWsClient.reportBinanceMainStatus({
+                                        status: 'CONNECTED',
+                                        statusText: cur.statusText || '🟢 币安 UserData Stream 实时推送中',
+                                        lastHeartbeatAt: Date.now(),
+                                        reconnectAttempts: 0,
+                                    });
+                                }
+                            }
                             return;
                         }
-                        if (msg.type === "BINANCE_USER_STREAM_RECOVERED") {
+                        if (msg.type === 'BINANCE_USER_STREAM_STATUS' && msg.data) {
+                            applyServerBinanceStreamStatus(msg.data);
+                            return;
+                        }
+                        if (msg.type === 'OKX_MAIN_STREAM_STATUS' && msg.data) {
+                            dualExchangeWsClient.reportOkxMainBackendStatus(msg.data);
+                            return;
+                        }
+                        if (msg.type === 'OKX_MAIN_POSITIONS_DELTA' && Array.isArray(msg.data)) {
+                            dualExchangeWsClient.reportOkxMainBackendPositions(msg.data);
+                            return;
+                        }
+                        if (msg.type === 'OKX_MAIN_BALANCE_UPDATE' && msg.data) {
+                            dualExchangeWsClient.reportOkxMainBackendBalance(msg.data);
+                            return;
+                        }
+                        if (msg.type === 'OKX_MAIN_ORDER_EVENT' && msg.data) {
+                            dualExchangeWsClient.reportOkxMainBackendOrder(msg.data);
+                            return;
+                        }
+                        if (msg.type === 'OKX_MAIN_RECOVERED') {
+                            dualExchangeWsClient.reportOkxMainBackendRecovered();
+                            return;
+                        }
+                        if (msg.type === 'BINANCE_USER_STREAM_RECOVERED' && binanceStreamActive) {
+                            dualExchangeWsClient.reportBinanceMainStatus({
+                                status: 'CONNECTED',
+                                statusText: '🟢 币安 UserData Stream 已重连并同步',
+                                lastHeartbeatAt: Date.now(),
+                                lastReconcileAt: Date.now(),
+                                reconnectAttempts: 0,
+                            });
+                            dualExchangeWsClient.reportBinanceMainEvent('USER_STREAM_RECOVERED', msg);
                             triggerNetworkRecoverySnapshotSyncRef.current('币安用户流重连');
                             return;
                         }
-                        if (msg.type === "BINANCE_ORDER_TRADE_UPDATE" && msg.data) {
+                        if (msg.type === 'BINANCE_TRADE_LITE' && msg.data && binanceStreamActive) {
+                            dualExchangeWsClient.reportBinanceMainEvent('TRADE_LITE', msg.data);
+                            return;
+                        }
+                        if (msg.type === 'BINANCE_ORDER_TRADE_UPDATE' && msg.data && binanceStreamActive) {
                             const tradeData = msg.data;
-                            console.log("⚡ [Binance Instant Execution]:", tradeData);
+                            console.log('⚡ [Binance Instant Execution]:', tradeData);
                             logBinancePushEvent('TRADE_UPDATE', tradeData);
+                            dualExchangeWsClient.reportBinanceMainEvent('ORDER_TRADE_UPDATE', tradeData);
                             try {
-                                window.dispatchEvent(new CustomEvent("BINANCE_TRADE_CONFIRMED", { detail: tradeData }));
+                                window.dispatchEvent(new CustomEvent('BINANCE_TRADE_CONFIRMED', { detail: tradeData }));
                             } catch (e) {}
-                            if (simulatorRef.current) {
-                                const cleanSym = normalizeSymbol(tradeData.symbol);
-                                const clientOrdId = String(tradeData.clientOrderId || "");
-                                const hasPendingLocalClose =
-                                    pendingClosesRef.current.has(cleanSym) ||
-                                    pendingClosesRef.current.has(`${cleanSym}_LONG`) ||
-                                    pendingClosesRef.current.has(`${cleanSym}_SHORT`) ||
-                                    clientOrdId.startsWith("AMP_") ||
-                                    clientOrdId.startsWith("CLS_");
+                            const cleanSym = normalizeSymbol(tradeData.symbol);
+                            const clientOrdId = String(tradeData.clientOrderId || '');
+                            const rawPosSide = String(tradeData.positionSide || '').toUpperCase();
+                            const tradePosSide =
+                                rawPosSide === 'LONG' || rawPosSide === 'SHORT'
+                                    ? rawPosSide
+                                    : String(tradeData.side || '').toUpperCase() === 'BUY'
+                                        ? 'LONG'
+                                        : 'SHORT';
+                            const sideLockKey = `${cleanSym}_${tradePosSide}`;
+                            const hasPendingLocalClose =
+                                pendingClosesRef.current.has(sideLockKey) ||
+                                clientOrdId.startsWith('AMP_') ||
+                                clientOrdId.startsWith('CLS_');
 
-                                // 🔒 若该推送属于本系统在途砍仓/平仓，仅在已生成砍仓流水后允许 300ms 整单汇总 realizedPnl 对账更新，绝不抢先扣减/删除持仓或提前释放 pendingClosesRef
+                            if (!hasPendingLocalClose && tradeData.action !== 'CLOSE') {
+                                recentlyClosedPositionsRef.current.delete(cleanSym);
+                                recentlyClosedPositionsRef.current.delete(sideLockKey);
+                                pendingClosesRef.current.delete(sideLockKey);
+                                pendingClosesRef.current.delete(cleanSym);
+                                setManuallyClosedSymbols(prev => {
+                                    if (!prev.has(cleanSym)) return prev;
+                                    const next = new Set(prev);
+                                    next.delete(cleanSym);
+                                    return next;
+                                });
+                                try { localStorage.removeItem('SAVIOR_LAST_BATCH_CLOSE_TS'); } catch (_) {}
+                            }
+
+                            if (simulatorRef.current) {
+                                // 🔒 若该推送属于本系统在途砍仓/平仓，仅在已生成砍仓流水后允许 300ms 整单汇总 realizedPnl 对账更新
                                 if (!hasPendingLocalClose || tradeData.isAggregatedOrderPnl) {
+                                    lastBinanceWsMutationAtRef.current = Date.now();
                                     simulatorRef.current.handleInstantBinanceTrade(tradeData);
                                     setTradeLogs([...simulatorRef.current.tradeLogs]);
                                     tradeLogsRef.current = [...simulatorRef.current.tradeLogs];
-                                    setPositions([...simulatorRef.current.getPositions()]);
-                                    setBinanceRealPositions([...simulatorRef.current.getPositions()]);
+                                    const updatedList = simulatorRef.current.getPositions();
+                                    setPositions([...updatedList]);
+                                    setBinanceRealPositions([...updatedList]);
                                 }
 
-                                // ⚡ 0毫秒立即释放开仓/补仓在途锁（平仓/砍仓锁由 handleAutoClose finally 统一释放）
+                                // ⚡ 0毫秒立即释放开仓/补仓在途锁（平仓/砍仓锁由平仓流程统一释放）
                                 pendingHedgesRef.current.delete(cleanSym);
                                 pendingHedgesRef.current.delete(`${cleanSym}_LONG`);
                                 pendingHedgesRef.current.delete(`${cleanSym}_SHORT`);
                                 inFlightRefillRef.current.delete(`${cleanSym}_LONG`);
                                 inFlightRefillRef.current.delete(`${cleanSym}_SHORT`);
                                 if (!hasPendingLocalClose) {
-                                    pendingClosesRef.current.delete(`${cleanSym}_LONG`);
-                                    pendingClosesRef.current.delete(`${cleanSym}_SHORT`);
+                                    pendingClosesRef.current.delete(sideLockKey);
+                                    pendingClosesRef.current.delete(cleanSym);
                                 }
                                 simulatorRef.current.emitUpdate(true);
                             }
-                            
-                            // 收到平仓事件后，触发真实持仓与资金对账同步（无需重复启动已被WS确认的流水抓取轮询）
-                            if (typeof (window as any).triggerApiSync === "function") {
-                                (window as any).triggerApiSync(false);
+
+                            // 外部/手机App成交触发缓存旁路对账，毫秒级对齐资金与字段，杜绝命中旧缓存
+                            if (typeof (window as any).triggerApiSync === 'function') {
+                                (window as any).triggerApiSync(false, cleanSym, !hasPendingLocalClose, tradeData.orderId);
                             }
-                        } else if (msg.type === "BINANCE_ACCOUNT_UPDATE" && msg.data) {
+                        } else if (msg.type === 'BINANCE_ACCOUNT_UPDATE' && msg.data && binanceStreamActive) {
                             const accData = msg.data;
-                            console.log("⚡ [Binance Instant Account Update]:", accData);
+                            console.log('⚡ [Binance Instant Account Update]:', accData);
                             logBinancePushEvent('ACCOUNT_UPDATE', accData);
+                            dualExchangeWsClient.reportBinanceMainEvent('ACCOUNT_UPDATE', accData);
+                            const now = Date.now();
+                            if (Array.isArray(accData.P) && accData.P.length > 0) {
+                                lastBinanceWsMutationAtRef.current = now;
+                                for (const p of accData.P) {
+                                    const cleanSym = normalizeSymbol(p?.s || '');
+                                    if (!cleanSym) continue;
+                                    const amt = parseFloat(String(p?.pa ?? '0'));
+                                    const ps = String(p?.ps || 'BOTH').toUpperCase();
+                                    if (Math.abs(amt) <= 0.00001) {
+                                        recentlyOpenedPositionsRef.current.delete(cleanSym);
+                                        recentlyOpenedPositionsRef.current.delete(`BINANCE_${cleanSym}`);
+                                        if (ps === 'LONG' || ps === 'SHORT') {
+                                            recentlyClosedPositionsRef.current.set(`${cleanSym}_${ps}`, now);
+                                        } else {
+                                            recentlyClosedPositionsRef.current.set(`${cleanSym}_LONG`, now);
+                                            recentlyClosedPositionsRef.current.set(`${cleanSym}_SHORT`, now);
+                                            recentlyClosedPositionsRef.current.set(cleanSym, now);
+                                        }
+                                    } else {
+                                        const inferredSide =
+                                            ps === 'LONG' ? 'LONG' : ps === 'SHORT' ? 'SHORT' : amt > 0 ? 'LONG' : 'SHORT';
+                                        recentlyClosedPositionsRef.current.delete(`${cleanSym}_${inferredSide}`);
+                                        recentlyClosedPositionsRef.current.delete(cleanSym);
+                                        pendingClosesRef.current.delete(`${cleanSym}_${inferredSide}`);
+                                        pendingClosesRef.current.delete(cleanSym);
+                                        setManuallyClosedSymbols(prev => {
+                                            if (!prev.has(cleanSym)) return prev;
+                                            const next = new Set(prev);
+                                            next.delete(cleanSym);
+                                            return next;
+                                        });
+                                        try { localStorage.removeItem('SAVIOR_LAST_BATCH_CLOSE_TS'); } catch (_) {}
+                                    }
+                                }
+                            }
                             if (simulatorRef.current) {
                                 simulatorRef.current.handleInstantAccountUpdate(accData);
-                                setPositions([...simulatorRef.current.getPositions()]);
-                                setBinanceRealPositions([...simulatorRef.current.getPositions()]);
+                                const updatedList = simulatorRef.current.getPositions();
+                                setPositions([...updatedList]);
+                                setBinanceRealPositions([...updatedList]);
+                            }
+                            if (Array.isArray(accData.P) && accData.P.length > 0 && typeof (window as any).triggerApiSync === 'function') {
+                                (window as any).triggerApiSync(false, undefined, true);
                             }
                         }
                     } catch (e) {}
                 };
 
-                ws.onerror = () => {
-                    try { ws?.close(); } catch (e) {}
+                nextWs.onerror = () => {
+                    if (isClosed || ws !== nextWs) return;
+                    if (binanceStreamActive) {
+                        dualExchangeWsClient.reportBinanceMainStatus({
+                            status: 'RECONNECTING',
+                            statusText: '🟡 币安 UserData Stream 本地网关波动，自动重连中...',
+                            reconnectAttempts,
+                            errorDetail: 'WebSocket 连接异常，已自动切换 5s REST 对账兜底',
+                        });
+                    }
+                    try { nextWs.close(); } catch (e) {}
                 };
 
-                ws.onclose = () => {
-                    if (pingTimer) clearInterval(pingTimer);
-                    if (!isClosed) {
-                        clearTimeout(reconnectTimer);
-                        reconnectTimer = setTimeout(connectStreamWs, 1000);
+                nextWs.onclose = () => {
+                    if (pingTimer) {
+                        clearInterval(pingTimer);
+                        pingTimer = null;
+                    }
+                    if (!isClosed && ws === nextWs) {
+                        ws = null;
+                        reconnectAttempts += 1;
+                        if (binanceStreamActive) {
+                            dualExchangeWsClient.reportBinanceMainStatus({
+                                status: 'RECONNECTING',
+                                statusText: `🟡 币安 UserData Stream 网关重连中 (第 ${reconnectAttempts} 次)`,
+                                reconnectAttempts,
+                            });
+                        }
+                        if (reconnectTimer) clearTimeout(reconnectTimer);
+                        reconnectTimer = setTimeout(connectStreamWs, getNextBackoffMs(reconnectAttempts));
                     }
                 };
             } catch (err) {
-                if (pingTimer) clearInterval(pingTimer);
+                if (pingTimer) {
+                    clearInterval(pingTimer);
+                    pingTimer = null;
+                }
                 if (!isClosed) {
-                    clearTimeout(reconnectTimer);
-                    reconnectTimer = setTimeout(connectStreamWs, 1000);
+                    reconnectAttempts += 1;
+                    if (reconnectTimer) clearTimeout(reconnectTimer);
+                    reconnectTimer = setTimeout(connectStreamWs, getNextBackoffMs(reconnectAttempts));
                 }
             }
         };
+
+        const forceReconnectStream = () => {
+            if (isClosed) return;
+            reconnectAttempts = 0;
+            if (binanceStreamActive) {
+                dualExchangeWsClient.reportBinanceMainStatus({
+                    status: 'CONNECTING',
+                    statusText: '🟡 正在清除错误锁并重新申请币安 listenKey...',
+                    reconnectAttempts: 0,
+                    errorDetail: undefined,
+                    errorCode: undefined,
+                    requestIp: null,
+                    expectedEgressIp: null,
+                });
+            }
+            startBackendBinanceUserStream(true);
+            startBackendOkxUserStream();
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+            if (pingTimer) {
+                clearInterval(pingTimer);
+                pingTimer = null;
+            }
+            connectStreamWs();
+        };
+
+        if (binanceStreamActive) {
+            dualExchangeWsClient.registerBinanceMainReconnectHandler(forceReconnectStream);
+        }
+        if (okxStreamActive) {
+            dualExchangeWsClient.registerOkxMainBackendReconnectHandler(startBackendOkxUserStream);
+        }
+
+        // Redundant SSE channel wakeup for main_binance / main_okx in case WS misses a packet
+        const unsubSse = scoutSseClient.subscribe((evt) => {
+            if (isClosed) return;
+            if (evt.kind === 'main_binance' && binanceStreamActive) {
+                const subEv = evt.data?.event;
+                if (subEv === 'ORDER_TRADE_UPDATE' || subEv === 'ACCOUNT_UPDATE' || subEv === 'RECOVERED') {
+                    if (typeof (window as any).triggerApiSync === 'function') {
+                        (window as any).triggerApiSync(false, undefined, true);
+                    }
+                }
+            } else if (evt.kind === 'main_okx' && okxStreamActive) {
+                const subEv = evt.data?.event;
+                if (subEv === 'RECOVERED' && typeof (window as any).triggerOkxSync === 'function') {
+                    (window as any).triggerOkxSync(true);
+                }
+            }
+        });
+
+        window.addEventListener('savior-power-resume', forceReconnectStream);
+        window.addEventListener('online', forceReconnectStream);
 
         connectStreamWs();
 
         return () => {
             isClosed = true;
+            unsubSse();
+            dualExchangeWsClient.registerBinanceMainReconnectHandler(null);
+            dualExchangeWsClient.registerOkxMainBackendReconnectHandler(null);
+            window.removeEventListener('savior-power-resume', forceReconnectStream);
+            window.removeEventListener('online', forceReconnectStream);
             if (pingTimer) clearInterval(pingTimer);
             if (reconnectTimer) clearTimeout(reconnectTimer);
-            if (ws) {
-                try { ws.close(); } catch (e) {}
-            }
+            cleanupCurrentWs();
         };
-    }, [settings.system.binanceApiKey, settings.system.realTrading]);
+    }, [
+        settings.system.binanceApiKey,
+        settings.system.okxApiKey,
+        settings.system.okxApiSecret,
+        settings.system.okxPassphrase,
+        settings.system.okxSimulated,
+        settings.system.realTrading,
+    ]);
 
     // --- GLOBAL BINANCE BACKGROUND SYNC ---
     // Polls Binance Futures balance and positions every 8 seconds when realTrading is active.
     // This runs globally in the background so sync never stops when panels are closed!
     useEffect(() => {
-        const apiKey = settings.system.binanceApiKey;
-        const apiSecret = settings.system.binanceApiSecret;
+        const apiKey = sanitizeApiCredential(settings.system.binanceApiKey);
+        const apiSecret = sanitizeApiCredential(settings.system.binanceApiSecret);
         const isReal = settings.system.realTrading;
 
         if (!isReal || !apiKey || !apiSecret) {
@@ -2246,13 +2659,14 @@ const AppContent: React.FC = () => {
         let rateLimitBackoffUntil = 0;
         let lastUserTradesFetchTime = 0;
 
-        const fetchRealState = async (silent = true, force = false) => {
-            if (isSyncing && !force) return { success: false };
+        const fetchRealState = async (silent = true, force = false, bypassBalanceCache = false) => {
+            if (isSyncing && !force && !bypassBalanceCache) return { success: false };
             if (Date.now() < rateLimitBackoffUntil && !force) {
                 return { success: false };
             }
 
             isSyncing = true;
+            const reqStartedAt = Date.now();
             recordFlightActionThrottled('RISK_RECONCILE_START', { source: 'App:fetchRealState', force }, 30000);
             try {
                 const controller = new AbortController();
@@ -2261,7 +2675,7 @@ const AppContent: React.FC = () => {
                 const response = await fetch("/api/binance/validate-and-balance", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ apiKey, apiSecret, force, bypassCache: force }),
+                    body: JSON.stringify({ apiKey, apiSecret, force, bypassCache: Boolean(force || bypassBalanceCache) }),
                     signal: controller.signal
                 });
                 
@@ -2309,7 +2723,15 @@ const AppContent: React.FC = () => {
                             } : {})
                         }));
                         
-                        if (simulatorRef.current) {
+                        if (lastBinanceWsMutationAtRef.current > reqStartedAt) {
+                            setTimeout(() => {
+                                void (window as any).triggerApiSync?.(false, undefined, true);
+                            }, 350);
+                        } else if (simulatorRef.current) {
+                            setRawExchangePositions(prev => [
+                                ...prev.filter(p => p && (p.exchange || 'BINANCE') !== 'BINANCE'),
+                                ...taggedBinancePositions.filter((p: Position) => p && (p.amount || 0) > 0 && !p.isAmputatedToZero && !p.isBeingClosed)
+                            ]);
                             const preservedOkxPositions = simulatorRef.current.getPositions().filter(
                                 p => p && p.exchange === 'OKX' && !p.isBeingClosed && !p.isAmputatedToZero && (p.amount || 0) > 0.0001
                             );
@@ -2318,6 +2740,10 @@ const AppContent: React.FC = () => {
                             setBinanceRealPositions(enrichedPositions);
                             setPositions(enrichedPositions);
                         } else {
+                            setRawExchangePositions(prev => [
+                                ...prev.filter(p => p && (p.exchange || 'BINANCE') !== 'BINANCE'),
+                                ...taggedBinancePositions.filter((p: Position) => p && (p.amount || 0) > 0 && !p.isAmputatedToZero && !p.isBeingClosed)
+                            ]);
                             setBinanceRealPositions(taggedBinancePositions);
                             setPositions(taggedBinancePositions);
                         }
@@ -2510,79 +2936,119 @@ const AppContent: React.FC = () => {
             return false;
         };
 
-        // 存储当前正在轮询中的币种定时器，严格防止单币或并发重复创建定时器风暴
-        const activePollingSymbols = new Map<string, any>();
+        // 存储当前正在轮询中的币种定时器与关联 orderId，严格防止单币并发定时器风暴与丢失已入账订单编号
+        const activePollingSymbols = new Map<string, { timer: any; orderId?: string | number }>();
 
         const triggerInstantTradeFetch = (targetSymbol: string, orderId?: string | number, action?: string) => {
             if (!targetSymbol) return;
             const cleanSym = normalizeSymbol(targetSymbol);
 
-            // 🛡️ 防重机制：如果该币种已存在轮询定时器，先清除旧定时器，防止多个并发定时器轰炸交易所
-            if (activePollingSymbols.has(cleanSym)) {
-                clearTimeout(activePollingSymbols.get(cleanSym));
+            // 🛡️ 防重机制：如果该币种已存在轮询定时器，清除旧定时器但保留既有 orderId，避免后续无 orderId 触发覆盖掉跳过依据
+            const prevEntry = activePollingSymbols.get(cleanSym);
+            if (prevEntry) {
+                clearTimeout(prevEntry.timer);
                 activePollingSymbols.delete(cleanSym);
             }
+            const effectiveOrderId =
+                orderId !== undefined && orderId !== null && String(orderId).trim() !== ''
+                    ? orderId
+                    : prevEntry?.orderId;
 
             // ⚡ 单次轻量级延迟对账（服务端 /api/binance/order 已内置 0ms WS 推送与 300ms 流水补齐，此处仅在 800ms 后做一次兜底确认，杜绝高频连发）
             const singleTimer = setTimeout(async () => {
                 activePollingSymbols.delete(cleanSym);
                 try {
-                    if (orderId && simulatorRef.current?.tradeLogs) {
+                    if (effectiveOrderId && simulatorRef.current?.tradeLogs) {
+                        const orderIdStr = String(effectiveOrderId);
                         const isConfirmed = simulatorRef.current.tradeLogs.some(l => 
-                            (l.binance_order_id && String(l.binance_order_id) === String(orderId))
+                            (l.binance_order_id && String(l.binance_order_id) === orderIdStr)
                         );
                         if (isConfirmed) return;
                     }
-                    await fetchInstantTradeRecords(targetSymbol, orderId, action);
+                    await fetchInstantTradeRecords(targetSymbol, effectiveOrderId, action);
                 } catch (_) {}
             }, 800);
 
-            activePollingSymbols.set(cleanSym, singleTimer);
+            activePollingSymbols.set(cleanSym, { timer: singleTimer, orderId: effectiveOrderId });
         };
 
         (window as any).fetchInstantTradeRecords = triggerInstantTradeFetch;
 
         let syncDebounceTimer: any = null;
+        let syncDebounceDueAt = 0;
+        let syncPendingForce = false;
+        let syncPendingBypass = false;
         let syncPendingResolvers: Array<(ok: boolean) => void> = [];
         const resolveSyncWaiters = (ok: boolean) => {
             const waiters = syncPendingResolvers.splice(0, syncPendingResolvers.length);
             waiters.forEach(resolve => resolve(ok));
         };
         // Expose a global function to trigger sync with primary WS & debounced REST fallback
-        (window as any).triggerApiSync = (force = false, targetSymbol?: string): Promise<boolean> => {
+        (window as any).triggerApiSync = (force = false, targetSymbol?: string, bypassBalanceCache = false, orderId?: string | number): Promise<boolean> => {
             if (targetSymbol) {
-                triggerInstantTradeFetch(targetSymbol);
+                triggerInstantTradeFetch(targetSymbol, orderId);
             }
-            if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
-            // 当指定了单币 targetSymbol 时，避免使用 force=true 强制穿透 15 个币种的全量历史流水缓存，保护 IP 权重
-            const effectiveForce = targetSymbol ? false : force;
+            // 当指定了单币 targetSymbol 时，避免使用 force=true 强制穿透全量历史流水缓存，保护 IP 权重
+            const callEffectiveForce = targetSymbol ? false : Boolean(force);
+            const callEffectiveBypass = Boolean(force || bypassBalanceCache);
+            syncPendingForce = syncPendingForce || callEffectiveForce;
+            syncPendingBypass = syncPendingBypass || callEffectiveBypass;
+
+            const now = Date.now();
+            const desiredDueAt = now + (targetSymbol ? 500 : 700);
+
             return new Promise<boolean>((resolve) => {
                 syncPendingResolvers.push(resolve);
+                // 🛡️ 若已有更早（或相同）截止时间的防抖定时器（如 ORDER_TRADE_UPDATE 500ms 后紧跟 ACCOUNT_UPDATE 700ms），
+                // 严禁把到期时间向后推迟到 700ms，仅合并 force/bypass 标记并沿用原更早计时器
+                if (syncDebounceTimer !== null && syncDebounceDueAt > 0 && syncDebounceDueAt <= desiredDueAt) {
+                    return;
+                }
+                if (syncDebounceTimer !== null) {
+                    clearTimeout(syncDebounceTimer);
+                }
+                syncDebounceDueAt = desiredDueAt;
+                const delayMs = Math.max(0, desiredDueAt - now);
                 syncDebounceTimer = setTimeout(async () => {
                     syncDebounceTimer = null;
-                    const res = await fetchRealState(true, effectiveForce);
+                    syncDebounceDueAt = 0;
+                    const runForce = syncPendingForce;
+                    const runBypass = syncPendingBypass;
+                    syncPendingForce = false;
+                    syncPendingBypass = false;
+                    const res = await fetchRealState(true, runForce, runBypass);
                     resolveSyncWaiters(Boolean(res && res.success && !res.silentSkip));
-                }, targetSymbol ? 800 : 1000);
+                }, delayMs);
             });
         };
 
         // Initial instant sync (100ms)
         const timer = setTimeout(() => {
-            fetchRealState(false, true);
+            fetchRealState(false, true, true);
         }, 100);
 
-        // Low-frequency heartbeat sync every 60 seconds (extended from 15s) to preserve rate limits while WS handles instant trade events
+        // Adaptive fallback loop: 45s quiet reconciliation when UserDataStream WS is connected, 5s fast fallback if WS drops/errored
+        let lastBinanceRestSyncAt = Date.now();
         const interval = setInterval(() => {
-            fetchRealState(true);
-        }, 60000);
+            const wsHealthy = dualExchangeWsClient.isMainChannelConnected('BINANCE');
+            const minGapMs = wsHealthy ? 45000 : 5000;
+            if (Date.now() - lastBinanceRestSyncAt >= minGapMs) {
+                lastBinanceRestSyncAt = Date.now();
+                void fetchRealState(true, false, !wsHealthy);
+            }
+        }, 5000);
 
         return () => {
             clearTimeout(timer);
             clearInterval(interval);
             if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+            syncDebounceTimer = null;
+            syncDebounceDueAt = 0;
+            syncPendingForce = false;
+            syncPendingBypass = false;
             resolveSyncWaiters(false);
-            for (const [, t] of activePollingSymbols.entries()) {
-                clearTimeout(t);
+            for (const [, entry] of activePollingSymbols.entries()) {
+                clearTimeout(entry.timer);
             }
             activePollingSymbols.clear();
             delete (window as any).triggerApiSync;
@@ -2590,8 +3056,8 @@ const AppContent: React.FC = () => {
         };
     }, [settings.system.realTrading, settings.system.binanceApiKey, settings.system.binanceApiSecret]);
 
-    // --- GLOBAL OKX BACKGROUND SYNC ---
-    // Polls OKX SWAP account balance and positions when OKX keys are configured and realTrading or okxSimulated is active.
+    // --- GLOBAL OKX BACKGROUND SYNC + REAL-TIME PRIVATE WS ---
+    // Connects OKX V5 Private WebSocket for instant main-account updates, with adaptive REST fallback reconciliation.
     useEffect(() => {
         const okxApiKey = settings.system.okxApiKey;
         const okxApiSecret = settings.system.okxApiSecret;
@@ -2600,14 +3066,26 @@ const AppContent: React.FC = () => {
         const isOkxSimulated = !!settings.system.okxSimulated;
 
         if ((!isReal && !isOkxSimulated) || !okxApiKey || !okxApiSecret || !okxPassphrase) {
+            dualExchangeWsClient.syncMainOkxCredentials(
+                {
+                    enabled: false,
+                    apiKey: okxApiKey || '',
+                    apiSecret: okxApiSecret || '',
+                    passphrase: okxPassphrase || '',
+                    isSimulated: isOkxSimulated,
+                },
+                {}
+            );
             return;
         }
 
         let isSyncingOkx = false;
+        let lastOkxRestSyncAt = 0;
 
         const fetchOkxState = async (): Promise<boolean> => {
             if (isSyncingOkx) return false;
             isSyncingOkx = true;
+            const reqStartedAt = Date.now();
             try {
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 10000);
@@ -2626,6 +3104,7 @@ const AppContent: React.FC = () => {
                 if (!resp.ok) return false;
                 const data = await resp.json().catch(() => null);
                 if (!data || !data.success) return false;
+                lastOkxRestSyncAt = Date.now();
 
                 const okxBalance = typeof data.marginBalance === 'number' ? data.marginBalance : 0;
                 const okxAvailable = typeof data.availableBalance === 'number' ? data.availableBalance : okxBalance;
@@ -2651,15 +3130,25 @@ const AppContent: React.FC = () => {
                     } : {})
                 }));
 
-                if (simulatorRef.current) {
+                if (lastOkxWsMutationAtRef.current > reqStartedAt) {
+                    setTimeout(() => {
+                        void (window as any).triggerOkxSync?.(false);
+                    }, 350);
+                } else if (simulatorRef.current) {
                     const currentAll = simulatorRef.current.getPositions();
                     const nonOkxPositions = currentAll.filter(p => p && p.exchange !== 'OKX');
-                    // 过滤掉刚平仓在途的 OKX 仓位，避免短暂回闪；同时保留刚开仓 < 8 秒且交易所尚未同步返回的 OKX 仓位
+                    // 过滤掉刚平仓在途的 OKX 仓位（若交易所 entryTime 晚于平仓时间则视为快速重开立即放行）；同时保留刚开仓 < 8 秒且交易所尚未同步返回的 OKX 仓位
                     const now = Date.now();
                     const filteredOkx = taggedOkxPositions.filter(op => {
                         const cleanSym = normalizeSymbol(op.symbol);
                         const lk = `${cleanSym}_${op.side}`;
                         const closedTs = recentlyClosedPositionsRef.current.get(lk) || recentlyClosedPositionsRef.current.get(cleanSym) || 0;
+                        const isFreshApiOpen = Boolean(op.entryTime && closedTs > 0 && op.entryTime > closedTs + 1000);
+                        if (isFreshApiOpen && !pendingClosesRef.current.has(lk)) {
+                            recentlyClosedPositionsRef.current.delete(lk);
+                            recentlyClosedPositionsRef.current.delete(cleanSym);
+                            return true;
+                        }
                         return !(pendingClosesRef.current.has(lk) || (closedTs > 0 && now - closedTs < 8000));
                     });
                     const recentLocalOkx = currentAll.filter(p => {
@@ -2671,6 +3160,10 @@ const AppContent: React.FC = () => {
                         return now - lastOpen < 8000;
                     });
                     const merged = [...nonOkxPositions, ...filteredOkx, ...recentLocalOkx];
+                    setRawExchangePositions(prev => [
+                        ...prev.filter(p => p && p.exchange !== 'OKX'),
+                        ...filteredOkx.filter(p => p && (p.amount || 0) > 0 && !p.isAmputatedToZero && !p.isBeingClosed)
+                    ]);
                     simulatorRef.current.setPositions(merged);
                     const enriched = simulatorRef.current.getPositions();
                     setBinanceRealPositions(enriched);
@@ -2699,16 +3192,173 @@ const AppContent: React.FC = () => {
                     okxSyncTimer = null;
                     const ok = await fetchOkxState();
                     resolveOkxSyncWaiters(Boolean(ok));
-                }, immediate ? 400 : 1200);
+                }, immediate ? 300 : 1000);
             });
         };
+
+        // ⚡ Connect Main Account OKX Private WebSocket for sub-second push
+        dualExchangeWsClient.syncMainOkxCredentials(
+            {
+                enabled: true,
+                apiKey: okxApiKey,
+                apiSecret: okxApiSecret,
+                passphrase: okxPassphrase,
+                isSimulated: isOkxSimulated,
+            },
+            {
+                onBalanceUpdate: ({ availableUsdt, totalWalletUsdt }) => {
+                    const activeEx = settingsRef.current.system.activeExchange || 'BINANCE';
+                    const shouldMirrorMain = activeEx === 'OKX' || !settingsRef.current.system.binanceApiKey;
+                    if (shouldMirrorMain && simulatorRef.current && Number.isFinite(totalWalletUsdt)) {
+                        simulatorRef.current.updateRealBalance(totalWalletUsdt);
+                    }
+                    setAccount(prev => ({
+                        ...prev,
+                        okxRealBalance: totalWalletUsdt,
+                        okxAvailableBalance: availableUsdt,
+                        ...(shouldMirrorMain
+                            ? {
+                                  marginBalance: totalWalletUsdt,
+                                  totalBalance: totalWalletUsdt,
+                              }
+                            : {}),
+                    }));
+                },
+                onPositionsDelta: (wsPositions) => {
+                    if (!simulatorRef.current || wsPositions.length === 0) return;
+                    const now = Date.now();
+                    const currentAll = simulatorRef.current.getPositions();
+                    const nonOkxPositions = currentAll.filter(p => p && p.exchange !== 'OKX');
+                    const okxMap = new Map<string, Position>();
+                    for (const p of currentAll) {
+                        if (!p || p.exchange !== 'OKX') continue;
+                        const lk = `${normalizeSymbol(p.symbol)}_${p.side}`;
+                        okxMap.set(lk, p);
+                    }
+
+                    let changed = false;
+                    for (const wp of wsPositions) {
+                        const cleanSym = normalizeSymbol(wp.symbol);
+                        const side = wp.positionSide === 'SHORT' ? PositionSide.SHORT : PositionSide.LONG;
+                        const lk = `${cleanSym}_${side}`;
+                        const existing = okxMap.get(lk);
+
+                        if (wp.positionAmt <= 0) {
+                            const lastOpen = recentlyOpenedPositionsRef.current.get(`OKX_${cleanSym}`) || 0;
+                            const isStaleZeroBeforeOpen = Boolean(wp.updateTime && lastOpen > 0 && wp.updateTime < lastOpen - 1000);
+                            if (!isStaleZeroBeforeOpen) {
+                                recentlyOpenedPositionsRef.current.delete(`OKX_${cleanSym}`);
+                                recentlyClosedPositionsRef.current.set(lk, now);
+                                pendingClosesRef.current.delete(lk);
+                                pendingClosesRef.current.delete(cleanSym);
+                                simulatorRef.current.markKeyRecentlyClosed(cleanSym, side);
+                                simulatorRef.current.clearInFlightClosing(cleanSym, side);
+                                lastOkxWsMutationAtRef.current = now;
+                                if (existing) {
+                                    okxMap.delete(lk);
+                                    changed = true;
+                                }
+                            }
+                            continue;
+                        }
+
+                        const closedTs = recentlyClosedPositionsRef.current.get(lk) || recentlyClosedPositionsRef.current.get(cleanSym) || 0;
+                        const isFreshWsOpen = Boolean(wp.updateTime && closedTs > 0 && wp.updateTime > closedTs + 500);
+                        if (pendingClosesRef.current.has(lk) || (!isFreshWsOpen && closedTs > 0 && now - closedTs < 8000)) {
+                            continue;
+                        }
+                        recentlyClosedPositionsRef.current.delete(lk);
+                        recentlyClosedPositionsRef.current.delete(cleanSym);
+                        pendingClosesRef.current.delete(lk);
+                        pendingClosesRef.current.delete(cleanSym);
+                        setManuallyClosedSymbols(prev => {
+                            if (!prev.has(cleanSym)) return prev;
+                            const next = new Set(prev);
+                            next.delete(cleanSym);
+                            return next;
+                        });
+                        try { localStorage.removeItem('SAVIOR_LAST_BATCH_CLOSE_TS'); } catch (_) {}
+
+                        const refEntry = wp.entryPrice || existing?.entryPrice || wp.markPrice || 0;
+                        const refMark = wp.markPrice || existing?.markPrice || refEntry;
+                        // 严格遵循价格真实变动百分比计算，不接入杠杆倍数
+                        const rawPct =
+                            refEntry > 0
+                                ? side === PositionSide.LONG
+                                    ? ((refMark - refEntry) / refEntry) * 100
+                                    : ((refEntry - refMark) / refEntry) * 100
+                                : 0;
+
+                        if (existing) {
+                            okxMap.set(lk, {
+                                ...existing,
+                                exchange: 'OKX',
+                                amount: wp.positionAmt,
+                                entryPrice: refEntry,
+                                markPrice: refMark,
+                                currentPrice: refMark,
+                                unrealizedPnL: wp.unRealizedProfit,
+                                unrealizedPnLPercentage: rawPct,
+                                ...(wp.leverage !== undefined ? { leverage: wp.leverage } : {}),
+                                ...(wp.liquidationPrice !== undefined ? { liquidationPrice: wp.liquidationPrice } : {}),
+                            });
+                            changed = true;
+                        } else {
+                            okxMap.set(lk, {
+                                id: `OKX_${cleanSym}_${side}`,
+                                entryId: `OKX_${cleanSym}_${side}_${wp.updateTime || now}`,
+                                symbol: cleanSym,
+                                side,
+                                amount: wp.positionAmt,
+                                entryPrice: refEntry,
+                                markPrice: refMark,
+                                currentPrice: refMark,
+                                liquidationPrice: wp.liquidationPrice || 0,
+                                unrealizedPnL: wp.unRealizedProfit,
+                                unrealizedPnLPercentage: rawPct,
+                                entryTime: wp.openTime || wp.updateTime || now,
+                                leverage: wp.leverage || 20,
+                                exchange: 'OKX',
+                            });
+                            changed = true;
+                        }
+                    }
+
+                    if (changed) {
+                        lastOkxWsMutationAtRef.current = now;
+                        const merged = [...nonOkxPositions, ...Array.from(okxMap.values())];
+                        simulatorRef.current.setPositions(merged);
+                        const enriched = simulatorRef.current.getPositions();
+                        setBinanceRealPositions(enriched);
+                        setPositions(enriched);
+                        simulatorRef.current.emitUpdate(true);
+                    }
+                },
+                onOrderOrFill: (evt) => {
+                    try {
+                        window.dispatchEvent(new CustomEvent('OKX_TRADE_CONFIRMED', { detail: evt }));
+                    } catch {}
+                    if (evt.eventType === 'FILL' || evt.eventType === 'CLOSE') {
+                        void (window as any).triggerOkxSync?.(true);
+                    }
+                },
+                onReconnectReconcile: () => {
+                    void fetchOkxState();
+                },
+            }
+        );
 
         const initTimer = setTimeout(() => {
             fetchOkxState();
         }, 500);
+        // Adaptive fallback loop: 20s reconciliation when OKX Private WS is healthy, 3s fast fallback if WS drops
         const interval = setInterval(() => {
-            fetchOkxState();
-        }, 20000);
+            const wsHealthy = dualExchangeWsClient.isMainChannelConnected('OKX');
+            const minGapMs = wsHealthy ? 20000 : 3000;
+            if (Date.now() - lastOkxRestSyncAt >= minGapMs) {
+                void fetchOkxState();
+            }
+        }, 3000);
 
         return () => {
             clearTimeout(initTimer);
@@ -2716,6 +3366,16 @@ const AppContent: React.FC = () => {
             if (okxSyncTimer) clearTimeout(okxSyncTimer);
             resolveOkxSyncWaiters(false);
             delete (window as any).triggerOkxSync;
+            dualExchangeWsClient.syncMainOkxCredentials(
+                {
+                    enabled: false,
+                    apiKey: '',
+                    apiSecret: '',
+                    passphrase: '',
+                    isSimulated: false,
+                },
+                {}
+            );
         };
     }, [
         settings.system.realTrading,
@@ -3005,6 +3665,23 @@ const AppContent: React.FC = () => {
             }
         };
 
+        const clearCloseMasksOnOpen = () => {
+            const sideLock = `${cleanSymbol}_${side}`;
+            pendingClosesRef.current.delete(sideLock);
+            pendingClosesRef.current.delete(cleanSymbol);
+            recentlyClosedPositionsRef.current.delete(sideLock);
+            recentlyClosedPositionsRef.current.delete(cleanSymbol);
+            simulatorRef.current?.clearInFlightClosing(cleanSymbol, side);
+            simulatorRef.current?.unmarkPositionClosed(cleanSymbol, side);
+            setManuallyClosedSymbols(prev => {
+                if (!prev.has(cleanSymbol)) return prev;
+                const next = new Set(prev);
+                next.delete(cleanSymbol);
+                return next;
+            });
+            try { localStorage.removeItem('SAVIOR_LAST_BATCH_CLOSE_TS'); } catch (_) {}
+        };
+
         const isReal = settingsRef.current.system.realTrading;
         const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
         const isOkxRoute = resolvedExchange === 'OKX' && (isReal || isOkxSimulated);
@@ -3065,6 +3742,7 @@ const AppContent: React.FC = () => {
                 const resData = await response.json();
 
                 if (response.ok && resData.success) {
+                    clearCloseMasksOnOpen();
                     recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
                     const finalLev = resData.leverage || selectedLeverage || 20;
                     const tradeTime = Date.now();
@@ -3086,6 +3764,7 @@ const AppContent: React.FC = () => {
                             binance_order_id: orderId,
                             status: 'OPEN',
                             is_hedge: !!cleanExtraProps?.mainPositionId,
+                            log_role: (cleanExtraProps as any)?.isRefill ? 'PROCESS_REFILL' : (cleanExtraProps?.mainPositionId ? 'HEDGE_OPEN' : 'MAIN_OPEN'),
                             entry_timestamp: tradeTime,
                             direction: side,
                             cost_usdt: amount,
@@ -3253,6 +3932,7 @@ const AppContent: React.FC = () => {
                 const response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
                 const resData = await response.json();
                 if (response.ok && resData.success) {
+                    clearCloseMasksOnOpen();
                     recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
                     const finalLev = resData.leverage || cleanExtraProps?.leverage || 20;
                     const tradeTime = Date.now();
@@ -3275,6 +3955,7 @@ const AppContent: React.FC = () => {
                             binance_order_id: orderId,
                             status: 'OPEN',
                             is_hedge: !!cleanExtraProps?.mainPositionId,
+                            log_role: (cleanExtraProps as any)?.isRefill ? 'PROCESS_REFILL' : (cleanExtraProps?.mainPositionId ? 'HEDGE_OPEN' : 'MAIN_OPEN'),
                             entry_timestamp: tradeTime,
                             direction: side,
                             cost_usdt: amount,
@@ -3387,7 +4068,7 @@ const AppContent: React.FC = () => {
 
                     // Sync real-time positions & fast-grab trade records instantly after order placement
                     if (typeof (window as any).triggerApiSync === "function") {
-                        (window as any).triggerApiSync(true, cleanSymbol);
+                        (window as any).triggerApiSync(true, cleanSymbol, false, resData?.orderId);
                     }
                     return true;
                 } else if (resData.intercepted) {
@@ -3436,6 +4117,7 @@ const AppContent: React.FC = () => {
                 pendingOpenPositionsRef.current.delete(openLockKey);
             }
         } else {
+            clearCloseMasksOnOpen();
             if (simulatorRef.current) {
                 simulatorRef.current.openPosition(cleanSymbol, side, amount, price, signalTf, signalCandle, entryEmas, { ...cleanExtraProps, exchange: resolvedExchange });
                 const updatedPositions = [...simulatorRef.current.getPositions()];
@@ -3705,6 +4387,7 @@ const AppContent: React.FC = () => {
                         binance_order_id: hedgeOrderId,
                         status: 'OPEN',
                         is_hedge: true,
+                        log_role: 'HEDGE_OPEN',
                         entry_timestamp: hedgeTradeTime,
                         direction: side,
                         cost_usdt: finalHedgeCost,
@@ -3774,7 +4457,7 @@ const AppContent: React.FC = () => {
                         (window as any).triggerOkxSync(true);
                     }
                 } else if (typeof (window as any).triggerApiSync === "function") {
-                    (window as any).triggerApiSync(true, cleanSymbol);
+                    (window as any).triggerApiSync(true, cleanSymbol, false, resData?.orderId);
                 }
             } else {
                 const errMsg = resData.error || "未知交易所错误";
@@ -4008,7 +4691,8 @@ const AppContent: React.FC = () => {
 
             if (isResponseOk) {
                 isSuccess = true;
-                if (ratio === undefined || ratio >= 100 || (position.amount - (customQty || 0)) <= 0.0001) {
+                const remainingEstAfterOrder = Math.max(0, (position.amount || 0) - Number(resData.qty || customQty || 0));
+                if (ratio === undefined || ratio >= 99.999 || remainingEstAfterOrder <= 1e-8) {
                     recentlyClosedPositionsRef.current.set(lockKey, Date.now());
                 }
                 if (simulatorRef.current) {
@@ -4053,9 +4737,13 @@ const AppContent: React.FC = () => {
                             resData,
                             position
                         );
-                        // 🔒 判定是否全额砍光归零：检查权威模拟器扣减后的真实剩余持仓，避免误读旧引用 position.amount
+                        // 🔒 判定是否全额砍光归零：严格核验剩余持仓是否真正归零（<= 1e-8），残留 0.1 U 等小仓位绝不删除/误标完结
+                        const execCutAmount = Number(resData.qty || customQty || 0);
+                        const remainingAfterAmp = Math.max(0, (position.amount || 0) - execCutAmount);
                         const updatedPosAfterAmp = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side);
-                        const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || !updatedPosAfterAmp || (updatedPosAfterAmp.amount || 0) <= 0.0001 || execCloseQty >= (position.amount * 0.999);
+                        const simRemainingAmount = updatedPosAfterAmp ? (updatedPosAfterAmp.amount || 0) : 0;
+                        const authoritativeRemainingAmount = Math.max(simRemainingAmount, remainingAfterAmp);
+                        const isFullyAmputated = (ratio !== undefined && ratio >= 99.999) || (!updatedPosAfterAmp && remainingAfterAmp <= 1e-8) || authoritativeRemainingAmount <= 1e-8;
                         if (isFullyAmputated) {
                             recentlyClosedPositionsRef.current.set(lockKey, Date.now());
                             // 🔒 100%全额砍仓：记录全额砍仓负债，并同步给该币对手单，然后移除已砍光仓位
@@ -4063,11 +4751,21 @@ const AppContent: React.FC = () => {
                             const updatedSimPositions = simulatorRef.current.getPositions();
                             setBinanceRealPositions(updatedSimPositions);
                             setPositions(updatedSimPositions);
+                            setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
                         } else {
-                            // 🔒 部分砍仓（如砍90%留10%底仓）：必须保全剩余持仓，严禁删除仓位！同步权威持仓对象与剩余数量及负债
+                            // 🔒 部分砍仓（含砍后仅剩 0.1 U 等极小残值）：必须保全剩余持仓，严禁误标完结！
                             const updatedSimPositions = simulatorRef.current.getPositions();
                             setBinanceRealPositions(updatedSimPositions);
                             setPositions(updatedSimPositions);
+                            if (authoritativeRemainingAmount > 1e-8) {
+                                const residualPos: Position = updatedPosAfterAmp
+                                    ? { ...updatedPosAfterAmp, amount: authoritativeRemainingAmount, isAmputatedToZero: false, isBeingClosed: false }
+                                    : { ...position, amount: authoritativeRemainingAmount, isAmputatedToZero: false, isBeingClosed: false };
+                                setRawExchangePositions(prev => [
+                                    ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                    residualPos
+                                ]);
+                            }
                         }
                         // 🔒 [关键修复] 立即同步更新前端交易日志状态，确保砍仓流水即时在日志面板与负债统计中可见！
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
@@ -4079,10 +4777,17 @@ const AppContent: React.FC = () => {
                         const closePayload = posExchange === 'OKX' ? { ...resData, realizedPnl: okxCalcPnl } : resData;
                         simulatorRef.current.recordRealTradeLog(position, reason, closePayload);
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
-                        if (closeQty >= (position.amount * 0.999)) {
+                        const remainingAfterClose = Math.max(0, (position.amount || 0) - execCloseQty);
+                        if (execCloseQty >= (position.amount * 0.999999) || remainingAfterClose <= 1e-8) {
                             simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
                             setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
                             setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                            setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                        } else if (remainingAfterClose > 1e-8) {
+                            setRawExchangePositions(prev => [
+                                ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                { ...position, amount: remainingAfterClose, isAmputatedToZero: false, isBeingClosed: false }
+                            ]);
                         }
                     }
                     if (resData.trades && Array.isArray(resData.trades) && resData.trades.length > 0) {
@@ -4106,7 +4811,7 @@ const AppContent: React.FC = () => {
                         (window as any).triggerOkxSync(false);
                     }
                 } else if (typeof (window as any).triggerApiSync === "function") {
-                    (window as any).triggerApiSync(false, cleanSymbol);
+                    (window as any).triggerApiSync(false, cleanSymbol, false, resData?.orderId);
                 }
             } else {
                 const errMsg = resData.error || "未知交易所错误";
@@ -4226,9 +4931,21 @@ const AppContent: React.FC = () => {
                                         position
                                     );
 
-                                    const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || position.amount <= 0.0001;
+                                    const updatedSimAfterAmp = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side);
+                                    const remainingLiveOrEst = livePos ? currentLiveAmount : Math.max(0, (position.amount || 0) - cutAmount);
+                                    const authoritativeRemaining = Math.max(updatedSimAfterAmp?.amount || 0, remainingLiveOrEst);
+                                    const isFullyAmputated = ((ratio !== undefined && ratio >= 99.999) && remainingLiveOrEst <= 1e-8) || authoritativeRemaining <= 1e-8;
                                     if (isFullyAmputated) {
                                         simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
+                                        setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                                    } else if (authoritativeRemaining > 1e-8) {
+                                        const residualPos: Position = livePos
+                                            ? { ...livePos, exchange: 'BINANCE' as const }
+                                            : { ...position, amount: authoritativeRemaining, isAmputatedToZero: false, isBeingClosed: false };
+                                        setRawExchangePositions(prev => [
+                                            ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                            residualPos
+                                        ]);
                                     }
                                     const updatedSimPositions = simulatorRef.current.getPositions();
                                     setBinanceRealPositions(updatedSimPositions);
@@ -4237,10 +4954,20 @@ const AppContent: React.FC = () => {
                                 } else {
                                     simulatorRef.current.recordRealTradeLog(position, reason, reconData);
                                     setTradeLogs([...simulatorRef.current.tradeLogs]);
-                                    if (closeQty >= (position.amount * 0.999)) {
+                                    const remainingLiveOrEst = livePos ? currentLiveAmount : Math.max(0, (position.amount || 0) - execQty);
+                                    if (remainingLiveOrEst <= 1e-8 && closeQty >= (position.amount * 0.999999)) {
                                         simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
                                         setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
                                         setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
+                                        setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                                    } else if (remainingLiveOrEst > 1e-8) {
+                                        const residualPos: Position = livePos
+                                            ? { ...livePos, exchange: 'BINANCE' as const }
+                                            : { ...position, amount: remainingLiveOrEst, isAmputatedToZero: false, isBeingClosed: false };
+                                        setRawExchangePositions(prev => [
+                                            ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                            residualPos
+                                        ]);
                                     }
                                 }
                                 if (orderFills.length > 0) {
@@ -4370,9 +5097,21 @@ const AppContent: React.FC = () => {
                                     position
                                 );
 
-                                const isFullyAmputated = (ratio !== undefined && ratio >= 99.99) || position.amount <= 0.0001;
+                                const updatedSimAfterAmp = simulatorRef.current.getPositions().find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side);
+                                const remainingLiveOrEst = livePos ? currentLiveAmount : Math.max(0, (position.amount || 0) - cutAmount);
+                                const authoritativeRemaining = Math.max(updatedSimAfterAmp?.amount || 0, remainingLiveOrEst);
+                                const isFullyAmputated = ((ratio !== undefined && ratio >= 99.999) && remainingLiveOrEst <= 1e-8) || authoritativeRemaining <= 1e-8;
                                 if (isFullyAmputated) {
                                     simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
+                                    setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                                } else if (authoritativeRemaining > 1e-8) {
+                                    const residualPos: Position = livePos
+                                        ? { ...livePos, exchange: 'BINANCE' as const }
+                                        : { ...position, amount: authoritativeRemaining, isAmputatedToZero: false, isBeingClosed: false };
+                                    setRawExchangePositions(prev => [
+                                        ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                        residualPos
+                                    ]);
                                 }
                                 const updatedSimPositions = simulatorRef.current.getPositions();
                                 setBinanceRealPositions(updatedSimPositions);
@@ -4381,10 +5120,20 @@ const AppContent: React.FC = () => {
                             } else {
                                 simulatorRef.current.recordRealTradeLog(position, reason, reconData);
                                 setTradeLogs([...simulatorRef.current.tradeLogs]);
-                                if (closeQty >= (position.amount * 0.999)) {
+                                const remainingLiveOrEst = livePos ? currentLiveAmount : Math.max(0, (position.amount || 0) - execQty);
+                                if (remainingLiveOrEst <= 1e-8 && closeQty >= (position.amount * 0.999999)) {
                                     simulatorRef.current.removePositionLocally(cleanSymbol, position.side);
                                     setBinanceRealPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
                                     setPositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side)));
+                                    setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)));
+                                } else if (remainingLiveOrEst > 1e-8) {
+                                    const residualPos: Position = livePos
+                                        ? { ...livePos, exchange: 'BINANCE' as const }
+                                        : { ...position, amount: remainingLiveOrEst, isAmputatedToZero: false, isBeingClosed: false };
+                                    setRawExchangePositions(prev => [
+                                        ...prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === position.side && (p.exchange || 'BINANCE') === posExchange)),
+                                        residualPos
+                                    ]);
                                 }
                             }
                             if (orderFills.length > 0) {
@@ -4784,17 +5533,6 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         const cleanSymbol = normalizeSymbol(symbol);
         const lockKey = `${cleanSymbol}_${side}`;
         const now = Date.now();
-        recentlyClosedPositionsRef.current.set(lockKey, now);
-        recentlyClosedPositionsRef.current.set(cleanSymbol, now);
-        pendingClosesRef.current.add(lockKey);
-        pendingClosesRef.current.add(cleanSymbol);
-
-        setManuallyClosedSymbols(prev => new Set(prev).add(cleanSymbol));
-        setTimeout(() => setManuallyClosedSymbols(prev => {
-            const next = new Set(prev);
-            next.delete(cleanSymbol);
-            return next;
-        }), 15000);
 
         // Get position to close to find exact quantity & exchange from latest synced state or active UI positions
         const posToClose =
@@ -4807,6 +5545,14 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
         const isOkxRoute = resolvedExchange === 'OKX' && (isReal || isOkxSimulated);
         const isBinanceRoute = resolvedExchange === 'BINANCE' && isReal;
+
+        const hasRemainingSameSymbol = positionsRef.current.some(
+            p =>
+                normalizeSymbol(p.symbol) === cleanSymbol &&
+                !(p.side === side && (p.exchange || 'BINANCE') === resolvedExchange) &&
+                (p.amount || 0) > 0.0001 &&
+                !p.isBeingClosed
+        );
 
         if (isOkxRoute || isBinanceRoute) {
             const apiKey = isOkxRoute ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
@@ -4823,6 +5569,18 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             if (!posToClose) {
                 alert("错误: 未在当前持仓中找到该仓位！");
                 return;
+            }
+
+            recentlyClosedPositionsRef.current.set(lockKey, now);
+            pendingClosesRef.current.add(lockKey);
+
+            if (!hasRemainingSameSymbol) {
+                setManuallyClosedSymbols(prev => new Set(prev).add(cleanSymbol));
+                setTimeout(() => setManuallyClosedSymbols(prev => {
+                    const next = new Set(prev);
+                    next.delete(cleanSymbol);
+                    return next;
+                }), 15000);
             }
 
             const isHedge = !!posToClose.isHedge || !!posToClose.mainPositionId;
@@ -4853,7 +5611,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 })
             }).catch(() => {});
             try {
-                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: [cleanSymbol] } }));
+                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: [cleanSymbol], reasonType: 'NORMAL' } }));
             } catch (_) {}
 
             if (simulatorRef.current) {
@@ -4939,6 +5697,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 if (cleanupTradeListener) cleanupTradeListener();
 
                 if (winner && winner.success) {
+                    pendingClosesRef.current.delete(lockKey);
+                    pendingClosesRef.current.delete(cleanSymbol);
+                    simulatorRef.current?.clearInFlightClosing(cleanSymbol, side);
                     const finalOrderId = winner.orderId || winner.resData?.orderId || "";
                     if (simulatorRef.current) {
                         if (finalOrderId) {
@@ -4978,6 +5739,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             simulatorRef.current.reconcileRealTradesFromBinance([winner.resData.latestTrade]);
                         }
                         setTradeLogs([...simulatorRef.current.tradeLogs]);
+                        setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side && (p.exchange || 'BINANCE') === resolvedExchange)));
                     }
                     audioService.speak(isOkxRoute ? "欧易平仓执行成功" : "实盘平仓执行成功");
 
@@ -4987,7 +5749,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             (window as any).triggerOkxSync(true);
                         }
                     } else if (typeof (window as any).triggerApiSync === "function") {
-                        (window as any).triggerApiSync(true, cleanSymbol);
+                        (window as any).triggerApiSync(true, cleanSymbol, false, finalOrderId || undefined);
                     }
                 } else {
                     // 🔓 单笔平仓超时或未获成功确认：立即解除本地墓地锁并回滚显示，随后触发实盘对账同步
@@ -4995,6 +5757,12 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     recentlyClosedPositionsRef.current.delete(cleanSymbol);
                     pendingClosesRef.current.delete(lockKey);
                     pendingClosesRef.current.delete(cleanSymbol);
+                    setManuallyClosedSymbols(prev => {
+                        if (!prev.has(cleanSymbol)) return prev;
+                        const next = new Set(prev);
+                        next.delete(cleanSymbol);
+                        return next;
+                    });
                     if (simulatorRef.current) {
                         simulatorRef.current.unmarkPositionClosed(cleanSymbol, side);
                     }
@@ -5036,6 +5804,12 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 recentlyClosedPositionsRef.current.delete(cleanSymbol);
                 pendingClosesRef.current.delete(lockKey);
                 pendingClosesRef.current.delete(cleanSymbol);
+                setManuallyClosedSymbols(prev => {
+                    if (!prev.has(cleanSymbol)) return prev;
+                    const next = new Set(prev);
+                    next.delete(cleanSymbol);
+                    return next;
+                });
                 if (simulatorRef.current) {
                     simulatorRef.current.unmarkPositionClosed(cleanSymbol, side);
                     simulatorRef.current.addLog("DANGER", `⚡ [${exDisplayName}] 平仓网络/超时异常: ${e.message || e}，已在持仓列表回显该仓位`);
@@ -5057,6 +5831,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             }
         } else {
             simulatorRef.current?.closePosition(cleanSymbol, side, 'MANUAL');
+            pendingClosesRef.current.delete(lockKey);
+            pendingClosesRef.current.delete(cleanSymbol);
+            simulatorRef.current?.clearInFlightClosing(cleanSymbol, side);
             const remainingSimPositions = (simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current)
                 .filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === side));
             positionsRef.current = remainingSimPositions;
@@ -5079,7 +5856,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 })
             }).catch(() => {});
             try {
-                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: [cleanSymbol] } }));
+                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: [cleanSymbol], reasonType: 'NORMAL' } }));
             } catch (_) {}
         }
     }, [combinedPositions, binanceRealPositions]);
@@ -5375,7 +6152,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     const resData = await response.json();
                     const ok = Boolean(response.ok && resData.success);
                     if (ok && typeof (window as any).triggerApiSync === "function") {
-                        (window as any).triggerApiSync(true, cleanSym);
+                        (window as any).triggerApiSync(true, cleanSym, false, resData?.orderId);
                     }
                     return ok;
                 } else {
@@ -5427,8 +6204,130 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 }
             }
         };
-        copySignalEngine.registerAdapter(sharedScoutBridgeAdapter);
+        copySignalEngine.registerAdapter(sharedScoutBridgeAdapter, { autoStartWatchers: false });
         scoutLiveConsumer.registerAdapter(sharedScoutBridgeAdapter);
+
+        // 启动全局侦察兵双所 WS 通道同步 + 后台事件流桥接（即使侦察兵弹窗关闭也持续秒级推送）
+        let scoutBridgeUnmounted = false;
+        let sseRefreshTimer: number | null = null;
+        const bootState = copySignalStore.getState();
+        dualExchangeWsClient.syncScouts(bootState.scouts);
+        const unsubScoutWsSync = copySignalStore.subscribe((next) => {
+            dualExchangeWsClient.syncScouts(next.scouts);
+        });
+        const unsubBackendWatcher = dualExchangeWsClient.subscribeBackendSnapshot((snap) => {
+            const tasks = snap.tasks || [];
+            void copySignalEngine.syncLeadCloseWatchers(
+                tasks,
+                dualExchangeWsClient.getLiveWsPositionsSnapshot()
+            );
+            // 当服务端已确认某侦察兵全部平仓或处于停用状态时，及时清理 localStorage 中残留的旧 detectedPositions
+            const currentScouts = copySignalStore.getState().scouts;
+            for (const sc of currentScouts) {
+                if (!Array.isArray(sc.detectedPositions) || sc.detectedPositions.length === 0) continue;
+                if (!sc.enabled) {
+                    copySignalStore.updateScoutPatch(sc.id, { detectedPositions: [] });
+                    continue;
+                }
+                const scTasks = tasks.filter(
+                    (t) => t.parentScoutId === sc.id || t.scoutId === sc.id || t.scoutId.startsWith(`${sc.id}__TRG__`)
+                );
+                if (scTasks.length === 0) continue;
+                const allConfirmedEmpty = scTasks.every(
+                    (t) =>
+                        t.status !== 'CONNECTING' &&
+                        !t.rateLimited &&
+                        (!Array.isArray(t.detectedPositions) || t.detectedPositions.length === 0)
+                );
+                if (allConfirmedEmpty) {
+                    copySignalStore.updateScoutPatch(sc.id, { detectedPositions: [] });
+                }
+            }
+        });
+        const fetchAndIngestBackendMonitorState = () => {
+            const curScouts = copySignalStore.getState().scouts;
+            if (!curScouts.some((s) => s.enabled)) return;
+            void resilientFetch('/api/scout/monitor/state', {
+                timeoutMs: 8000,
+                retries: 1,
+                skipHealthProbeOnFail: true,
+            })
+                .then((r) => (r.ok ? r.json().catch(() => null) : null))
+                .then((monJson) => {
+                    if (!scoutBridgeUnmounted && monJson?.success) {
+                        dualExchangeWsClient.ingestBackendSnapshot(monJson);
+                    }
+                })
+                .catch(() => {});
+        };
+        const unsubScoutSse = scoutSseClient.subscribe((msg) => {
+            if (msg.kind === 'monitor' && msg.data && Array.isArray(msg.data.tasks)) {
+                dualExchangeWsClient.ingestBackendSnapshot(msg.data);
+                return;
+            }
+            if (msg.kind !== 'monitor' && msg.kind !== 'live') return;
+            if (sseRefreshTimer !== null) return;
+            sseRefreshTimer = window.setTimeout(() => {
+                sseRefreshTimer = null;
+                fetchAndIngestBackendMonitorState();
+            }, 120);
+        });
+        const bgMonitorIngestTimer = window.setInterval(() => {
+            fetchAndIngestBackendMonitorState();
+        }, 3500);
+
+        // 启动时若本地已有开启中的侦察兵，自动同步到服务端采集器，防止刷新/重启后未打开弹窗导致漏抓信号
+        try {
+            if (bootState.scouts.some((s) => s.enabled)) {
+                const extras = loadProExtrasMap();
+                const latestMainCtrl = loadMainAccountControl();
+                const syncBundle = buildScoutMonitorSyncBundle(
+                    bootState.scouts,
+                    extras,
+                    bootState.globalConfig.symbolBlacklist || [],
+                    bootState.globalConfig.runMode,
+                    latestMainCtrl
+                );
+                void resilientFetch('/api/scout/monitor/sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        runMode: bootState.globalConfig.runMode,
+                        globalBlacklist: bootState.globalConfig.symbolBlacklist || [],
+                        mainControl: syncBundle.mainControlWithMeta,
+                        scouts: syncBundle.taskPayloads,
+                    }),
+                    timeoutMs: 12000,
+                    retries: 2,
+                }).then((r) => {
+                    if (!r.ok) {
+                        console.warn(`[BootScoutSync] 服务端侦察兵同步返回异常 HTTP ${r.status}`);
+                    }
+                    return r.ok ? r.json().catch(() => null) : null;
+                }).then((data) => {
+                    if (!scoutBridgeUnmounted && data?.success && data.monitor) {
+                        dualExchangeWsClient.ingestBackendSnapshot(data.monitor);
+                    }
+                }).catch((err) => {
+                    console.warn('[BootScoutSync] 启动自动同步侦察兵任务失败:', err);
+                });
+            }
+        } catch (err) {
+            console.warn('[BootScoutSync] 构建启动侦察兵同步参数异常:', err);
+        }
+
+        return () => {
+            scoutBridgeUnmounted = true;
+            if (sseRefreshTimer !== null) {
+                window.clearTimeout(sseRefreshTimer);
+                sseRefreshTimer = null;
+            }
+            unsubScoutSse();
+            unsubScoutWsSync();
+            unsubBackendWatcher();
+            window.clearInterval(bgMonitorIngestTimer);
+            scoutLiveConsumer.stop();
+        };
     }, []);
 
     const handleBatchClose = useCallback(async () => {
@@ -5461,9 +6360,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     const cleanSymbol = normalizeSymbol(pos.symbol);
                     const lockKey = `${cleanSymbol}_${pos.side}`;
                     recentlyClosedPositionsRef.current.set(lockKey, now);
-                    recentlyClosedPositionsRef.current.set(cleanSymbol, now);
                     pendingClosesRef.current.add(lockKey);
-                    pendingClosesRef.current.add(cleanSymbol);
                 });
 
                 setManuallyClosedSymbols(prev => {
@@ -5493,7 +6390,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             setPositions([]);
             try {
                 const clearedSyms = activePositionsToClose.map(p => normalizeSymbol(p.symbol));
-                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: clearedSyms } }));
+                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: clearedSyms, reasonType: 'PANIC' } }));
             } catch (_) {}
             audioService.speak("全部持仓平仓指令已发送");
 
@@ -5627,6 +6524,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                                     simulatorRef.current.reconcileRealTradesFromBinance([winner.resData.latestTrade]);
                                 }
                                 simulatorRef.current.removePositionLocally(cleanSymbol, pos.side);
+                                setRawExchangePositions(prev => prev.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && p.side === pos.side && (p.exchange || 'BINANCE') === posEx)));
                             }
                         } else {
                             const errMsg = winner?.resData?.error || winner?.resData?.message || winner?.error || "未知交易所错误";
@@ -5694,6 +6592,12 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 : failedClosePositions;
 
             if (finalRemainingPositions.length === 0) {
+                activePositionsToClose.forEach(p => {
+                    const cleanSym = normalizeSymbol(p.symbol);
+                    pendingClosesRef.current.delete(`${cleanSym}_${p.side}`);
+                    pendingClosesRef.current.delete(cleanSym);
+                    simulatorRef.current?.clearInFlightClosing(cleanSym, p.side);
+                });
                 // ✅ 100% 权威确认币安合约账户已无任何残留持仓！
                 audioService.speak("实盘批量平仓全部完成");
                 if (simulatorRef.current) {
@@ -5710,6 +6614,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 positionsRef.current = [];
                 setPositions([]);
                 setBinanceRealPositions([]);
+                setRawExchangePositions([]);
                 fetch('/api/daemon/save-state', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -5728,6 +6633,12 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     recentlyClosedPositionsRef.current.delete(cleanSym);
                     pendingClosesRef.current.delete(lk);
                     pendingClosesRef.current.delete(cleanSym);
+                    setManuallyClosedSymbols(prev => {
+                        if (!prev.has(cleanSym)) return prev;
+                        const next = new Set(prev);
+                        next.delete(cleanSym);
+                        return next;
+                    });
                     simulatorRef.current?.unmarkPositionClosed(cleanSym, rem.side);
                 });
                 if (simulatorRef.current) {
@@ -5779,7 +6690,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 body: JSON.stringify({ key: 'positions', data: [], clearedAt: clearSimTs })
             }).catch(() => {});
             try {
-                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: simClosedSyms } }));
+                window.dispatchEvent(new CustomEvent('SAVIOR_POSITIONS_CLEARED', { detail: { symbols: simClosedSyms, reasonType: 'PANIC' } }));
             } catch (_) {}
             audioService.speak("全部持仓已平仓", true);
         }
@@ -6249,6 +7160,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             entry_id: entryId,
                             status: 'OPEN',
                             is_hedge: true,
+                            log_role: 'HEDGE_OPEN',
                             main_entry_id: position.entryId,
                             entry_timestamp: Date.now(),
                             direction: hedgeSide,
@@ -6291,7 +7203,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         if (isOkxRoute && typeof (window as any).triggerOkxSync === "function") {
                             (window as any).triggerOkxSync(true);
                         } else if (!isOkxRoute && typeof (window as any).triggerApiSync === "function") {
-                            (window as any).triggerApiSync(true, cleanSymbol);
+                            (window as any).triggerApiSync(true, cleanSymbol, false, resData?.orderId);
                         }
                     }
                 } else {
@@ -6885,7 +7797,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             {showTradeLogModal && (
                 <TradeLogModal 
                     tradeLogs={tradeLogs} 
-                    positions={positions}
+                    positions={tradeLogPositions}
                     systemEvents={systemEvents}
                     initialSearch={tradeLogSearchSymbol}
                     onClose={() => setShowTradeLogModal(false)} 

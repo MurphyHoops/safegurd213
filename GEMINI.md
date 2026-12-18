@@ -1,10 +1,11 @@
 # System Protection & Atomic Code Lock Directive
 
-> **STRICT COMPLIANCE FOR ALL FUTURE TURNS**:
-> 1. **未授权绝不触碰**：没有用户下达明确指令要修改或增加的地方，绝对不触碰、不篡改、不优化、不重构。
-> 2. **跨模块/联动修改先请示确认**：如果因为代码或业务逻辑需要涉及其它地方增加或修改内容的，**必须先明确向用户提示说明原因与影响，待用户明确确认后，方可进行修改**。严禁擅自做主！
-> 3. **杠杆倍数计算铁律**：整个系统在计算关于杠杆倍数时，除了几条统计栏里可用余额要接入杠杆倍数计算，其它任何盈亏比例，止盈止损算法，按实际比例（价格真实变动百分比）计算，一律不接入杠杆倍数计算。
-> 4. All functional modules are decoupled into atomic units. 
+> **STRICT COMPLIANCE FOR ALL FUTURE TURNS (零擅自修改铁律)**:
+> 1. **严格白名单/黑名单边界（未授权绝不触碰）**：仅允许修改本次任务明确指定的目标范围；没有用户下达明确指令要修改或增加的地方，绝对禁止擅自修改、顺手重构、精简、优化或连带改动。与当前需求无关的既有正常功能（如**开仓触发、开仓下单、开仓信号流转**等链路），严禁顺手调整。
+> 2. **发现关联隐患“先报备、不擅改”**：若在排查或开发过程中发现其他模块存在潜在问题或耦合关系，**严禁私自直接修改或跨模块联动修改**，必须在报告中单独列出“发现的关联问题与建议方案”，说明原因与影响，待用户明确授权后再行处理。
+> 3. **防止回归破坏（Anti-Regression）**：每次修改完成后，必须核查既有核心功能（尤其是**开仓**逻辑）是否保持原有行为完整，绝不允许出现“修 A 弄坏 B”或此前正常的功能突然失效。
+> 4. **杠杆倍数计算铁律**：整个系统在计算关于杠杆倍数时，除了几条统计栏里可用余额要接入杠杆倍数计算，其它任何盈亏比例，止盈止损算法，按实际比例（价格真实变动百分比）计算，一律不接入杠杆倍数计算。
+> 5. All functional modules are decoupled into atomic units. 
 > DO NOT touch, refactor, reorganize, or alter any module, service, rule, or UI unless explicitly instructed by the user in the prompt.
 > Unrequested modifications are strictly prohibited.
 > 

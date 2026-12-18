@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1796717022208,
+  "updatedAt": 1797427770901,
   "ledgers": {
     "SCOUT_mxa6fb2z": {
       "config": {
@@ -26,12 +26,12 @@
       "baselineTrack": {
         "trackType": "BASELINE",
         "initialCapitalUsdt": 1000,
-        "realizedPnlUsdt": -0.1382,
+        "realizedPnlUsdt": -0.3982,
         "totalFeesUsdt": 0.0501,
-        "totalFundingUsdt": 0.0881,
+        "totalFundingUsdt": 0.3481,
         "totalSlippageCostUsdt": 0.15,
         "peakEquityUsdt": 1014.3632,
-        "maxDrawdownPct": 0.32,
+        "maxDrawdownPct": 1.12,
         "winCount": 0,
         "lossCount": 0,
         "grossProfitUsdt": 0,
@@ -48,16 +48,16 @@
             "qty": 140.964195094446,
             "avgEntryPrice": 0.7104641,
             "notionalUsdt": 100.15,
-            "currentMarkPrice": 0.7904,
-            "unrealizedPnlUsdt": 11.2681,
-            "unrealizedPnlPct": 11.2512,
+            "currentMarkPrice": 0.7346,
+            "unrealizedPnlUsdt": 3.4023,
+            "unrealizedPnlPct": 3.3972,
             "peakPnlPct": 14.4463,
             "rescueTakeover": false,
             "rescueAddCount": 0,
             "openFeesUsdt": 0.050075,
-            "accumulatedFundingUsdt": 0.0881,
+            "accumulatedFundingUsdt": 0.3481,
             "openedAt": 1796486323871,
-            "lastFundingAt": 1796716723871
+            "lastFundingAt": 1797407923871
           }
         },
         "trades": [
@@ -140,7 +140,7 @@
       },
       "totalSignalsProcessed": 1,
       "createdAt": 1796460880221,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxabas1d_1bu": {
       "config": {
@@ -204,7 +204,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469065989,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxaborqv_ma2": {
       "config": {
@@ -268,7 +268,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469718910,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxabotxf_ney": {
       "config": {
@@ -332,7 +332,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469721530,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxabov7u_aly": {
       "config": {
@@ -396,7 +396,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469723226,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxaboy0w_wkq": {
       "config": {
@@ -460,7 +460,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469727176,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxabp0o5_qr4": {
       "config": {
@@ -524,7 +524,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469730291,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxagr3gz_46u": {
       "config": {
@@ -588,7 +588,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796478225190,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxb5811j_nms": {
       "config": {
@@ -652,7 +652,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796519328556,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxb6l2ca_acs": {
       "config": {
@@ -717,7 +717,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796553484654,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbqlz3s_1wc": {
       "config": {
@@ -781,7 +781,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796558699082,
-      "lastUpdatedAt": 1796716997136
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbt2trc_aqs": {
       "config": {
@@ -795,7 +795,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -849,7 +849,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxkh72_b7w": {
       "config": {
@@ -917,21 +917,20 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxkkkz_buh": {
       "config": {
         "scoutId": "SCOUT_mxbxkkkz_buh",
         "scoutName": "侦察兵3",
         "exchange": "OKX",
-        "boundTraderNickname": "hay***@naver.com",
         "virtualCapitalUsdt": 5000,
         "simSlippagePct": 0.15,
         "simFeePct": 0.05,
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -985,7 +984,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxkl5l_8oe": {
       "config": {
@@ -998,7 +997,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -1052,7 +1051,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxklxw_y1t": {
       "config": {
@@ -1065,7 +1064,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -1119,7 +1118,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxkmfz_4nx": {
       "config": {
@@ -1132,7 +1131,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -1186,7 +1185,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxkmzl_ma3": {
       "config": {
@@ -1199,7 +1198,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -1253,7 +1252,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     },
     "SCOUT_mxbxknn1_86z": {
       "config": {
@@ -1266,7 +1265,7 @@
         "dualTrackCompareEnabled": true,
         "sizingMode": "FIXED_NOTIONAL",
         "sizeRatio": 1,
-        "notionalUsdt": 20,
+        "notionalUsdt": 10,
         "maxNotionalUsdt": 300,
         "maxTotalCapitalUsdt": 300,
         "leverageMode": "FIXED",
@@ -1320,7 +1319,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1796717021314
+      "lastUpdatedAt": 1797427769400
     }
   }
 }

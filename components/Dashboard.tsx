@@ -3,6 +3,7 @@ import React from 'react';
 import { AccountData, Position, TradeLog, AppSettings, PositionSide } from '../types';
 import { FinanceMonitorModule } from '../modules/finance-monitor';
 import { PositionsListModule } from '../modules/positions-list';
+import { MainStreamStatusBanner } from './MainStreamStatusBanner';
 
 interface Props {
     account: AccountData;
@@ -88,6 +89,8 @@ const Dashboard: React.FC<Props> = ({
                 onOpenScanner={onOpenScanner}
                 onUpdateSettings={onUpdateSettings}
             />
+
+            <MainStreamStatusBanner settings={settings} />
 
             {/* MODULE B: POSITIONS LIST (Active Trades) */}
             <PositionsListModule 

@@ -1,0 +1,187 @@
+/**
+ * 🛡️ [Resilient API Fetch Helper]
+ * src/utils/apiFetch.ts
+ *
+ * 解决桌面端 (file:// / Electron) 与云端网关/本地服务瞬时重连下的 `Failed to fetch`：
+ * 1. 自动识别 file:// 非 HTTP 宿主环境并补齐 http://127.0.0.1:3000 基底地址；
+ * 2. 内置 AbortController 超时控制与瞬断/502-504 自动退避重试；
+ * 3. 在重试耗尽后自动探测 /api/health，将笼统的 `Failed to fetch` 转换为可诊断中文提示。
+ */
+
+export interface ResilientFetchOptions extends RequestInit {
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
+  skipHealthProbeOnFail?: boolean;
+}
+
+export function resolveApiUrl(path: string): string {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  if (typeof window !== 'undefined' && window.location) {
+    const isFileProtocol =
+      window.location.protocol === 'file:' || !window.location.origin.startsWith('http');
+    if (isFileProtocol) {
+      const normalized = path.startsWith('/') ? path : `/${path}`;
+      return `http://127.0.0.1:3000${normalized}`;
+    }
+  }
+  return path;
+}
+
+export function isTransientNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  const name = typeof (err as any).name === 'string' ? (err as any).name : '';
+  const msg =
+    typeof err === 'string'
+      ? err
+      : typeof (err as any).message === 'string'
+        ? (err as any).message
+        : '';
+  return (
+    name === 'TypeError' ||
+    name === 'AbortError' ||
+    /failed to fetch|networkerror|load failed|network request failed|err_connection|econnreset|econnrefused|fetch failed|aborted|timeout/i.test(
+      msg
+    )
+  );
+}
+
+export function formatFetchErrorMessage(
+  err: unknown,
+  fallback = '后台接口请求异常，请稍后重试'
+): string {
+  const msg =
+    typeof err === 'string'
+      ? err.trim()
+      : typeof (err as any)?.message === 'string'
+        ? String((err as any).message).trim()
+        : '';
+  const name = typeof (err as any)?.name === 'string' ? (err as any).name : '';
+
+  if (name === 'AbortError' || /timeout|timed out|aborted|超时/i.test(msg)) {
+    return msg && /[\u4e00-\u9fa5]/.test(msg)
+      ? msg
+      : '请求后台服务超时，可能是交易所响应较慢或本地服务繁忙，请稍后重试';
+  }
+  if (/failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(msg)) {
+    return '无法连接本地交易引擎服务（服务可能正在重启或网络连接瞬断），请稍候点击重试';
+  }
+  return msg || fallback;
+}
+
+async function probeLocalBackendHealth(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return false;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), 2000) : null;
+  try {
+    const resp = await fetch(resolveApiUrl('/api/health'), {
+      method: 'GET',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
+
+export async function resilientFetch(
+  inputPath: string,
+  options: ResilientFetchOptions = {}
+): Promise<Response> {
+  const {
+    timeoutMs = 15000,
+    retries = 1,
+    retryDelayMs = 450,
+    skipHealthProbeOnFail = false,
+    signal: externalSignal,
+    ...fetchInit
+  } = options;
+
+  const targetUrl = resolveApiUrl(inputPath);
+  const maxAttempts = Math.max(1, 1 + Math.max(0, retries));
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('请求已取消');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    let timeoutTimer: number | null = null;
+    let onExternalAbort: (() => void) | null = null;
+
+    if (controller) {
+      if (timeoutMs > 0 && typeof window !== 'undefined') {
+        timeoutTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+      }
+      if (externalSignal) {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const resp = await fetch(targetUrl, {
+        ...fetchInit,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt)));
+        continue;
+      }
+      return resp;
+    } catch (err: any) {
+      if (externalSignal?.aborted && !timedOut) {
+        throw err;
+      }
+      if (timedOut) {
+        const timeoutErr = new Error(
+          `请求后台接口超时 (${Math.max(1, Math.round(timeoutMs / 1000))}s)`
+        );
+        timeoutErr.name = 'AbortError';
+        lastError = timeoutErr;
+      } else {
+        lastError = err;
+      }
+
+      if (attempt + 1 < maxAttempts && isTransientNetworkError(lastError)) {
+        await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt)));
+        continue;
+      }
+      break;
+    } finally {
+      if (timeoutTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutTimer);
+      }
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
+  if (lastError && (lastError as any).name === 'AbortError') {
+    throw lastError;
+  }
+
+  if (!skipHealthProbeOnFail && isTransientNetworkError(lastError)) {
+    const healthy = await probeLocalBackendHealth();
+    if (!healthy) {
+      throw new Error(
+        '无法连接本地交易引擎服务（服务未就绪或正在重启，请确认程序正常开启后点击重试）'
+      );
+    }
+    throw new Error('本地后台连接瞬断（服务当前在线，可能是网络波动或代理重置），请点击重试');
+  }
+
+  throw new Error(formatFetchErrorMessage(lastError));
+}

@@ -15,6 +15,10 @@ import {
 import { copySignalEngine } from '../../src/copySignal/copySignalEngine';
 import {
   CopySignalPersistedState,
+  formatScoutDisplayLabel,
+  normalizeFollowTargets,
+  parseScoutTargetKey,
+  resolveScoutDisplayById,
   ScoutAccountConfig,
 } from '../../src/copySignal/copySignalTypes';
 import { SystemSettings } from '../../types';
@@ -35,6 +39,8 @@ import {
 } from '../ScoutConfigPanel';
 import { LeadTraderModeConfig } from './scoutInfraStorage';
 import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
+import { DualExchangeWsDiagnosticsBar } from './DualExchangeWsDiagnosticsBar';
+import { OkxWhitelistIpAlert } from './OkxWhitelistIpAlert';
 
 export type MonitorSubTab =
   | 'LEADERBOARD'
@@ -64,6 +70,8 @@ export interface ScoutReportMonitorZoneProps {
   leadTraderMode: LeadTraderModeConfig;
   systemSettings?: SystemSettings;
   getMarkPrice?: (symbol: string) => number | undefined;
+  monitorSyncError?: string | null;
+  onRetrySync?: () => void;
   onSelectScoutId: (scoutId: string) => void;
   onRunModeSwitch: (mode: 'SIMULATION' | 'LIVE') => void;
   onResetSandboxLedger: () => void;
@@ -92,6 +100,8 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
   leadTraderMode,
   systemSettings,
   getMarkPrice,
+  monitorSyncError,
+  onRetrySync,
   onSelectScoutId,
   onRunModeSwitch,
   onResetSandboxLedger,
@@ -115,6 +125,8 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
     ok?: boolean;
     availableUsdt?: number | null;
     note?: string;
+    okxSeenIp?: string | null;
+    expectedEgressIp?: string | null;
   }>({});
 
   const fetchMyLeadTraderOverview = useCallback(async () => {
@@ -214,6 +226,8 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
               checkedAt: Date.now(),
               ok: false,
               note: balJson?.error || '欧易主账户连通异常',
+              okxSeenIp: balJson?.okxSeenIp || null,
+              expectedEgressIp: balJson?.expectedEgressIp || null,
             });
           }
         } else {
@@ -249,8 +263,174 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
 
   const activeVirtualSlots = storeState.slots.filter((s) => s.status === 'ACTIVE');
   const activeLiveSlots = liveBridgeState?.activeSlots || [];
-  const sourceDetectedPositions =
-    activeMonitorTask?.detectedPositions || activeScout.detectedPositions || [];
+  const activeMonitorTasks = React.useMemo(() => {
+    const tasks = monitorSnapshot?.tasks || [];
+    return tasks.filter(
+      (t) =>
+        t.scoutId === activeScout.id ||
+        t.parentScoutId === activeScout.id ||
+        parseScoutTargetKey(t.scoutId).parentScoutId === activeScout.id
+    );
+  }, [monitorSnapshot, activeScout.id]);
+  const primaryMonitorTask = activeMonitorTasks[0] || activeMonitorTask;
+  const sourceDetectedPositions = React.useMemo(() => {
+    if (!activeScout.enabled) return [];
+    if (activeMonitorTasks.length > 0) {
+      const merged: Array<
+        NonNullable<MonitorTaskStatusData['detectedPositions']>[number] & {
+          traderLabel?: string;
+        }
+      > = [];
+      for (const task of activeMonitorTasks) {
+        if (task.status === 'PAUSED') continue;
+        const traderLabel = task.boundTraderNickname || task.leadPortfolioId || '';
+        for (const p of task.detectedPositions || []) {
+          merged.push({ ...p, traderLabel });
+        }
+      }
+      return merged;
+    }
+    return activeMonitorTask
+      ? activeMonitorTask.status === 'PAUSED'
+        ? []
+        : activeMonitorTask.detectedPositions || []
+      : activeScout.detectedPositions || [];
+  }, [activeScout.enabled, activeMonitorTasks, activeMonitorTask, activeScout.detectedPositions]);
+
+  const simOpenPositionsList = React.useMemo(() => {
+    const reports = Object.values(simEngineReport?.reportsByScout || {});
+    const rows: Array<{
+      scoutId: string;
+      scoutName: string;
+      track: 'PROTECTED' | 'BASELINE';
+      pos: NonNullable<NonNullable<typeof activeExtra> extends never ? never : any>;
+    }> = [];
+    for (const rep of reports) {
+      const protectedList = rep?.openPositions?.protected || [];
+      const baselineList = rep?.openPositions?.baseline || [];
+      for (const p of protectedList) {
+        rows.push({ scoutId: rep.scoutId, scoutName: rep.scoutName, track: 'PROTECTED', pos: p });
+      }
+      for (const p of baselineList) {
+        // 对照组仅在该侦察兵护航组未同时持有同币种同方向或显式需要对照时也一并展示（标注“对照模拟”）
+        rows.push({ scoutId: rep.scoutId, scoutName: rep.scoutName, track: 'BASELINE', pos: p });
+      }
+    }
+    return rows.sort((a, b) => {
+      if (a.scoutId === activeScout.id && b.scoutId !== activeScout.id) return -1;
+      if (b.scoutId === activeScout.id && a.scoutId !== activeScout.id) return 1;
+      return (b.pos?.openedAt || 0) - (a.pos?.openedAt || 0);
+    });
+  }, [simEngineReport, activeScout.id]);
+
+  const traderAttributionRows = React.useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        scoutId: string;
+        traderId: string;
+        traderNickname: string;
+        exchange: string;
+        openCount: number;
+        unrealizedPnlUsdt: number;
+        realizedPnlUsdt: number;
+      }
+    >();
+    const ensureRow = (
+      scoutId: string,
+      traderId?: string,
+      traderNickname?: string,
+      exchange?: string
+    ) => {
+      const parentId = parseScoutTargetKey(scoutId).parentScoutId || scoutId;
+      const cleanTrader = String(traderId || 'DEFAULT').trim() || 'DEFAULT';
+      const key = `${parentId}::${cleanTrader}`;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          scoutId: parentId,
+          traderId: cleanTrader,
+          traderNickname: String(traderNickname || '').trim() || cleanTrader,
+          exchange: String(exchange || '').trim() || 'BINANCE',
+          openCount: 0,
+          unrealizedPnlUsdt: 0,
+          realizedPnlUsdt: 0,
+        };
+        map.set(key, entry);
+      } else if (traderNickname && entry.traderNickname === entry.traderId) {
+        entry.traderNickname = traderNickname;
+      }
+      return entry;
+    };
+
+    for (const row of simOpenPositionsList) {
+      if (row.track !== 'PROTECTED') continue;
+      const entry = ensureRow(
+        row.scoutId,
+        row.pos.traderId,
+        row.pos.traderNickname,
+        row.pos.exchange
+      );
+      entry.openCount += 1;
+      entry.unrealizedPnlUsdt += Number(row.pos.unrealizedPnlUsdt || 0);
+    }
+    for (const slot of activeLiveSlots) {
+      const entry = ensureRow(
+        slot.parentScoutId || slot.scoutId,
+        slot.traderId,
+        slot.traderNickname || slot.boundTraderNickname,
+        slot.exchange
+      );
+      entry.openCount += 1;
+      const estUsd = (Number(slot.notionalUsdt || 0) * Number(slot.unrealizedPnlPct || 0)) / 100;
+      entry.unrealizedPnlUsdt += Number.isFinite(estUsd) ? estUsd : 0;
+    }
+    for (const slot of activeVirtualSlots) {
+      const entry = ensureRow(
+        slot.scoutId,
+        slot.traderId,
+        slot.traderNickname,
+        slot.exchange || slot.targetExchange
+      );
+      const curPrice = getMarkPrice?.(slot.symbol) || slot.entryPrice;
+      const pnlUsd =
+        slot.entryPrice > 0
+          ? slot.positionSide === 'LONG'
+            ? (curPrice - slot.entryPrice) * slot.exactQty
+            : (slot.entryPrice - curPrice) * slot.exactQty
+          : 0;
+      entry.openCount += 1;
+      entry.unrealizedPnlUsdt += pnlUsd;
+    }
+    for (const t of sandboxReport.trades) {
+      if (t.track !== 'PROTECTED') continue;
+      const entry = ensureRow(t.scoutId, t.traderId, t.traderNickname);
+      entry.realizedPnlUsdt += Number(t.realizedPnlUsdt || 0);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => Number(b.scoutId === activeScout.id) - Number(a.scoutId === activeScout.id)
+    );
+  }, [
+    simOpenPositionsList,
+    activeLiveSlots,
+    activeVirtualSlots,
+    sandboxReport.trades,
+    getMarkPrice,
+    activeScout.id,
+  ]);
+
+  const activeScoutFollowTargets = normalizeFollowTargets(
+    {
+      ...activeScout,
+      followTargets:
+        Array.isArray(activeScout.followTargets) && activeScout.followTargets.length > 0
+          ? activeScout.followTargets
+          : activeExtra.followTargets,
+    },
+    activeExtra.boundTrader
+  );
 
   const estimatedProfitShareUsdt =
     myLeadProfile &&
@@ -274,6 +454,11 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                 key={scout.id}
                 type="button"
                 onClick={() => onSelectScoutId(scout.id)}
+                title={
+                  leadTraderName
+                    ? `${formatScoutDisplayLabel(scout)} · ${leadTraderName}`
+                    : formatScoutDisplayLabel(scout)
+                }
                 className={`px-2.5 py-1 rounded-lg border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
                   isSelected
                     ? 'bg-indigo-600/25 border-indigo-400 text-white'
@@ -285,7 +470,14 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                     scout.enabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
                   }`}
                 />
-                <span>{scout.name}</span>
+                {scout.remark ? (
+                  <span className="inline-flex items-center gap-1">
+                    <span className="text-amber-300">{scout.remark}</span>
+                    <span className="text-[10px] text-slate-400">{scout.name}</span>
+                  </span>
+                ) : (
+                  <span>{scout.name}</span>
+                )}
                 {leadTraderName && (
                   <span className="text-[10px] text-cyan-300/80 font-normal">
                     ({leadTraderName})
@@ -317,7 +509,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <TrendingUp size={17} className="text-emerald-400" />
             <h2 className="text-sm sm:text-base font-black text-white">
-              双轨 A/B 战报对比（{activeScout.name}）
+              双轨 A/B 战报对比（{formatScoutDisplayLabel(activeScout)}）
             </h2>
             <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-cyan-300 text-[11px] font-bold">
               带单员：{resolvedBoundLeadName || '未绑定'}
@@ -544,7 +736,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
               }`}
             >
               <ListOrdered size={13} /> 模拟/实盘持仓与成交明细 (
-              {activeVirtualSlots.length + activeLiveSlots.length})
+              {activeVirtualSlots.length + activeLiveSlots.length + simOpenPositionsList.length})
             </button>
 
             <button
@@ -606,7 +798,11 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                         const rowExtra =
                           row.scoutId === activeScout.id ? activeExtra : proExtrasMap[row.scoutId];
                         const resolvedLocal = getBoundLeadTraderDisplay(localScout, rowExtra);
-                        const displayScoutName = localScout?.name || row.scoutName;
+                        const resolvedDisplay = resolveScoutDisplayById(
+                          storeState.scouts,
+                          row.scoutId,
+                          row.scoutName
+                        );
                         const displayTraderName =
                           resolvedLocal.leadTraderName || row.boundTraderNickname || '';
                         return (
@@ -621,7 +817,18 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                           >
                             <td className="py-2.5 px-2 font-black text-amber-400">#{row.rank}</td>
                             <td className="py-2.5 px-2 font-sans">
-                              <div className="font-bold text-white">{displayScoutName}</div>
+                              <div className="flex items-center gap-1.5 flex-wrap font-bold">
+                                {resolvedDisplay.remark ? (
+                                  <>
+                                    <span className="text-amber-300">{resolvedDisplay.remark}</span>
+                                    <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] text-slate-300">
+                                      {resolvedDisplay.name}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-white">{resolvedDisplay.name}</span>
+                                )}
+                              </div>
                               <div className="text-[10px] text-slate-400">
                                 {row.exchange} · 带单员：{displayTraderName || '未绑定'}
                               </div>
@@ -680,6 +887,91 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
           {/* ---------------- 子页签 2：模拟/实盘持仓与成交明细 ---------------- */}
           {effectiveSubTab === 'POSITIONS_TRADES' && (
             <div className="space-y-5">
+              {monitorSyncError && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-rose-950/45 border border-rose-500/45 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>❌ 后台监控同步异常：{monitorSyncError}</span>
+                  {onRetrySync && (
+                    <button
+                      type="button"
+                      onClick={onRetrySync}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600/30 hover:bg-rose-600/50 text-rose-100 font-bold cursor-pointer"
+                    >
+                      立即重试同步
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {primaryMonitorTask &&
+                primaryMonitorTask.filterStats.historicalIgnored > 0 &&
+                sandboxReport.trades.length === 0 &&
+                simOpenPositionsList.filter((x) => x.scoutId === activeScout.id).length === 0 && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-[11.5px] text-amber-200 leading-relaxed">
+                    ⏳ <strong>冷启动基线提示：</strong>
+                    「{formatScoutDisplayLabel(activeScout)}」启动时检测到信号源已有{' '}
+                    <strong className="font-mono text-amber-300">
+                      {primaryMonitorTask.filterStats.historicalIgnored}
+                    </strong>{' '}
+                    个存量持仓，因当前策略为「忽略历史老仓 (IGNORE_OLD)」而未追高补开，仅会在带单员后续<strong>新开仓或加仓</strong>时触发跟单记录。若需对现有持仓立即跟单，可在 ② 筛选与编排「主控策略」切换为「市价补齐」后重新同步。
+                  </div>
+                )}
+
+              {/* 多带单员归属盈亏汇总条（展示每个带单员独立开平仓归属明细） */}
+              {(traderAttributionRows.length > 0 || activeScoutFollowTargets.length > 1) && (
+                <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black text-indigo-300 text-[11.5px]">
+                      🧩 多带单子仓位归属汇总（按侦察兵 + 带单员独立隔离统计）
+                    </span>
+                    <span className="text-[10.5px] text-slate-400">
+                      {activeScout.sameSymbolMultiTraderMode === 'FIRST_ONLY'
+                        ? '同币种策略：仅开首位带单员'
+                        : '同币种策略：每个带单员独立全开（各自独立开平仓）'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {traderAttributionRows.map((row) => {
+                      const scoutLabel = resolveScoutDisplayById(storeState.scouts, row.scoutId).label;
+                      const netUsd = row.unrealizedPnlUsdt + row.realizedPnlUsdt;
+                      return (
+                        <div
+                          key={row.key}
+                          className="px-2.5 py-2 rounded-lg bg-slate-950/85 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-white truncate">
+                              {row.traderNickname}
+                              <span className="text-[10px] font-mono text-slate-500 ml-1">
+                                ({row.traderId.slice(0, 10)})
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {scoutLabel} · {row.exchange} · 在途 {row.openCount} 笔
+                            </div>
+                          </div>
+                          <div className="text-right font-mono shrink-0">
+                            <div
+                              className={`font-black ${
+                                netUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {netUsd >= 0 ? '+' : ''}
+                              {netUsd.toFixed(2)}U
+                            </div>
+                            <div className="text-[9.5px] text-slate-500">
+                              浮 {row.unrealizedPnlUsdt >= 0 ? '+' : ''}
+                              {row.unrealizedPnlUsdt.toFixed(1)} · 已结{' '}
+                              {row.realizedPnlUsdt >= 0 ? '+' : ''}
+                              {row.realizedPnlUsdt.toFixed(1)}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* A. 独立虚拟跟单持仓槽位（含一键独立平仓） */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -688,11 +980,13 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                     <ScoutTermTooltip text="严格遵循独立隔离与原始价差计算铁律，支持单笔独立平仓而不影响其他槽位" />
                   </h3>
                   <span className="text-[11px] font-mono text-slate-400">
-                    虚拟活跃 {activeVirtualSlots.length} · 实盘桥接 {activeLiveSlots.length}
+                    模拟持仓 {simOpenPositionsList.length} · 虚拟映射 {activeVirtualSlots.length} · 实盘桥接 {activeLiveSlots.length}
                   </span>
                 </div>
 
-                {activeVirtualSlots.length === 0 && activeLiveSlots.length === 0 ? (
+                {activeVirtualSlots.length === 0 &&
+                activeLiveSlots.length === 0 &&
+                simOpenPositionsList.length === 0 ? (
                   <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-slate-500">
                     当前暂无活跃虚拟或实盘跟单持仓槽位
                   </div>
@@ -702,7 +996,9 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                       <thead>
                         <tr className="text-[11px] text-slate-500 bg-slate-900/80 border-b border-slate-800">
                           <th className="py-2 px-2.5">轨道 / 侦察兵</th>
+                          <th className="py-2 px-2.5">归属带单员 / 隔离批次</th>
                           <th className="py-2 px-2.5">币种 / 方向</th>
+                          <th className="py-2 px-2.5">开仓时间</th>
                           <th className="py-2 px-2.5">开仓均价</th>
                           <th className="py-2 px-2.5">数量 / 价值</th>
                           <th className="py-2 px-2.5">实时浮盈亏 (不乘杠杆)</th>
@@ -711,19 +1007,131 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
-                        {activeLiveSlots.map((slot) => (
+                        {simOpenPositionsList.map(({ scoutId: sId, scoutName: sName, track, pos }) => {
+                          const simDisplay = resolveScoutDisplayById(
+                            storeState.scouts,
+                            sId,
+                            sName
+                          );
+                          const pnlPct = Number(pos.unrealizedPnlPct || 0);
+                          const pnlUsdt = Number(pos.unrealizedPnlUsdt || 0);
+                          return (
+                            <tr
+                              key={`sim-${sId}-${track}-${pos.posId || pos.symbol}`}
+                              className={
+                                sId === activeScout.id
+                                  ? 'bg-cyan-950/20 hover:bg-cyan-950/30'
+                                  : 'hover:bg-slate-800/35'
+                              }
+                            >
+                              <td className="py-2 px-2.5 font-sans">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold mr-1.5 ${
+                                    track === 'PROTECTED'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-slate-700 text-slate-200'
+                                  }`}
+                                >
+                                  {track === 'PROTECTED' ? '护航模拟' : '对照模拟'}
+                                </span>
+                                {simDisplay.remark ? (
+                                  <span className="inline-flex items-center gap-1.5 font-bold">
+                                    <span className="text-amber-300">{simDisplay.remark}</span>
+                                    <span className="text-[10px] text-slate-400">
+                                      {simDisplay.name}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="font-bold text-white">{simDisplay.name}</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-2.5 font-sans">
+                                <div className="font-bold text-cyan-200 truncate max-w-[150px]">
+                                  {pos.traderNickname || pos.traderId || resolvedBoundLeadName || '--'}
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={pos.isolationKey || pos.lotId}>
+                                  {pos.lotId || pos.posId}
+                                </div>
+                              </td>
+                              <td className="py-2 px-2.5 font-bold text-white">
+                                {pos.symbol}{' '}
+                                <span
+                                  className={
+                                    pos.positionSide === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                                  }
+                                >
+                                  {pos.positionSide}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap">
+                                {pos.openedAt ? new Date(pos.openedAt).toLocaleTimeString() : '--'}
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-300">
+                                {pos.avgEntryPrice} / {pos.currentMarkPrice}
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-300">
+                                {Number(pos.qty || 0).toFixed(4)} ({Number(pos.notionalUsdt || 0).toFixed(1)}U)
+                              </td>
+                              <td
+                                className={`py-2 px-2.5 font-bold ${
+                                  pnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {pnlPct >= 0 ? '+' : ''}
+                                {pnlPct.toFixed(2)}% ({pnlUsdt >= 0 ? '+' : ''}
+                                {pnlUsdt.toFixed(2)}U)
+                              </td>
+                              <td className="py-2 px-2.5 font-sans">
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px] font-bold">
+                                  {pos.rescueTakeover ? '🛡️ 防爆护盘中' : '🟢 信号跟随中'}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-sans text-slate-400">
+                                沙盒托管
+                              </td>
+                            </tr>
+                          );
+                        })}
+
+                        {activeLiveSlots.map((slot) => {
+                          const slotDisplay = resolveScoutDisplayById(
+                            storeState.scouts,
+                            slot.parentScoutId || slot.scoutId,
+                            slot.scoutName
+                          );
+                          return (
                           <tr key={`live-${slot.slotId}`} className="bg-rose-950/15 hover:bg-rose-950/25">
                             <td className="py-2 px-2.5 font-sans">
                               <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold mr-1.5">
                                 实盘
                               </span>
-                              <span className="font-bold text-white">{slot.scoutName}</span>
+                              {slotDisplay.remark ? (
+                                <span className="inline-flex items-center gap-1.5 font-bold">
+                                  <span className="text-amber-300">{slotDisplay.remark}</span>
+                                  <span className="text-[10px] text-slate-400">
+                                    {slotDisplay.name}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="font-bold text-white">{slotDisplay.name}</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 font-sans">
+                              <div className="font-bold text-cyan-200 truncate max-w-[150px]">
+                                {slot.traderNickname || slot.boundTraderNickname || slot.traderId || '--'}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={slot.isolationKey || slot.tagId}>
+                                {slot.lotId || slot.tagId || slot.slotId}
+                              </div>
                             </td>
                             <td className="py-2 px-2.5 font-bold text-white">
                               {slot.symbol}{' '}
                               <span className={slot.positionSide === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
                                 {slot.positionSide}
                               </span>
+                            </td>
+                            <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap">
+                              {slot.openedAt ? new Date(slot.openedAt).toLocaleTimeString() : '--'}
                             </td>
                             <td className="py-2 px-2.5 text-slate-300">
                               {slot.entryPrice} / {slot.currentMarkPrice}
@@ -748,9 +1156,16 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                               实盘引擎托管
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
 
                         {activeVirtualSlots.map((slot) => {
+                          const slotDisplay = resolveScoutDisplayById(
+                            storeState.scouts,
+                            slot.scoutId,
+                            slot.scoutName,
+                            slot.scoutRemark
+                          );
                           const currentPrice = getMarkPrice?.(slot.symbol) || slot.entryPrice;
                           const rawPricePnlPct =
                             slot.entryPrice > 0
@@ -770,13 +1185,33 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                                 <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px] font-bold mr-1.5">
                                   映射
                                 </span>
-                                <span className="font-bold text-white">{slot.scoutName}</span>
+                                {slotDisplay.remark ? (
+                                  <span className="inline-flex items-center gap-1.5 font-bold">
+                                    <span className="text-amber-300">{slotDisplay.remark}</span>
+                                    <span className="text-[10px] text-slate-400">
+                                      {slotDisplay.name}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="font-bold text-white">{slotDisplay.name}</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-2.5 font-sans">
+                                <div className="font-bold text-cyan-200 truncate max-w-[150px]">
+                                  {slot.traderNickname || slot.traderId || '--'}
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={slot.isolationKey || slot.lotId}>
+                                  {slot.lotId || slot.slotId}
+                                </div>
                               </td>
                               <td className="py-2 px-2.5 font-bold text-white">
                                 {slot.symbol}{' '}
                                 <span className={slot.positionSide === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
                                   {slot.positionSide}
                                 </span>
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap">
+                                {slot.openedAt ? new Date(slot.openedAt).toLocaleTimeString() : '--'}
                               </td>
                               <td className="py-2 px-2.5 text-slate-300">{slot.entryPrice}</td>
                               <td className="py-2 px-2.5 text-slate-300">
@@ -822,20 +1257,33 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                 )}
               </div>
 
-              {/* B. 信号源当前探测持仓快照 */}
-              {sourceDetectedPositions.length > 0 && (
-                <div className="space-y-2">
+              {/* B. 信号源当前探测持仓快照（含未命中原因显性诊断） */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-bold text-slate-300">
-                    「{activeScout.name}」信号源实时持仓快照 ({sourceDetectedPositions.length})
+                    「{formatScoutDisplayLabel(activeScout)}」信号源实时持仓快照 ({sourceDetectedPositions.length})
                   </div>
+                  {primaryMonitorTask?.lastSuccessAt && (
+                    <span className="text-[10.5px] font-mono text-slate-400">
+                      最近探测：{new Date(primaryMonitorTask.lastSuccessAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+
+                {sourceDetectedPositions.length > 0 ? (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {sourceDetectedPositions.map((pos) => (
+                    {sourceDetectedPositions.map((pos, idx) => (
                       <div
-                        key={`${pos.symbol}_${pos.positionSide}`}
+                        key={`${pos.symbol}_${pos.positionSide}_${(pos as { traderLabel?: string }).traderLabel || idx}`}
                         className="px-3 py-2 rounded-lg bg-slate-900/80 border border-slate-800 flex items-center justify-between gap-2 font-mono text-[11px]"
                       >
-                        <div>
-                          <span className="font-bold text-white">{pos.symbol}</span>{' '}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {(pos as { traderLabel?: string }).traderLabel && (
+                            <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 text-[10px] font-sans font-bold">
+                              {(pos as { traderLabel?: string }).traderLabel}
+                            </span>
+                          )}
+                          <span className="font-bold text-white">{pos.symbol}</span>
                           <span
                             className={
                               pos.positionSide === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
@@ -843,6 +1291,11 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                           >
                             {pos.positionSide}
                           </span>
+                          {pos.source && (
+                            <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[9.5px] font-sans text-cyan-300">
+                              {pos.source}
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-3">
                           <span className="text-slate-400">入场 {pos.entryPrice}</span>
@@ -858,13 +1311,36 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : activeMonitorTask?.lastError || activeMonitorTask?.channelErrorDetail ? (
+                  <div
+                    className={`p-3 rounded-xl border text-[11.5px] leading-relaxed ${
+                      activeMonitorTask?.lastError
+                        ? 'bg-rose-950/35 border-rose-500/35 text-rose-200'
+                        : 'bg-amber-950/35 border-amber-500/35 text-amber-200'
+                    }`}
+                  >
+                    {activeMonitorTask?.lastError ? '❌ 拉取异常：' : '⚠️ 探测诊断：'}
+                    {activeMonitorTask.lastError || activeMonitorTask.channelErrorDetail}
+                  </div>
+                ) : !activeScout.enabled ? (
+                  <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-slate-400 text-[11.5px]">
+                    「{formatScoutDisplayLabel(activeScout)}」尚未启动；请点击 ② 区「模拟跟单 / 实盘跟单」或右下角「启动」开始探测。
+                  </div>
+                ) : !activeMonitorTask ? (
+                  <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-amber-300 text-[11.5px]">
+                    后台采集任务尚未就绪（可能后端重启后未同步），请点击上方「立即重试同步」或重新启动该侦察兵。
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-slate-400 text-[11.5px]">
+                    信号源当前探测返回 0 个活跃持仓
+                  </div>
+                )}
+              </div>
 
               {/* C. 模拟成交流水明细 */}
               <div className="space-y-2">
                 <div className="font-bold text-slate-300">
-                  「{activeScout.name}」模拟成交明细 ({sandboxReport.trades.length})
+                  「{formatScoutDisplayLabel(activeScout)}」模拟成交明细 ({sandboxReport.trades.length})
                 </div>
                 {sandboxReport.trades.length === 0 ? (
                   <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-slate-500">
@@ -877,6 +1353,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                         <tr className="text-[11px] text-slate-500 bg-slate-900/80 border-b border-slate-800">
                           <th className="py-1.5 px-2">时间</th>
                           <th className="py-1.5 px-2">轨道</th>
+                          <th className="py-1.5 px-2">归属带单员 / 批次</th>
                           <th className="py-1.5 px-2">币种 / 方向</th>
                           <th className="py-1.5 px-2">动作</th>
                           <th className="py-1.5 px-2">含滑点成交价</th>
@@ -902,6 +1379,16 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                               >
                                 {t.track === 'PROTECTED' ? '护航组' : '对照组'}
                               </span>
+                            </td>
+                            <td className="py-1.5 px-2 font-sans">
+                              <div className="font-bold text-cyan-200 truncate max-w-[130px]">
+                                {t.traderNickname || t.traderId || '--'}
+                              </div>
+                              {t.lotId && (
+                                <div className="text-[9.5px] font-mono text-slate-500 truncate max-w-[140px]">
+                                  {t.lotId}
+                                </div>
+                              )}
                             </td>
                             <td className="py-1.5 px-2 font-bold text-white">
                               {t.symbol}{' '}
@@ -941,9 +1428,16 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
           {/* ---------------- 子页签 3：信号监听与过滤日志 ---------------- */}
           {effectiveSubTab === 'PIPELINE' && (
             <div className="space-y-4">
+              <DualExchangeWsDiagnosticsBar
+                title="双所全覆盖 WebSocket 实时推流诊断面板（主账号 + 跟单号）"
+                defaultExpanded={true}
+                showEventsFeed={true}
+                focusScoutId={activeScout.id}
+                onRetryBackendSync={onRetrySync}
+              />
               {!activeMonitorTask ? (
                 <div className="py-4 text-center text-slate-500">
-                  「{activeScout.name}」尚未启动后台监听；请前往 ③ 策略与执行区启动监听以实时采集过滤指标。
+                  「{formatScoutDisplayLabel(activeScout)}」尚未启动后台监听；请前往 ③ 策略与执行区启动监听以实时采集过滤指标。
                 </div>
               ) : (
                 <>
@@ -1023,12 +1517,20 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   {storeState.logs.length === 0 ? (
                     <div className="text-slate-500">暂无审计日志...</div>
                   ) : (
-                    storeState.logs.slice(0, 50).map((log) => (
+                    storeState.logs.slice(0, 50).map((log) => {
+                      const resolvedLog = resolveScoutDisplayById(
+                        storeState.scouts,
+                        log.scoutId,
+                        log.scoutName,
+                        log.scoutRemark,
+                        true
+                      );
+                      return (
                       <div key={log.id} className="flex items-start gap-2 text-slate-300">
                         <span className="text-slate-500 shrink-0">
                           [{new Date(log.timestamp).toLocaleTimeString()}]
                         </span>
-                        <span className="text-cyan-400 shrink-0">[{log.scoutName}]</span>
+                        <span className="text-cyan-400 shrink-0">[{resolvedLog.label}]</span>
                         <span className="font-bold shrink-0">[{log.symbol}]</span>
                         <span
                           className={
@@ -1044,7 +1546,8 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                           {log.action}：{log.detail}
                         </span>
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -1172,26 +1675,36 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   </div>
 
                   {/* 主账户同步状态 & 带单实时持仓 */}
-                  <div className="p-3.5 rounded-xl bg-slate-900/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          mainAcctSyncInfo.ok === true
-                            ? 'bg-emerald-400'
-                            : mainAcctSyncInfo.ok === false
-                              ? 'bg-rose-400'
-                              : 'bg-amber-400'
-                        }`}
-                      />
-                      <span className="font-bold text-white">带单实盘持仓同步状态：</span>
-                      <span className="text-slate-300">
-                        {mainAcctSyncInfo.note || '正在读取...'}
-                      </span>
+                  <div className="p-3.5 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            mainAcctSyncInfo.ok === true
+                              ? 'bg-emerald-400'
+                              : mainAcctSyncInfo.ok === false
+                                ? 'bg-rose-400'
+                                : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="font-bold text-white shrink-0">带单实盘持仓同步状态：</span>
+                        <span className="text-slate-300 break-words">
+                          {mainAcctSyncInfo.note || '正在读取...'}
+                        </span>
+                      </div>
+                      {typeof mainAcctSyncInfo.availableUsdt === 'number' && (
+                        <span className="font-mono font-bold text-emerald-300 shrink-0">
+                          主账户可用：{mainAcctSyncInfo.availableUsdt.toFixed(2)} USDT
+                        </span>
+                      )}
                     </div>
-                    {typeof mainAcctSyncInfo.availableUsdt === 'number' && (
-                      <span className="font-mono font-bold text-emerald-300">
-                        主账户可用：{mainAcctSyncInfo.availableUsdt.toFixed(2)} USDT
-                      </span>
+                    {mainAcctSyncInfo.ok === false && (
+                      <OkxWhitelistIpAlert
+                        variant="compact"
+                        errorText={mainAcctSyncInfo.note}
+                        okxSeenIp={mainAcctSyncInfo.okxSeenIp}
+                        expectedEgressIp={mainAcctSyncInfo.expectedEgressIp}
+                      />
                     )}
                   </div>
 

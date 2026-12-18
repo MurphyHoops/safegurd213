@@ -20,6 +20,7 @@ import { copySignalStore } from '../../src/copySignal/copySignalStore';
 import {
   CopySignalPersistedState,
   ExitStrategyMode,
+  formatScoutDisplayLabel,
   ScoutAccountConfig,
 } from '../../src/copySignal/copySignalTypes';
 import {
@@ -28,19 +29,26 @@ import {
   DirectionFilter,
   getBoundLeadTraderDisplay,
   HiddenApiChannelStatusCard,
+  LiveBridgeStateData,
   MonitorSnapshotData,
   MonitorTaskStatusData,
   resolveHiddenApiChannelDisplay,
   ScoutProExtraConfig,
+  SimEngineReportData,
 } from '../ScoutConfigPanel';
 import { ScoutLicenseStatusData, ScoutTier } from '../TierAndActivationModal';
 import { ReadOnlyApiPoolAccount } from './scoutInfraStorage';
 import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
+import { DualExchangeWsDiagnosticsBar } from './DualExchangeWsDiagnosticsBar';
+import { ScoutRealtimePanoramaPanel } from './ScoutRealtimePanoramaPanel';
+import { OkxWhitelistIpAlert } from './OkxWhitelistIpAlert';
 
 export interface ScoutVerifyState {
   testing: boolean;
   ok?: boolean;
   text?: string;
+  okxSeenIp?: string | null;
+  expectedEgressIp?: string | null;
 }
 
 export interface ScoutExecutionZoneProps {
@@ -77,6 +85,11 @@ export interface ScoutExecutionZoneProps {
   onGoToSelectionZone: () => void;
   activeLiveSlotsCount?: number;
   onEmergencyCloseAllLive?: () => Promise<void> | void;
+  liveBridgeState?: LiveBridgeStateData | null;
+  simEngineReport?: SimEngineReportData | null;
+  getMarkPrice?: (symbol: string) => number | undefined;
+  onShowToast?: (type: 'success' | 'warn' | 'error', text: string) => void;
+  onRetrySync?: () => void;
 }
 
 export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
@@ -113,6 +126,11 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
   onGoToSelectionZone,
   activeLiveSlotsCount = 0,
   onEmergencyCloseAllLive,
+  liveBridgeState = null,
+  simEngineReport = null,
+  getMarkPrice,
+  onShowToast,
+  onRetrySync,
 }) => {
   const [inlineApiOpen, setInlineApiOpen] = useState(false);
   const [confirmEmergencyClose, setConfirmEmergencyClose] = useState(false);
@@ -177,7 +195,11 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                   key={scout.id}
                   type="button"
                   onClick={() => onSelectScoutId(scout.id)}
-                  title={leadTraderName ? `${scout.name} · ${leadTraderName}` : scout.name}
+                  title={
+                    leadTraderName
+                      ? `${formatScoutDisplayLabel(scout)} · ${leadTraderName}`
+                      : formatScoutDisplayLabel(scout)
+                  }
                   className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
                     isSelected
                       ? 'bg-indigo-600/25 border-indigo-400 text-white shadow'
@@ -189,7 +211,14 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                       scout.enabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
                     }`}
                   />
-                  <span>{scout.name}</span>
+                  {scout.remark ? (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-amber-300">{scout.remark}</span>
+                      <span className="text-[10px] text-slate-400">{scout.name}</span>
+                    </span>
+                  ) : (
+                    <span>{scout.name}</span>
+                  )}
                   <span
                     className={`text-[10px] px-1.5 py-0.2 rounded ${
                       isLive ? 'bg-rose-500/20 text-rose-300' : 'bg-cyan-500/15 text-cyan-300'
@@ -267,8 +296,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
         {/* 当前槽位摘要条 */}
         <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 font-black">
-              {activeScout.name}
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 font-black">
+              {activeScout.remark ? (
+                <>
+                  <span className="text-amber-300">{activeScout.remark}</span>
+                  <span className="text-[10px] font-bold text-slate-300">{activeScout.name}</span>
+                </>
+              ) : (
+                <span>{activeScout.name}</span>
+              )}
             </span>
             <span className="text-slate-300">
               绑定带单员：
@@ -433,7 +469,7 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                     </span>
                   ) : (
                     <span className="text-amber-300 font-semibold">
-                      ⚠️ 「{activeScout.name}」尚未在 ① 区保存只读 API 密钥，请前往 ① 区补全或点击右侧微调
+                      ⚠️ 「{formatScoutDisplayLabel(activeScout)}」尚未在 ① 区保存只读 API 密钥，请前往 ① 区补全或点击右侧微调
                     </span>
                   )}
                 </div>
@@ -516,6 +552,27 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
             </div>
           </div>
         )}
+
+        <DualExchangeWsDiagnosticsBar
+          title="全覆盖实时推送矩阵（主账号 + 全部跟单号 · 币安 / 欧易）"
+          defaultExpanded={false}
+          showEventsFeed={true}
+          focusScoutId={activeScout.id}
+          onRetryBackendSync={onRetrySync}
+        />
+
+        <ScoutRealtimePanoramaPanel
+          scouts={storeState.scouts}
+          proExtrasMap={proExtrasMap}
+          storeState={storeState}
+          monitorSnapshot={monitorSnapshot}
+          liveBridgeState={liveBridgeState}
+          simEngineReport={simEngineReport}
+          getMarkPrice={getMarkPrice}
+          onShowToast={onShowToast}
+          onRetrySync={onRetrySync}
+          onGoToInfraZone={onGoToInfraZone}
+        />
       </section>
 
       {/* =================================================================== */}
@@ -986,25 +1043,35 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
       {/* =================================================================== */}
       <section className="rounded-2xl bg-slate-950/90 border border-slate-800 p-4 space-y-3">
         {verifyState?.text && (
-          <div
-            className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center gap-2 ${
-              verifyState.ok
-                ? 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300'
-                : 'bg-rose-950/45 border-rose-500/40 text-rose-300'
-            }`}
-          >
-            {verifyState.ok ? (
-              <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
-            ) : (
-              <ShieldAlert size={15} className="text-rose-400 shrink-0" />
+          <div className="space-y-1.5">
+            <div
+              className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                verifyState.ok
+                  ? 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300'
+                  : 'bg-rose-950/45 border-rose-500/40 text-rose-300'
+              }`}
+            >
+              {verifyState.ok ? (
+                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+              ) : (
+                <ShieldAlert size={15} className="text-rose-400 shrink-0" />
+              )}
+              <span>{verifyState.text}</span>
+            </div>
+            {!verifyState.ok && (
+              <OkxWhitelistIpAlert
+                errorText={verifyState.text}
+                okxSeenIp={verifyState.okxSeenIp}
+                expectedEgressIp={verifyState.expectedEgressIp}
+                onCopied={(ip) => onShowToast?.('success', `已复制 IP：${ip}`)}
+              />
             )}
-            <span>{verifyState.text}</span>
           </div>
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-slate-400">
-            建议先点击「验证连接」确认带单员信号通道畅通，再点右侧启动「{activeScout.name}」。
+            建议先点击「验证连接」确认带单员信号通道畅通，再点右侧启动「{formatScoutDisplayLabel(activeScout)}」。
           </div>
 
           <div className="flex items-center gap-2.5">

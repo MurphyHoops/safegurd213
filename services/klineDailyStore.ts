@@ -64,6 +64,7 @@ class KlineDailyStore {
     private shortlistSaveTimer: any = null;
     private pendingTickerSaves: CachedTickerEntry[] = [];
     private pendingShortlistSaves: CachedShortlistTfEntry[] = [];
+    private dbUnavailable = false;
 
     constructor() {
         if (typeof window !== 'undefined') {
@@ -80,12 +81,18 @@ class KlineDailyStore {
 
     private async initDB(): Promise<void> {
         if (this.initPromise) return this.initPromise;
-        if (typeof window === 'undefined' || !window.indexedDB) return;
+        if (typeof window === 'undefined' || !window.indexedDB) {
+            this.dbUnavailable = true;
+            return;
+        }
 
         this.initPromise = new Promise((resolve) => {
             try {
                 const request = indexedDB.open(DB_NAME, DB_VERSION);
                 request.onerror = () => {
+                    this.dbUnavailable = true;
+                    this.pendingTickerSaves = [];
+                    this.pendingShortlistSaves = [];
                     console.warn('[KlineDailyStore] IndexedDB open error, fallback to memory cache');
                     resolve();
                 };
@@ -106,6 +113,9 @@ class KlineDailyStore {
                     }
                 };
             } catch (err) {
+                this.dbUnavailable = true;
+                this.pendingTickerSaves = [];
+                this.pendingShortlistSaves = [];
                 console.warn('[KlineDailyStore] Failed to initialize IndexedDB:', err);
                 resolve();
             }
@@ -241,6 +251,17 @@ class KlineDailyStore {
                 if (klineMultiTfStore.isProtectedKey(entry.symbol, entry.tf)) continue;
                 if (now - entry.timestamp > maxAgeMs || this.shortlistTfMemoryMap.size > maxShortlistEntries) {
                     this.shortlistTfMemoryMap.delete(key);
+                }
+            }
+        }
+
+        // 定期淘汰超过 6 小时未更新的过期 Ticker 键值（避免下架或异名币种无限增长）
+        const tickerTtlMs = aggressive ? 30 * 60 * 1000 : 6 * 60 * 60 * 1000;
+        if (aggressive || now - this.lastTickerPurgeTime > 5 * 60 * 1000) {
+            this.lastTickerPurgeTime = now;
+            for (const [key, entry] of this.tickerMemoryMap.entries()) {
+                if (now - (entry.timestamp || 0) > tickerTtlMs) {
+                    this.tickerMemoryMap.delete(key);
                 }
             }
         }
@@ -402,12 +423,24 @@ class KlineDailyStore {
 
             this.tickerMemoryMap.set(t.symbol, entry);
             this.tickerMemoryMap.set(norm, entry);
-            this.pendingTickerSaves.push(entry);
+            if (!this.dbUnavailable) {
+                this.pendingTickerSaves.push(entry);
+            }
             rawList.push(entry);
         });
 
         if (this.pendingTickerSaves.length > 1000) {
             this.pendingTickerSaves = this.pendingTickerSaves.slice(-1000);
+        }
+
+        if (now - this.lastTickerPurgeTime > 5 * 60 * 1000) {
+            this.lastTickerPurgeTime = now;
+            const tickerTtlMs = 6 * 60 * 60 * 1000;
+            for (const [k, v] of this.tickerMemoryMap.entries()) {
+                if (now - (v.timestamp || 0) > tickerTtlMs) {
+                    this.tickerMemoryMap.delete(k);
+                }
+            }
         }
 
         // 🏛️ [全量市场币种持久保留]: 保留所有有效的 USDT 交易对行情缓存，绝不因 1 分钟未推送而蒸发清空！
@@ -481,9 +514,14 @@ class KlineDailyStore {
         };
 
         this.shortlistTfMemoryMap.set(key, entry);
-        this.pendingShortlistSaves.push(entry);
-        if (this.pendingShortlistSaves.length > 500) {
-            this.pendingShortlistSaves = this.pendingShortlistSaves.slice(-500);
+        if (this.shortlistTfMemoryMap.size > 240) {
+            this.purgeStaleMemoryCache();
+        }
+        if (!this.dbUnavailable) {
+            this.pendingShortlistSaves.push(entry);
+            if (this.pendingShortlistSaves.length > 500) {
+                this.pendingShortlistSaves = this.pendingShortlistSaves.slice(-500);
+            }
         }
 
         // 防抖异步持久化到 IndexedDB
@@ -830,6 +868,23 @@ class KlineDailyStore {
                 }
             } catch (_) {}
         }, 60000); // 每分钟检查一次
+    }
+
+    public destroy(): void {
+        if (this.dailyScheduleTimer) {
+            clearInterval(this.dailyScheduleTimer);
+            this.dailyScheduleTimer = null;
+        }
+        if (this.tickerSaveTimer) {
+            clearTimeout(this.tickerSaveTimer);
+            this.tickerSaveTimer = null;
+        }
+        if (this.shortlistSaveTimer) {
+            clearTimeout(this.shortlistSaveTimer);
+            this.shortlistSaveTimer = null;
+        }
+        this.pendingTickerSaves = [];
+        this.pendingShortlistSaves = [];
     }
 }
 

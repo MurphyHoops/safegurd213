@@ -25,6 +25,13 @@ import {
   ScoutSourceExchange,
   scoutSignalMonitor,
 } from './scoutSignalMonitor';
+import {
+  buildScoutSymbolIsolationKey,
+  generateCopyLotId,
+  getEffectiveSameSymbolMode,
+  getEffectiveScoutCooperationMode,
+  parseScoutTargetKey,
+} from '../src/copySignal/copySignalTypes';
 
 export interface GraduatedLiveScoutRecord {
   scoutId: string;
@@ -64,8 +71,12 @@ export interface GraduatedLiveScoutRecord {
 export interface LivePositionSlot {
   slotId: string;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
   traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   tagId?: string;
   marginMode?: 'CROSS' | 'ISOLATED';
   exchange: ScoutSourceExchange;
@@ -90,6 +101,7 @@ export interface LivePositionSlot {
     | 'CLOSED_EXTERNALLY'
     | 'OPEN_FAILED';
   openedAt: number;
+  closingRequestedAt?: number;
   closedAt?: number;
   closeReason?: string;
   retainedAfterExpiry?: boolean;
@@ -99,7 +111,12 @@ export interface LiveDispatchCommand {
   commandId: string;
   slotId: string;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   action: 'OPEN' | 'ADD' | 'REDUCE' | 'CLOSE' | 'HANDOFF_ANTI_LIQ';
   symbol: string;
   positionSide: 'LONG' | 'SHORT';
@@ -127,7 +144,12 @@ export interface LiveBridgeAuditLog {
   id: string;
   timestamp: number;
   scoutId: string;
+  parentScoutId?: string;
   scoutName: string;
+  traderId?: string;
+  traderNickname?: string;
+  lotId?: string;
+  isolationKey?: string;
   symbol: string;
   action: string;
   level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
@@ -199,10 +221,48 @@ class ScoutLiveBridge {
   } | null = null;
   private expiryGuardActive = false;
   private saveTimer: NodeJS.Timeout | null = null;
+  private changeListeners = new Set<() => void>();
+  private notifyTimer: NodeJS.Timeout | null = null;
   private loaded = false;
 
   constructor() {
     this.loadFromDisk();
+  }
+
+  public onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+      if (this.changeListeners.size === 0 && this.notifyTimer) {
+        clearTimeout(this.notifyTimer);
+        this.notifyTimer = null;
+      }
+    };
+  }
+
+  private notifyChange(immediate = false): void {
+    if (this.changeListeners.size === 0) return;
+    if (immediate) {
+      if (this.notifyTimer) {
+        clearTimeout(this.notifyTimer);
+        this.notifyTimer = null;
+      }
+      for (const listener of this.changeListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+      return;
+    }
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      for (const listener of this.changeListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+    }, 30);
   }
 
   private sanitizeMainControl(
@@ -250,6 +310,34 @@ class ScoutLiveBridge {
       orderType: src.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET',
       marginMode: src.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
       positionMode: 'HEDGE',
+      scoutCooperationMode: getEffectiveScoutCooperationMode(
+        src.scoutCooperationMode ?? this.mainControl.scoutCooperationMode
+      ),
+      ...(src.lockedMultiScoutId !== undefined
+        ? { lockedMultiScoutId: src.lockedMultiScoutId }
+        : this.mainControl.lockedMultiScoutId !== undefined
+          ? { lockedMultiScoutId: this.mainControl.lockedMultiScoutId }
+          : {}),
+      ...(src.lockedMultiScoutLabel !== undefined
+        ? { lockedMultiScoutLabel: src.lockedMultiScoutLabel }
+        : this.mainControl.lockedMultiScoutLabel !== undefined
+          ? { lockedMultiScoutLabel: this.mainControl.lockedMultiScoutLabel }
+          : {}),
+      ...(src.scoutTargetCounts && typeof src.scoutTargetCounts === 'object'
+        ? { scoutTargetCounts: src.scoutTargetCounts }
+        : this.mainControl.scoutTargetCounts
+          ? { scoutTargetCounts: this.mainControl.scoutTargetCounts }
+          : {}),
+      ...(src.scoutSameSymbolModes && typeof src.scoutSameSymbolModes === 'object'
+        ? { scoutSameSymbolModes: src.scoutSameSymbolModes }
+        : this.mainControl.scoutSameSymbolModes
+          ? { scoutSameSymbolModes: this.mainControl.scoutSameSymbolModes }
+          : {}),
+      ...(src.scoutTargetMetaMap && typeof src.scoutTargetMetaMap === 'object'
+        ? { scoutTargetMetaMap: src.scoutTargetMetaMap }
+        : this.mainControl.scoutTargetMetaMap
+          ? { scoutTargetMetaMap: this.mainControl.scoutTargetMetaMap }
+          : {}),
     };
   }
 
@@ -377,6 +465,10 @@ class ScoutLiveBridge {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
     this.saveNow();
   }
 
@@ -392,17 +484,22 @@ class ScoutLiveBridge {
   }
 
   private countActiveLiveScouts(excludeScoutId?: string): number {
+    const excludeParent = excludeScoutId
+      ? parseScoutTargetKey(excludeScoutId).parentScoutId || excludeScoutId
+      : undefined;
     const activeIds = new Set<string>();
     for (const rec of this.graduatedScouts.values()) {
-      if (rec.active && rec.scoutId !== excludeScoutId) {
-        activeIds.add(rec.scoutId);
+      const parentId = parseScoutTargetKey(rec.scoutId).parentScoutId || rec.scoutId;
+      if (rec.active && parentId !== excludeParent) {
+        activeIds.add(parentId);
       }
     }
     const monitorState = scoutSignalMonitor.getMonitorState();
     for (const t of monitorState.tasks) {
+      const parentId = t.parentScoutId || parseScoutTargetKey(t.scoutId).parentScoutId || t.scoutId;
       const running = t.status === 'RUNNING' || t.status === 'CONNECTING' || t.status === 'ERROR';
-      if (running && t.runMode === 'LIVE' && t.scoutId !== excludeScoutId) {
-        activeIds.add(t.scoutId);
+      if (running && t.runMode === 'LIVE' && parentId !== excludeParent) {
+        activeIds.add(parentId);
       }
     }
     return activeIds.size;
@@ -418,6 +515,7 @@ class ScoutLiveBridge {
     options?: { simNetRoiPct?: number; startMonitorNow?: boolean }
   ): GraduateLiveResult {
     const license = getScoutLicenseStatus();
+    const parentScoutId = parseScoutTargetKey(config.scoutId).parentScoutId || config.scoutId;
 
     if (ENABLE_COMMERCIAL_LIMIT) {
       if (license.isExpired) {
@@ -436,7 +534,7 @@ class ScoutLiveBridge {
         };
       }
 
-      const usedOthers = this.countActiveLiveScouts(config.scoutId);
+      const usedOthers = this.countActiveLiveScouts(parentScoutId);
       if (usedOthers >= license.maxLiveScouts) {
         return {
           success: false,
@@ -448,7 +546,7 @@ class ScoutLiveBridge {
 
     const antiLiqEligible = !ENABLE_COMMERCIAL_LIMIT || Boolean(license.antiLiqIncluded || license.antiLiqAddon);
     const record: GraduatedLiveScoutRecord = {
-      scoutId: config.scoutId,
+      scoutId: parentScoutId,
       scoutName: config.scoutName,
       exchange: config.exchange,
       connectionMode: config.connectionMode,
@@ -482,14 +580,15 @@ class ScoutLiveBridge {
       active: true,
     };
 
-    this.graduatedScouts.set(config.scoutId, record);
+    this.graduatedScouts.set(parentScoutId, record);
 
     const modeDesc = antiLiqEligible && record.antiLiqTakeoverEnabled
       ? '已开通防爆仓联动保护'
       : '未含防爆仓权限，将仅按基础独立止盈止损执行';
 
     this.appendLog({
-      scoutId: config.scoutId,
+      scoutId: parentScoutId,
+      parentScoutId,
       scoutName: config.scoutName,
       symbol: 'GRADUATE',
       action: '一键毕业转实盘',
@@ -556,6 +655,7 @@ class ScoutLiveBridge {
       this.commands.length = MAX_COMMANDS_KEEP;
     }
     this.scheduleSave();
+    this.notifyChange(true);
     return fullCmd;
   }
 
@@ -567,6 +667,9 @@ class ScoutLiveBridge {
    */
   public handleLiveSignal(signal: ScoutFilteredSignal, config: ScoutMonitorTaskConfig): void {
     if (signal.runMode !== 'LIVE' || config.runMode !== 'LIVE') {
+      return;
+    }
+    if (String(signal.symbol || '').startsWith('PRIVACY_')) {
       return;
     }
 
@@ -625,23 +728,119 @@ class ScoutLiveBridge {
       }
     }
 
-    const existingActiveSlot = this.slots.find(
+    const parentScoutId =
+      signal.parentScoutId || parseScoutTargetKey(signal.scoutId).parentScoutId || signal.scoutId;
+    const traderId =
+      signal.traderId ||
+      parseScoutTargetKey(signal.scoutId).targetTraderId ||
+      config.leadPortfolioId ||
+      'DEFAULT';
+    const traderNickname =
+      signal.traderNickname ||
+      config.boundTraderNickname ||
+      this.mainControl.scoutTargetMetaMap?.[signal.scoutId]?.traderNickname ||
+      traderId;
+    const isolationKey =
+      signal.isolationKey ||
+      buildScoutSymbolIsolationKey(parentScoutId, signal.exchange, traderId, signal.symbol);
+    const sameSymbolMode = getEffectiveSameSymbolMode(
+      this.mainControl.scoutSameSymbolModes?.[parentScoutId]
+    );
+
+    // 2w. 主账号多侦察兵协同模式门禁：MULTI_TRADER_SINGLE_SCOUT 仅允许默认锁定的首个多带单侦察兵新开/加仓（存量平减仓正常放行）
+    if (
+      isOpenOrAdd &&
+      getEffectiveScoutCooperationMode(ctrl.scoutCooperationMode) === 'MULTI_TRADER_SINGLE_SCOUT'
+    ) {
+      const lockedMultiScoutId = ctrl.lockedMultiScoutId ?? null;
+      if (!lockedMultiScoutId) {
+        this.appendLog({
+          scoutId: parentScoutId,
+          parentScoutId,
+          scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
+          symbol: signal.symbol,
+          action: '多带单单兵协同拦截',
+          level: 'WARN',
+          detail:
+            '当前已选【多带单侦察兵（主账号仅跟单个）】，但暂无挂载 2 位及以上带单员的侦察兵，已拦截主账号新开仓',
+        });
+        this.scheduleSave();
+        return;
+      }
+      if (parentScoutId !== lockedMultiScoutId) {
+        const lockedLabel = ctrl.lockedMultiScoutLabel || lockedMultiScoutId;
+        this.appendLog({
+          scoutId: parentScoutId,
+          parentScoutId,
+          scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
+          symbol: signal.symbol,
+          action: '多带单单兵协同拦截',
+          level: 'WARN',
+          detail: `主账号已默认锁定首个多带单侦察兵「${lockedLabel}」，已拦截「${signal.scoutName}」的${signal.action}信号，防止多侦察兵叠加同币重开`,
+        });
+        this.scheduleSave();
+        return;
+      }
+    }
+
+    const sameScoutSymbolActiveSlots = this.slots.filter(
       (s) =>
-        s.scoutId === signal.scoutId &&
+        (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) === parentScoutId &&
         s.symbol === signal.symbol &&
         s.positionSide === signal.positionSide &&
         s.status === 'ACTIVE'
     );
+    const existingActiveSlot = sameScoutSymbolActiveSlots.find((s) =>
+      s.traderId
+        ? s.traderId === traderId ||
+          (s.traderId === 'DEFAULT' && sameScoutSymbolActiveSlots.length === 1)
+        : traderId === 'DEFAULT' || sameScoutSymbolActiveSlots.length === 1
+    );
+
+    // 2x. 侦察兵内部同币种多带单员模式门禁：FIRST_ONLY 时，首位带单员平仓前忽略其他带单员开/加/减/平信号
+    const liveSlots = this.slots.filter((s) => s.status === 'ACTIVE' || s.status === 'CLOSING');
+    const sameScoutOtherTraderSlot = liveSlots.find(
+      (s) =>
+        (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) === parentScoutId &&
+        s.symbol === signal.symbol &&
+        (s.traderId || 'DEFAULT') !== traderId
+    );
+    if (sameSymbolMode === 'FIRST_ONLY' && sameScoutOtherTraderSlot) {
+      this.appendLog({
+        scoutId: parentScoutId,
+        parentScoutId,
+        scoutName: signal.scoutName,
+        traderId,
+        traderNickname,
+        isolationKey,
+        symbol: signal.symbol,
+        action: '同币仅开首位拦截',
+        level: isOpenOrAdd ? 'WARN' : 'INFO',
+        detail: `${signal.symbol} 当前已由首位带单员「${
+          sameScoutOtherTraderSlot.traderNickname || sameScoutOtherTraderSlot.traderId || '首位'
+        }」持有，已忽略「${traderNickname}」的${signal.action}信号`,
+      });
+      this.scheduleSave();
+      return;
+    }
 
     if (signal.action === 'OPEN') {
-      const liveSlots = this.slots.filter((s) => s.status === 'ACTIVE' || s.status === 'CLOSING');
-
       // 2a. 主账号总同时持仓币种总数总闸
       const distinctActiveSymbols = new Set(liveSlots.map((s) => s.symbol));
       if (!distinctActiveSymbols.has(signal.symbol) && distinctActiveSymbols.size >= ctrl.maxTotalSymbols) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '总币种上限拦截',
           level: 'WARN',
@@ -651,14 +850,20 @@ class ScoutLiveBridge {
         return;
       }
 
-      // 2b. 多侦察兵同币种信号冲突处理（首单独占 vs 独立分账）
+      // 2b. 跨侦察兵同币种信号冲突处理（首单独占 vs 独立分账；同一侦察兵内由 sameSymbolMode 控制）
       const otherScoutSameSymbol = liveSlots.find(
-        (s) => s.symbol === signal.symbol && s.scoutId !== signal.scoutId
+        (s) =>
+          s.symbol === signal.symbol &&
+          (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) !== parentScoutId
       );
       if (ctrl.conflictMode === 'FIRST_EXCLUSIVE' && otherScoutSameSymbol) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '首单独占冲突拦截',
           level: 'WARN',
@@ -676,8 +881,12 @@ class ScoutLiveBridge {
         );
         if (oppositeActive) {
           this.appendLog({
-            scoutId: signal.scoutId,
+            scoutId: parentScoutId,
+            parentScoutId,
             scoutName: signal.scoutName,
+            traderId,
+            traderNickname,
+            isolationKey,
             symbol: signal.symbol,
             action: '反向信号拦截',
             level: 'WARN',
@@ -688,18 +897,24 @@ class ScoutLiveBridge {
         }
       }
 
-      // 2d. 单人最大同时持仓币种数校验
+      // 2d. 单人最大同时持仓子仓位数校验
       const scoutActiveCount = this.slots.filter(
-        (s) => s.scoutId === signal.scoutId && s.status === 'ACTIVE'
+        (s) =>
+          (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) === parentScoutId &&
+          s.status === 'ACTIVE'
       ).length;
       if (!existingActiveSlot && scoutActiveCount >= (config.maxConcurrentPositions || 3)) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '并发上限拦截',
           level: 'WARN',
-          detail: `当前单人已达并发上限 ${scoutActiveCount}/${config.maxConcurrentPositions}，跳过本次开仓`,
+          detail: `当前侦察兵已达并发上限 ${scoutActiveCount}/${config.maxConcurrentPositions}，跳过本次开仓`,
         });
         this.scheduleSave();
         return;
@@ -714,8 +929,12 @@ class ScoutLiveBridge {
       const bufCheck = this.checkMainBufferAllowsOrder(notionalUsdt, Number(config.leverage) || 10);
       if (!bufCheck.allowed) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '安全缓冲金拦截',
           level: 'WARN',
@@ -734,8 +953,12 @@ class ScoutLiveBridge {
         symbolTotalExposure + notionalUsdt > ctrl.maxSingleSymbolCapitalUsdt
       ) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '单币总仓位拦截',
           level: 'WARN',
@@ -750,12 +973,20 @@ class ScoutLiveBridge {
       // 2g. 单人预算上限 (USDT) 校验
       const maxTotalCapitalUsdt = Number(config.maxTotalCapitalUsdt ?? config.maxNotionalUsdt ?? 0);
       const currentExposureUsdt = this.slots
-        .filter((s) => s.scoutId === signal.scoutId && (s.status === 'ACTIVE' || s.status === 'CLOSING'))
+        .filter(
+          (s) =>
+            (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) === parentScoutId &&
+            (s.status === 'ACTIVE' || s.status === 'CLOSING')
+        )
         .reduce((sum, s) => sum + (Number(s.notionalUsdt) || 0), 0);
       if (maxTotalCapitalUsdt > 0 && currentExposureUsdt + notionalUsdt > maxTotalCapitalUsdt) {
         this.appendLog({
-          scoutId: signal.scoutId,
+          scoutId: parentScoutId,
+          parentScoutId,
           scoutName: signal.scoutName,
+          traderId,
+          traderNickname,
+          isolationKey,
           symbol: signal.symbol,
           action: '资金上限拦截',
           level: 'WARN',
@@ -767,11 +998,12 @@ class ScoutLiveBridge {
 
       const rawQty = notionalUsdt / refPrice;
       const roundedQty = round4(rawQty);
+      const lotId = generateCopyLotId('LIVELOT');
       const cleanTraderPart =
-        String(signal.traderId || config.leadPortfolioId || 'TRADER')
+        String(traderId || 'TRADER')
           .replace(/[^A-Za-z0-9_-]/g, '')
           .slice(0, 12) || 'TRADER';
-      const tagId = `${signal.scoutId}_${cleanTraderPart}_${roundedQty}`;
+      const tagId = `${parentScoutId}_${cleanTraderPart}_${lotId.slice(-5)}_${roundedQty}`;
 
       // 门控决定控制归属：已开通防爆仓且选 RESCUE_ONLY 时直接归属防爆仓接管，否则未开通则按基础独立止盈止损执行
       const initialControlOwner: LivePositionSlot['controlOwner'] =
@@ -783,9 +1015,13 @@ class ScoutLiveBridge {
 
       const slot: LivePositionSlot = {
         slotId: `LSLOT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        scoutId: signal.scoutId,
+        scoutId: parentScoutId,
+        parentScoutId,
         scoutName: signal.scoutName,
-        traderId: signal.traderId || config.leadPortfolioId,
+        traderId,
+        traderNickname,
+        lotId,
+        isolationKey,
         tagId,
         marginMode: ctrl.marginMode,
         exchange: signal.exchange,
@@ -809,7 +1045,12 @@ class ScoutLiveBridge {
       this.enqueueCommand({
         slotId: slot.slotId,
         scoutId: slot.scoutId,
+        parentScoutId,
         scoutName: slot.scoutName,
+        traderId,
+        traderNickname,
+        lotId,
+        isolationKey,
         action: 'OPEN',
         symbol: slot.symbol,
         positionSide: slot.positionSide,
@@ -827,15 +1068,20 @@ class ScoutLiveBridge {
         signalTimeoutSeconds: ctrl.signalTimeoutSeconds,
         maxSlippagePct: ctrl.maxSlippagePct,
         reason: slotAntiLiqProtected
-          ? `实盘信号投递 [${ctrl.conflictMode === 'TAGGED_ISOLATED' ? `独立分账:${tagId}` : '首单独占'}]（已打标防爆仓）`
-          : `实盘信号投递 [${ctrl.conflictMode === 'TAGGED_ISOLATED' ? `独立分账:${tagId}` : '首单独占'}]（独立止盈止损）`,
+          ? `实盘独立子仓位投递 [${traderNickname} · ${lotId}]（已打标防爆仓）`
+          : `实盘独立子仓位投递 [${traderNickname} · ${lotId}]（独立止盈止损）`,
       });
 
       if (initialControlOwner === 'RESCUE_TAKEOVER') {
         this.enqueueCommand({
           slotId: slot.slotId,
           scoutId: slot.scoutId,
+          parentScoutId,
           scoutName: slot.scoutName,
+          traderId,
+          traderNickname,
+          lotId,
+          isolationKey,
           action: 'HANDOFF_ANTI_LIQ',
           symbol: slot.symbol,
           positionSide: slot.positionSide,
@@ -847,17 +1093,22 @@ class ScoutLiveBridge {
           exitStrategy: slot.exitStrategy,
           rescueTriggerLossPct: slot.rescueTriggerLossPct,
           tagId,
-          reason: `RESCUE_ONLY 策略开仓即按独立子仓位 (${tagId}) 移交全局防爆仓保护`,
+          reason: `RESCUE_ONLY 策略开仓即按独立子仓位 (${lotId} · ${traderNickname}) 移交全局防爆仓保护`,
         });
       }
 
       this.appendLog({
         scoutId: slot.scoutId,
+        parentScoutId,
         scoutName: slot.scoutName,
+        traderId,
+        traderNickname,
+        lotId,
+        isolationKey,
         symbol: slot.symbol,
         action: '实盘开仓投递',
         level: 'SUCCESS',
-        detail: `${slot.positionSide} 约 ${slot.notionalUsdt}U (${ctrl.orderType}/${ctrl.marginMode}/双向) | 标记 ${tagId} | ${
+        detail: `[${traderNickname}] ${slot.positionSide} 约 ${slot.notionalUsdt}U (${ctrl.orderType}/${ctrl.marginMode}/双向) | 批次 ${lotId} | ${
           slotAntiLiqProtected
             ? '🛡️ 已打标接入防爆仓保护'
             : '🎯 按基础独立止盈止损执行（未含防爆仓）'
@@ -880,7 +1131,12 @@ class ScoutLiveBridge {
       if (!bufCheck.allowed) {
         this.appendLog({
           scoutId: existingActiveSlot.scoutId,
+          parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
           scoutName: existingActiveSlot.scoutName,
+          traderId: existingActiveSlot.traderId,
+          traderNickname: existingActiveSlot.traderNickname,
+          lotId: existingActiveSlot.lotId,
+          isolationKey: existingActiveSlot.isolationKey,
           symbol: existingActiveSlot.symbol,
           action: '安全缓冲金拦截',
           level: 'WARN',
@@ -899,7 +1155,12 @@ class ScoutLiveBridge {
       ) {
         this.appendLog({
           scoutId: existingActiveSlot.scoutId,
+          parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
           scoutName: existingActiveSlot.scoutName,
+          traderId: existingActiveSlot.traderId,
+          traderNickname: existingActiveSlot.traderNickname,
+          lotId: existingActiveSlot.lotId,
+          isolationKey: existingActiveSlot.isolationKey,
           symbol: existingActiveSlot.symbol,
           action: '单币总仓位拦截',
           level: 'WARN',
@@ -911,12 +1172,21 @@ class ScoutLiveBridge {
 
       const maxTotalCapitalUsdt = Number(config.maxTotalCapitalUsdt ?? config.maxNotionalUsdt ?? 0);
       const currentExposureUsdt = this.slots
-        .filter((s) => s.scoutId === signal.scoutId && (s.status === 'ACTIVE' || s.status === 'CLOSING'))
+        .filter(
+          (s) =>
+            (s.parentScoutId || parseScoutTargetKey(s.scoutId).parentScoutId || s.scoutId) === parentScoutId &&
+            (s.status === 'ACTIVE' || s.status === 'CLOSING')
+        )
         .reduce((sum, s) => sum + (Number(s.notionalUsdt) || 0), 0);
       if (maxTotalCapitalUsdt > 0 && currentExposureUsdt + addNotional > maxTotalCapitalUsdt) {
         this.appendLog({
           scoutId: existingActiveSlot.scoutId,
+          parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
           scoutName: existingActiveSlot.scoutName,
+          traderId: existingActiveSlot.traderId,
+          traderNickname: existingActiveSlot.traderNickname,
+          lotId: existingActiveSlot.lotId,
+          isolationKey: existingActiveSlot.isolationKey,
           symbol: existingActiveSlot.symbol,
           action: '资金上限拦截',
           level: 'WARN',
@@ -933,7 +1203,12 @@ class ScoutLiveBridge {
       this.enqueueCommand({
         slotId: existingActiveSlot.slotId,
         scoutId: existingActiveSlot.scoutId,
+        parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
         scoutName: existingActiveSlot.scoutName,
+        traderId: existingActiveSlot.traderId,
+        traderNickname: existingActiveSlot.traderNickname,
+        lotId: existingActiveSlot.lotId,
+        isolationKey: existingActiveSlot.isolationKey,
         action: 'ADD',
         symbol: existingActiveSlot.symbol,
         positionSide: existingActiveSlot.positionSide,
@@ -950,21 +1225,26 @@ class ScoutLiveBridge {
         positionMode: 'HEDGE',
         signalTimeoutSeconds: ctrl.signalTimeoutSeconds,
         maxSlippagePct: ctrl.maxSlippagePct,
-        reason: `实盘信号加仓投递 (${existingActiveSlot.tagId || existingActiveSlot.slotId})`,
+        reason: `实盘信号加仓投递 [${existingActiveSlot.traderNickname || traderNickname}] (${existingActiveSlot.lotId || existingActiveSlot.tagId || existingActiveSlot.slotId})`,
       });
       this.appendLog({
         scoutId: existingActiveSlot.scoutId,
+        parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
         scoutName: existingActiveSlot.scoutName,
+        traderId: existingActiveSlot.traderId,
+        traderNickname: existingActiveSlot.traderNickname,
+        lotId: existingActiveSlot.lotId,
+        isolationKey: existingActiveSlot.isolationKey,
         symbol: existingActiveSlot.symbol,
         action: '实盘加仓投递',
         level: 'INFO',
-        detail: `加仓约 ${round2(addNotional)}U | 标记 ${existingActiveSlot.tagId || existingActiveSlot.slotId}`,
+        detail: `[${existingActiveSlot.traderNickname || traderNickname}] 加仓约 ${round2(addNotional)}U | 批次 ${existingActiveSlot.lotId || existingActiveSlot.tagId || existingActiveSlot.slotId}`,
       });
       this.scheduleSave();
       return;
     }
 
-    // 3. CLOSE / REDUCE：严格仅平对应 tagId/scoutId 子仓位，并强制 reduceOnly=true，即使授权过期仍放行平仓！
+    // 3. CLOSE / REDUCE：严格仅平对应 traderId + lotId + parentScoutId 子仓位，绝不误平同币种其他带单员仓位！
     if (signal.action === 'CLOSE' || signal.action === 'REDUCE') {
       if (!existingActiveSlot) return;
 
@@ -974,11 +1254,16 @@ class ScoutLiveBridge {
       ) {
         this.appendLog({
           scoutId: existingActiveSlot.scoutId,
+          parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
           scoutName: existingActiveSlot.scoutName,
+          traderId: existingActiveSlot.traderId,
+          traderNickname: existingActiveSlot.traderNickname,
+          lotId: existingActiveSlot.lotId,
+          isolationKey: existingActiveSlot.isolationKey,
           symbol: existingActiveSlot.symbol,
           action: '屏蔽割肉平仓',
           level: 'WARN',
-          detail: `独立子仓位 ${existingActiveSlot.tagId || existingActiveSlot.slotId} 已由防爆仓接管，已拦截带单员浮亏平仓信号`,
+          detail: `独立子仓位 ${existingActiveSlot.lotId || existingActiveSlot.tagId || existingActiveSlot.slotId} 已由防爆仓接管，已拦截带单员浮亏平仓信号`,
         });
         this.scheduleSave();
         return;
@@ -997,15 +1282,56 @@ class ScoutLiveBridge {
       const closeQty = round4(existingActiveSlot.qty * ratio);
       const refPrice = signal.currentMarketPrice || existingActiveSlot.currentMarkPrice || existingActiveSlot.entryPrice;
 
+      // 若开仓指令尚在队列中未发出而带单员已平仓，直接取消待执行开仓并瞬时核销该槽位
+      if (signal.action === 'CLOSE') {
+        const pendingOpenCmds = this.commands.filter(
+          (c) =>
+            c.slotId === existingActiveSlot.slotId &&
+            c.action === 'OPEN' &&
+            c.status === 'PENDING'
+        );
+        if (pendingOpenCmds.length > 0) {
+          for (const pc of pendingOpenCmds) {
+            pc.status = 'FAILED';
+            pc.errorMsg = '开仓指令未执行前带单员已平仓，自动撤单';
+          }
+          existingActiveSlot.status = 'CLOSED_BY_SCOUT';
+          existingActiveSlot.closedAt = Date.now();
+          existingActiveSlot.closeReason = '带单员在开仓投递前已平仓，已取消挂单并即时核销';
+          this.appendLog({
+            scoutId: existingActiveSlot.scoutId,
+            parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
+            scoutName: existingActiveSlot.scoutName,
+            traderId: existingActiveSlot.traderId,
+            traderNickname: existingActiveSlot.traderNickname,
+            lotId: existingActiveSlot.lotId,
+            isolationKey: existingActiveSlot.isolationKey,
+            symbol: existingActiveSlot.symbol,
+            action: '取消未发开仓并核销',
+            level: 'INFO',
+            detail: `带单员已平仓，已取消队列中尚未执行的开仓单并瞬时清理子仓位`,
+          });
+          this.scheduleSave();
+          this.notifyChange(true);
+          return;
+        }
+      }
+
       if (ratio >= 0.999) {
         existingActiveSlot.status = 'CLOSING';
+        existingActiveSlot.closingRequestedAt = Date.now();
         existingActiveSlot.retainedAfterExpiry = license.isExpired;
       }
 
       this.enqueueCommand({
         slotId: existingActiveSlot.slotId,
         scoutId: existingActiveSlot.scoutId,
+        parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
         scoutName: existingActiveSlot.scoutName,
+        traderId: existingActiveSlot.traderId,
+        traderNickname: existingActiveSlot.traderNickname,
+        lotId: existingActiveSlot.lotId,
+        isolationKey: existingActiveSlot.isolationKey,
         action: signal.action,
         symbol: existingActiveSlot.symbol,
         positionSide: existingActiveSlot.positionSide,
@@ -1019,23 +1345,29 @@ class ScoutLiveBridge {
         tagId: existingActiveSlot.tagId,
         reduceOnly: true,
         reason: license.isExpired
-          ? `授权已到期安全兜底：放行子仓位 (${existingActiveSlot.tagId || existingActiveSlot.slotId}) 只减仓平仓`
-          : `跟随带单员实盘平仓 (${existingActiveSlot.tagId || existingActiveSlot.slotId} · reduceOnly)`,
+          ? `授权已到期安全兜底：放行子仓位 (${existingActiveSlot.lotId || existingActiveSlot.slotId}) 只减仓平仓`
+          : `跟随带单员「${existingActiveSlot.traderNickname || traderNickname}」独立平仓 (${existingActiveSlot.lotId || existingActiveSlot.slotId} · reduceOnly)`,
       });
 
       this.appendLog({
         scoutId: existingActiveSlot.scoutId,
+        parentScoutId: existingActiveSlot.parentScoutId || parentScoutId,
         scoutName: existingActiveSlot.scoutName,
+        traderId: existingActiveSlot.traderId,
+        traderNickname: existingActiveSlot.traderNickname,
+        lotId: existingActiveSlot.lotId,
+        isolationKey: existingActiveSlot.isolationKey,
         symbol: existingActiveSlot.symbol,
-        action: license.isExpired ? '到期放行平仓' : '实盘平仓投递',
+        action: license.isExpired ? '到期放行平仓' : '实盘独立平仓投递',
         level: 'INFO',
-        detail: `${
+        detail: `[${existingActiveSlot.traderNickname || traderNickname}] ${
           license.isExpired ? '【到期兜底放行】' : ''
-        }只减仓平仓 ${existingActiveSlot.positionSide} 数量 ${closeQty} (标记 ${
-          existingActiveSlot.tagId || existingActiveSlot.slotId
+        }只减仓平仓 ${existingActiveSlot.positionSide} 数量 ${closeQty} (批次 ${
+          existingActiveSlot.lotId || existingActiveSlot.tagId || existingActiveSlot.slotId
         })`,
       });
       this.scheduleSave();
+      this.notifyChange(true);
     }
   }
 
@@ -1046,7 +1378,11 @@ class ScoutLiveBridge {
   public runExpiryAndRiskTick(priceLookup: (symbol: string) => number | undefined): void {
     const license = getScoutLicenseStatus();
     const activeSlots = this.slots.filter((s) => s.status === 'ACTIVE');
-    const scoutsWithActiveSlots = new Set(activeSlots.map((s) => s.scoutId));
+    const scoutsWithActiveSlots = new Set<string>();
+    for (const s of activeSlots) {
+      if (s.scoutId) scoutsWithActiveSlots.add(s.scoutId);
+      if (s.parentScoutId) scoutsWithActiveSlots.add(s.parentScoutId);
+    }
 
     // 1. 到期安全兜底策略同步至信号采集器
     if (ENABLE_COMMERCIAL_LIMIT && license.isExpired) {
@@ -1147,6 +1483,7 @@ class ScoutLiveBridge {
         slot.unrealizedPnlPct >= 1.2
       ) {
         slot.status = 'CLOSING';
+        slot.closingRequestedAt = Date.now();
         this.enqueueCommand({
           slotId: slot.slotId,
           scoutId: slot.scoutId,
@@ -1184,6 +1521,7 @@ class ScoutLiveBridge {
         slot.unrealizedPnlPct <= slot.rescueTriggerLossPct
       ) {
         slot.status = 'CLOSING';
+        slot.closingRequestedAt = Date.now();
         this.enqueueCommand({
           slotId: slot.slotId,
           scoutId: slot.scoutId,
@@ -1227,6 +1565,7 @@ class ScoutLiveBridge {
     let enqueued = 0;
     for (const slot of active) {
       slot.status = 'CLOSING';
+      slot.closingRequestedAt = Date.now();
       const refPrice = slot.currentMarkPrice || slot.entryPrice || 1;
       this.enqueueCommand({
         slotId: slot.slotId,
@@ -1298,10 +1637,21 @@ class ScoutLiveBridge {
           slot.closedAt = Date.now();
           slot.closeReason = cmd.reason;
         } else if (slot.status === 'CLOSING') {
-          slot.status = 'ACTIVE';
+          const alreadyZero = /-2022|51023|51169|reduceonly|no position|position.*0|已归零|无持仓|不存在/i.test(
+            String(result.errorMsg || '')
+          );
+          if (alreadyZero) {
+            slot.status = 'CLOSED_EXTERNALLY';
+            slot.closedAt = Date.now();
+            slot.closeReason = '平仓回执确认主账号持仓已归零';
+          } else {
+            slot.status = 'ACTIVE';
+            delete slot.closingRequestedAt;
+          }
         }
       } else if (cmd.action === 'REDUCE' && result.success && result.filledQty) {
         slot.qty = Math.max(0, round4(slot.qty - result.filledQty));
+        slot.notionalUsdt = round2(slot.qty * slot.entryPrice);
         if (slot.qty <= 1e-8) {
           slot.status = 'CLOSED_BY_SCOUT';
           slot.closedAt = Date.now();
@@ -1320,6 +1670,7 @@ class ScoutLiveBridge {
     }
 
     this.scheduleSave();
+    this.notifyChange(true);
   }
 
   public reconcileExternalPositions(
@@ -1334,10 +1685,35 @@ class ScoutLiveBridge {
     let changed = false;
     const now = Date.now();
     for (const slot of this.slots) {
-      if (slot.status !== 'ACTIVE') continue;
+      if (slot.status !== 'ACTIVE' && slot.status !== 'CLOSING') continue;
+      const amt = activeMap.get(`${slot.symbol}_${slot.positionSide}`) || 0;
+
+      if (slot.status === 'CLOSING') {
+        if (amt <= 0) {
+          slot.status = 'CLOSED_BY_SCOUT';
+          slot.closedAt = now;
+          slot.closeReason = slot.closeReason || '平仓核销完成：主账号实际持仓已归零';
+          for (const cmd of this.commands) {
+            if (cmd.slotId === slot.slotId && cmd.action === 'CLOSE' && cmd.status === 'PENDING') {
+              cmd.status = 'ACKED';
+            }
+          }
+          changed = true;
+        } else {
+          const hasPendingClose = this.commands.some(
+            (c) => c.slotId === slot.slotId && c.action === 'CLOSE' && c.status === 'PENDING'
+          );
+          if (!hasPendingClose && now - (slot.closingRequestedAt || slot.openedAt) > 15000) {
+            slot.status = 'ACTIVE';
+            delete slot.closingRequestedAt;
+            changed = true;
+          }
+        }
+        continue;
+      }
+
       // 刚开仓 12 秒内避免因实盘同步延迟误核销
       if (now - slot.openedAt < 12000) continue;
-      const amt = activeMap.get(`${slot.symbol}_${slot.positionSide}`) || 0;
       if (amt <= 0) {
         slot.status = 'CLOSED_EXTERNALLY';
         slot.closedAt = now;
@@ -1355,6 +1731,7 @@ class ScoutLiveBridge {
         scoutSignalMonitor.enforceExpiryPolicy(true, remainingActive);
       }
       this.scheduleSave();
+      this.notifyChange(true);
     }
   }
 

@@ -418,13 +418,36 @@ export const syncCrashesToBackend = async () => {
     } catch (_) {}
 };
 
+let watchdogStarted = false;
+let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+let watchdogMarkClean: (() => void) | null = null;
+let watchdogVisibilityHandler: (() => void) | null = null;
+
+export const stopCrashWatchdog = () => {
+    if (watchdogTimer !== null) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+    }
+    if (typeof window !== 'undefined' && watchdogMarkClean) {
+        window.removeEventListener('beforeunload', watchdogMarkClean);
+        window.removeEventListener('pagehide', watchdogMarkClean);
+    }
+    if (typeof document !== 'undefined' && watchdogVisibilityHandler) {
+        document.removeEventListener('visibilitychange', watchdogVisibilityHandler);
+    }
+    watchdogMarkClean = null;
+    watchdogVisibilityHandler = null;
+    watchdogStarted = false;
+};
+
 /**
  * ✈️ FLIGHT RECORDER & AUTOPSY ENGINE (飞行数据记录仪与死因法医分析引擎)
- * Every 1s, records a persistent heartbeat snapshot into LocalStorage.
+ * Every 4s, records a lightweight persistent heartbeat snapshot into LocalStorage.
  * On subsequent boot, inspects whether previous session terminated abnormally (Aw, Snap / OOM / Process Kill).
  */
 export const initCrashWatchdog = () => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || watchdogStarted) return;
+    watchdogStarted = true;
     try {
         const now = Date.now();
         const rawRecorder = localStorage.getItem(FLIGHT_RECORDER_KEY);
@@ -437,7 +460,6 @@ export const initCrashWatchdog = () => {
                 const timeDiff = now - (prev.timestamp || 0);
 
                 // 只有当有明确的致命征兆（内存 >80% 或主线程卡死或超大 DOM 泄漏）时，才作为崩溃录入黑匣子
-                // 正常的页面刷新、导航或正常切出标签页绝不能误报为“系统强杀”
                 if (timeDiff > 2000 && timeDiff < 48 * 3600 * 1000) {
                     const usedMB = prev.memory?.usedMB || 0;
                     const limitMB = prev.memory?.limitMB || 4096;
@@ -486,26 +508,26 @@ export const initCrashWatchdog = () => {
         // 2. MARK CURRENT SESSION AS ACTIVE
         localStorage.setItem(CLEAN_EXIT_KEY, 'false');
 
-        // Clean exit hooks
-        const markClean = () => {
+        watchdogMarkClean = () => {
             try {
                 localStorage.setItem(CLEAN_EXIT_KEY, 'true');
             } catch (_) {}
         };
-        window.addEventListener('beforeunload', markClean);
-        window.addEventListener('pagehide', markClean);
-        document.addEventListener('visibilitychange', () => {
+        watchdogVisibilityHandler = () => {
             if (document.visibilityState === 'hidden') {
-                markClean();
+                watchdogMarkClean?.();
             } else {
                 try { localStorage.setItem(CLEAN_EXIT_KEY, 'false'); } catch (_) {}
             }
-        });
+        };
+        window.addEventListener('beforeunload', watchdogMarkClean);
+        window.addEventListener('pagehide', watchdogMarkClean);
+        document.addEventListener('visibilitychange', watchdogVisibilityHandler);
 
-        // 3. START 4-SECOND TELEMETRY FLIGHT RECORDER (Lightweight, non-blocking disk sync)
+        // 3. START 4-SECOND TELEMETRY FLIGHT RECORDER (Lightweight, non-blocking)
         let cachedDomNodes = 0;
         let lastDomSample = 0;
-        setInterval(() => {
+        watchdogTimer = setInterval(() => {
             try {
                 let memInfo = { usedMB: 0, limitMB: 4096, percent: 0 };
                 const perf = (window.performance as any);
@@ -520,7 +542,7 @@ export const initCrashWatchdog = () => {
                 }
 
                 const nowTs = Date.now();
-                if (nowTs - lastDomSample > 15000 && typeof document !== 'undefined') {
+                if (nowTs - lastDomSample > 20000 && typeof document !== 'undefined') {
                     cachedDomNodes = document.getElementsByTagName('*').length;
                     lastDomSample = nowTs;
                 }
@@ -538,7 +560,6 @@ export const initCrashWatchdog = () => {
             } catch (_) {}
         }, 4000);
 
-        // Sync local crash reports to server backup
         syncCrashesToBackend();
     } catch (_) {}
 };

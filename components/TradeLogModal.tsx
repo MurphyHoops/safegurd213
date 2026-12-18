@@ -3,6 +3,19 @@ import { X, FileText, Activity, Clock, ArrowRight, ArrowLeft, Search, TrendingUp
 import { TradeLog, SystemEvent, PositionSide, Position } from '../types';
 import { normalizeSymbol } from '../services/symbolUtils';
 import { getCoinChineseName, resolveSymbolFromInput } from '../services/coinNames';
+import {
+    classifyAndBuildLifecycles,
+    ClassifiedTradeLog,
+    getAccurateLogPnL,
+    getAccurateLogPnLPct,
+    getClosedLogQty,
+    getCloseTurnoverUsdt,
+    getEffectiveSliceCostUsdt,
+    isCutLogEntry,
+    isHedgeLogEntry,
+    isRefillLogEntry,
+    LifecycleEntry
+} from '../services/tradeLogClassifier';
 
 interface Props {
   tradeLogs: TradeLog[];
@@ -17,75 +30,6 @@ interface Props {
 
 type FilterType = 'ALL' | 'OPEN' | 'WIN' | 'LOSS' | 'RECOVERY' | 'HEDGE' | 'DEBT' | 'NORMAL_WIN' | 'NORMAL_LOSS' | 'UNHEDGED_WIN' | 'UNHEDGED_LOSS' | 'LONG' | 'SHORT' | 'NEW_OPEN' | 'AI_WIN';
 type ViewMode = 'LIFECYCLE' | 'RAW' | 'GROUPED';
-
-interface LifecycleEntry {
-    id: string;
-    symbol: string;
-    direction: PositionSide;
-    timeframe?: string;
-    entryTimestamp: number;
-    exitTimestamp?: number;
-    isActiveCycle: boolean;
-    hasHedgeInCycle: boolean;
-    isAiClose: boolean;
-    entryPrice: number;
-    exitPrice: number;
-    costUsdt: number;
-    grossProfit: number;
-    totalLoss: number;
-    netProfit: number;
-    unrealizedPnL: number;
-    roePercent: number;
-    cutCount: number;
-    refillCount: number;
-    hedgeCount: number;
-    collapsedPhantomCount: number;
-    actionLabel: string;
-    actionBadgeClass: string;
-    reasonSummary: string;
-    representativeLog: TradeLog;
-    cycleLogs: TradeLog[];
-}
-
-const isRefillLogEntry = (l: TradeLog) =>
-    Boolean(l.entry_id?.includes('_refill_') || l.entry_id?.includes('_dca_') || l.exit_reason?.includes('补仓') || l.exit_reason?.includes('加仓'));
-
-const isCutLogEntry = (l: TradeLog) =>
-    !isRefillLogEntry(l) && Boolean(l.entry_id?.includes('_cut_') || l.exit_reason?.includes('砍仓') || l.exit_reason?.includes('减仓'));
-
-const isHedgeLogEntry = (l: TradeLog) =>
-    Boolean(
-        (
-            l.is_hedge === true ||
-            !!l.main_entry_id ||
-            l.entry_id?.startsWith('HEDGE_') ||
-            l.events?.some(e => e.action?.includes('防爆对冲') && !e.action?.includes('原仓位')) ||
-            (l.exit_reason?.startsWith('防爆对冲') && !l.exit_reason?.includes('原仓位'))
-        ) &&
-        !(l.exit_reason?.includes('原仓位') || l.events?.some(e => e.action?.includes('原仓位') || e.action?.includes('实盘开仓') || e.action?.includes('主仓开仓')))
-    );
-
-const getAccurateLogPnL = (log: TradeLog): number => {
-    const rawRealizedPnL = log.profit_usdt || 0;
-    const realizedPnLPct = log.profit_percent || 0;
-    const cost = log.cost_usdt || 0;
-    if (cost > 0 && realizedPnLPct !== undefined && isFinite(realizedPnLPct) && Math.abs(realizedPnLPct) > 0) {
-        const expectedPnl = cost * (realizedPnLPct / 100);
-        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
-            return expectedPnl;
-        }
-    } else if (cost > 0 && log.entry_price && log.exit_price && log.entry_price > 0) {
-        const isLongSide = log.direction === PositionSide.LONG || String(log.direction) === 'LONG';
-        const pricePct = isLongSide
-            ? ((log.exit_price - log.entry_price) / log.entry_price) * 100
-            : ((log.entry_price - log.exit_price) / log.entry_price) * 100;
-        const expectedPnl = cost * (pricePct / 100);
-        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
-            return expectedPnl;
-        }
-    }
-    return rawRealizedPnL;
-};
 
 // Extracted FilterChip to prevent re-creation on every render
 const FilterChip = ({ type, label, icon: Icon, colorClass, activeFilter, handleFilterChange }: any) => (
@@ -202,7 +146,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
   const positions = useMemo(() => {
       if (!Array.isArray(rawPositions)) return [];
       return rawPositions
-          .filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed)
+          .filter(p => p && (p.amount || 0) > 0 && !p.isAmputatedToZero && !p.isBeingClosed)
           .map((p, index) => ({
               ...p,
               entryId: p.entryId ? String(p.entryId) : `pos_fallback_${p.symbol || 'coin'}_${index}_${p.entryTime || Date.now()}`
@@ -578,6 +522,16 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
       };
   }, [tradeLogs, positions, startTime, endTime]);
 
+  // 统一生命周期聚合与逐笔角色状态归一化（同时兼容实时流水与历史旧格式落库记录）
+  const { lifecycleEntries, classificationByLog, classificationByEntryId } = useMemo(
+      () => classifyAndBuildLifecycles(tradeLogs, positions, everHedgedIds, collapsedCountByLogId),
+      [tradeLogs, positions, everHedgedIds, collapsedCountByLogId]
+  );
+
+  const getLogClassification = (log: TradeLog): ClassifiedTradeLog | undefined => {
+      return classificationByLog.get(log) || (log.entry_id ? classificationByEntryId.get(`${log.entry_id}_${log.status}`) : undefined);
+  };
+
   // --- 1. OVERVIEW STATISTICS (Strictly based on User Requirements) ---
   const overviewStats = useMemo(() => {
       const startMs = startTime ? new Date(startTime).getTime() : 0;
@@ -717,16 +671,14 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
       // 2. Category Filter
       if (activeFilter !== 'ALL') {
           filtered = filtered.filter(log => {
-              if (activeFilter === 'OPEN') return log.status === 'OPEN';
+              const cls = getLogClassification(log);
+              if (activeFilter === 'OPEN') return cls ? cls.canShowRunning : false;
               if (activeFilter === 'WIN') return log.status === 'CLOSED' && (log.profit_usdt || 0) > 0;
               if (activeFilter === 'LOSS') return log.status === 'CLOSED' && (log.profit_usdt || 0) < 0;
               
-              // HEDGE: Currently hedging trading pairs
+              // HEDGE: Currently hedging trading pairs (仅保留原主仓开仓与对冲开仓两个锚点)
               if (activeFilter === 'HEDGE') {
-                  if (log.status !== 'OPEN') return false;
-                  const pos = positions.find(p => p.entryId === log.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
-                  // Show all positions involved in an active hedge (both main and hedge)
-                  return pos ? pos.isHedged === true : false;
+                  return cls ? (cls.canShowRunning && cls.isHedgeCycle) : false;
               }
               
                       // DEBT: Active hedge cycles with losses
@@ -784,26 +736,21 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
 
               // UNHEDGED_WIN: Active, never hedged, PnL > 0
               if (activeFilter === 'UNHEDGED_WIN') {
-                  const isHedged = everHedgedIds.has(log.entry_id) || (log.parent_entry_id && everHedgedIds.has(log.parent_entry_id)) || log.is_hedge;
-                  if (log.status !== 'OPEN' || !!log.main_entry_id || isHedged) return false;
-                  const pos = positions.find(p => p.entryId === log.entry_id || p.entryId === log.parent_entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
+                  if (!cls || !cls.canShowRunning || cls.isHedgeCycle || cls.role !== 'MAIN_OPEN') return false;
+                  const pos = positions.find(p => p.entryId === log.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
                   return pos ? (pos.unrealizedPnL > 0 && !pos.isHedged) : ((log.profit_usdt || 0) > 0);
               }
 
               // UNHEDGED_LOSS: Active, never hedged, PnL < 0
               if (activeFilter === 'UNHEDGED_LOSS') {
-                  const isHedged = everHedgedIds.has(log.entry_id) || (log.parent_entry_id && everHedgedIds.has(log.parent_entry_id)) || log.is_hedge;
-                  if (log.status !== 'OPEN' || !!log.main_entry_id || isHedged) return false;
-                  const pos = positions.find(p => p.entryId === log.entry_id || p.entryId === log.parent_entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
+                  if (!cls || !cls.canShowRunning || cls.isHedgeCycle || cls.role !== 'MAIN_OPEN') return false;
+                  const pos = positions.find(p => p.entryId === log.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
                   return pos ? (pos.unrealizedPnL < 0 && !pos.isHedged) : ((log.profit_usdt || 0) < 0);
               }
 
               // NEW_OPEN: Active, never hedged
               if (activeFilter === 'NEW_OPEN') {
-                  const isHedged = everHedgedIds.has(log.entry_id) || (log.parent_entry_id && everHedgedIds.has(log.parent_entry_id)) || log.is_hedge;
-                  if (log.status !== 'OPEN' || !!log.main_entry_id || isHedged) return false;
-                  const pos = positions.find(p => p.entryId === log.entry_id || p.entryId === log.parent_entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction));
-                  return pos ? !pos.isHedged : true;
+                  return Boolean(cls && cls.canShowRunning && !cls.isHedgeCycle && cls.role === 'MAIN_OPEN');
               }
 
               if (activeFilter === 'LONG') {
@@ -832,7 +779,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
           });
       }
       return filtered;
-  }, [tradeLogs, searchTerm, activeFilter, positions, everHedgedIds, recoveryStats, activeHedgeStats]);
+  }, [tradeLogs, searchTerm, activeFilter, positions, everHedgedIds, recoveryStats, activeHedgeStats, classificationByLog, classificationByEntryId]);
 
   // Grouped Data Calculation (Standard Logic)
   const groupedData = useMemo(() => {
@@ -927,240 +874,6 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
       });
       return sorted;
   }, [filteredLogs, viewMode, activeFilter, listSortConfig, positions, selectedDebtId]);
-
-  // 第二步：按仓位生命周期聚合折叠（将同一生命周期内的 开仓 + 防爆对冲 + 砍仓 + 补仓 + 平仓 聚合为 1 条主行，底层原始流水原样保留供详情展开）
-  const lifecycleEntries = useMemo<LifecycleEntry[]>(() => {
-      if (tradeLogs.length === 0) return [];
-
-      const byEntryId = new Map<string, TradeLog>();
-      tradeLogs.forEach(l => byEntryId.set(l.entry_id, l));
-
-      const adj = new Map<string, Set<string>>();
-      const addEdge = (a?: string, b?: string) => {
-          if (!a || !b || a === b) return;
-          if (!byEntryId.has(a) || !byEntryId.has(b)) return;
-          if (!adj.has(a)) adj.set(a, new Set());
-          if (!adj.has(b)) adj.set(b, new Set());
-          adj.get(a)!.add(b);
-          adj.get(b)!.add(a);
-      };
-
-      // 关联相同开仓时间戳/correlationId 的同币同向记录
-      const openTimeAnchor = new Map<string, string>();
-      const corrAnchor = new Map<string, string>();
-
-      tradeLogs.forEach(l => {
-          if (l.parent_entry_id) addEdge(l.entry_id, l.parent_entry_id);
-          if (l.main_entry_id) addEdge(l.entry_id, l.main_entry_id);
-
-          const normSym = normalizeSymbol(l.symbol);
-          if (typeof l.correlationId === 'number' && l.correlationId > 0) {
-              const cKey = `${normSym}_${l.correlationId}`;
-              const existing = corrAnchor.get(cKey);
-              if (existing) addEdge(l.entry_id, existing);
-              else corrAnchor.set(cKey, l.entry_id);
-          }
-
-          if ((l.entry_timestamp || 0) > 0) {
-              const tKey = `${normSym}_${l.direction}_${l.entry_timestamp}`;
-              const existing = openTimeAnchor.get(tKey);
-              if (existing) addEdge(l.entry_id, existing);
-              else openTimeAnchor.set(tKey, l.entry_id);
-          }
-      });
-
-      // 通过活跃持仓补全主-对冲双向关联
-      positions.forEach(pos => {
-          if (!pos.mainPositionId) return;
-          const hedgeLog = tradeLogs.find(l => l.entry_id === pos.entryId || (normalizeSymbol(l.symbol) === normalizeSymbol(pos.symbol) && l.direction === pos.side && l.status === 'OPEN'));
-          const mainLog = tradeLogs.find(l => l.entry_id === pos.mainPositionId || (normalizeSymbol(l.symbol) === normalizeSymbol(pos.symbol) && l.direction !== pos.side && l.status === 'OPEN'));
-          if (hedgeLog && mainLog) addEdge(hedgeLog.entry_id, mainLog.entry_id);
-      });
-
-      const visited = new Set<string>();
-      const components: TradeLog[][] = [];
-
-      tradeLogs.forEach(startLog => {
-          if (visited.has(startLog.entry_id)) return;
-          const queue = [startLog.entry_id];
-          visited.add(startLog.entry_id);
-          const comp: TradeLog[] = [];
-          while (queue.length > 0) {
-              const curId = queue.shift()!;
-              const curLog = byEntryId.get(curId);
-              if (curLog) comp.push(curLog);
-              const neighbors = adj.get(curId);
-              if (neighbors) {
-                  neighbors.forEach(nId => {
-                      if (!visited.has(nId)) {
-                          visited.add(nId);
-                          queue.push(nId);
-                      }
-                  });
-              }
-          }
-          if (comp.length > 0) components.push(comp);
-      });
-
-      return components.map(comp => {
-          const sortedLogs = [...comp].sort((a, b) => (a.entry_timestamp || a.exit_timestamp || 0) - (b.entry_timestamp || b.exit_timestamp || 0));
-          const mainOpenLog =
-              sortedLogs.find(l => l.status === 'OPEN' && !isHedgeLogEntry(l) && !isCutLogEntry(l) && !isRefillLogEntry(l)) ||
-              sortedLogs.find(l => !isHedgeLogEntry(l) && !isCutLogEntry(l) && !isRefillLogEntry(l)) ||
-              sortedLogs[0];
-
-          const normSym = normalizeSymbol(mainOpenLog.symbol);
-          const cycleEntryIds = new Set(sortedLogs.map(l => l.entry_id));
-
-          // 匹配当前仍存活的实盘/模拟持仓
-          const activeLivePositions: Position[] = [];
-          const seenPosIds = new Set<string>();
-          sortedLogs.forEach(l => {
-              if (l.status !== 'OPEN') return;
-              const match = positions.find(p =>
-                  p.entryId === l.entry_id ||
-                  (normalizeSymbol(p.symbol) === normSym && p.side === l.direction && Math.abs((p.entryTime || 0) - (l.entry_timestamp || 0)) < 300000)
-              );
-              if (match && !seenPosIds.has(match.entryId)) {
-                  seenPosIds.add(match.entryId);
-                  activeLivePositions.push(match);
-              }
-          });
-          // 也检查通过 mainPositionId 挂在该周期下的活跃对冲仓位
-          positions.forEach(p => {
-              if (p.mainPositionId && cycleEntryIds.has(p.mainPositionId) && !seenPosIds.has(p.entryId)) {
-                  seenPosIds.add(p.entryId);
-                  activeLivePositions.push(p);
-              }
-          });
-
-          const isActiveCycle = activeLivePositions.length > 0;
-          const hedgeLogs = sortedLogs.filter(isHedgeLogEntry);
-          const cutLogs = sortedLogs.filter(isCutLogEntry);
-          const refillLogs = sortedLogs.filter(isRefillLogEntry);
-          const closedLogs = sortedLogs.filter(l => l.status === 'CLOSED');
-          const hasHedgeInCycle =
-              hedgeLogs.length > 0 ||
-              cutLogs.length > 0 ||
-              activeLivePositions.some(p => p.isHedged || !!p.mainPositionId) ||
-              sortedLogs.some(l => everHedgedIds.has(l.entry_id) || l.exit_reason?.includes('对冲') || l.exit_reason?.includes('解套') || l.exit_reason?.includes('断臂'));
-
-          let grossProfit = 0;
-          let totalLoss = 0;
-          closedLogs.forEach(l => {
-              const p = getAccurateLogPnL(l);
-              if (p > 0) grossProfit += p;
-              else if (p < 0) totalLoss += Math.abs(p);
-          });
-          const realizedNet = grossProfit - totalLoss;
-          const unrealizedPnL = activeLivePositions.reduce((sum, p) => sum + (p.unrealizedPnL || 0), 0);
-          const netProfit = realizedNet + unrealizedPnL;
-
-          const mainSideClosedLogs = closedLogs.filter(l => !isHedgeLogEntry(l) && l.direction === mainOpenLog.direction);
-          const mainClosedCost = mainSideClosedLogs.reduce((sum, l) => sum + (l.cost_usdt || 0), 0);
-          const activeMainPos = activeLivePositions.find(p => p.side === mainOpenLog.direction && !p.mainPositionId) || activeLivePositions[0];
-          const activeMainCost = activeMainPos ? (activeMainPos.amount || 0) * (activeMainPos.entryPrice || 0) : 0;
-          const costUsdt = Math.max(mainOpenLog.cost_usdt || 0, mainClosedCost, activeMainCost);
-
-          const entryPrice = mainOpenLog.entry_price || 0;
-          const fullMainCloses = mainSideClosedLogs.filter(l => !isCutLogEntry(l) && !isRefillLogEntry(l));
-          const latestClosedLog = fullMainCloses[fullMainCloses.length - 1] || mainSideClosedLogs[mainSideClosedLogs.length - 1] || closedLogs[closedLogs.length - 1];
-          const exitPrice = isActiveCycle
-              ? (activeMainPos?.markPrice || activeMainPos?.entryPrice || entryPrice)
-              : (latestClosedLog?.exit_price || latestClosedLog?.entry_price || entryPrice);
-
-          const entryTimestamp = Math.min(...sortedLogs.map(l => l.entry_timestamp || l.exit_timestamp || Date.now()).filter(t => t > 0));
-          const exitTimestamp = !isActiveCycle
-              ? Math.max(...sortedLogs.map(l => l.exit_timestamp || l.entry_timestamp || 0))
-              : undefined;
-
-          const roePercent = costUsdt > 0 ? (netProfit / costUsdt) * 100 : 0;
-          const isAiClose = closedLogs.some(l => l.exit_reason?.includes('AI 智能') || l.exit_reason?.includes('AI智能') || l.exit_reason?.includes('AI逃顶') || l.exit_reason?.toUpperCase().includes('AI'));
-          const collapsedPhantomCount = sortedLogs.reduce((acc, l) => acc + (collapsedCountByLogId.get(l.entry_id) || 0), 0);
-
-          let actionLabel = '单仓位运行中';
-          let actionBadgeClass = 'bg-cyan-900/40 text-cyan-400 border-cyan-500/20';
-          if (isActiveCycle) {
-              if (hasHedgeInCycle) {
-                  actionLabel = '对冲运行中';
-                  actionBadgeClass = 'bg-indigo-900/40 text-indigo-300 border-indigo-500/20';
-              }
-          } else if (hasHedgeInCycle) {
-              if (netProfit >= 0) {
-                  actionLabel = '已解套盈利清仓';
-                  actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
-              } else {
-                  actionLabel = '对冲后亏损清仓';
-                  actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
-              }
-          } else {
-              if (netProfit >= 0) {
-                  actionLabel = '盈利平仓';
-                  actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
-              } else {
-                  actionLabel = '止损平仓';
-                  actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
-              }
-          }
-
-          // 合并事件时间轴去重按时间升序排列，便于详情抽屉一并审计
-          const mergedEventsMap = new Map<string, any>();
-          sortedLogs.forEach(l => {
-              (l.events || []).forEach(ev => {
-                  const k = `${ev.timestamp}_${ev.action}_${ev.price}_${ev.amount}`;
-                  if (!mergedEventsMap.has(k)) mergedEventsMap.set(k, ev);
-              });
-          });
-          const mergedEvents = Array.from(mergedEventsMap.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-
-          const reasonSummary = !isActiveCycle
-              ? (latestClosedLog?.exit_reason || mainOpenLog.exit_reason || (netProfit >= 0 ? '止盈平仓' : '止损平仓'))
-              : (mainOpenLog.exit_reason || mainOpenLog.events?.[0]?.reason || (hasHedgeInCycle ? '防爆对冲保护中' : '策略持仓运行中'));
-
-          const representativeLog: TradeLog = {
-              ...mainOpenLog,
-              status: isActiveCycle ? 'OPEN' : 'CLOSED',
-              entry_timestamp: entryTimestamp,
-              exit_timestamp: exitTimestamp,
-              entry_price: entryPrice,
-              exit_price: exitPrice,
-              cost_usdt: costUsdt,
-              profit_usdt: netProfit,
-              profit_percent: roePercent,
-              exit_reason: reasonSummary,
-              events: mergedEvents.length > 0 ? mergedEvents : mainOpenLog.events
-          };
-
-          return {
-              id: mainOpenLog.entry_id,
-              symbol: mainOpenLog.symbol,
-              direction: mainOpenLog.direction,
-              timeframe: mainOpenLog.timeframe || sortedLogs.find(l => l.timeframe)?.timeframe,
-              entryTimestamp,
-              exitTimestamp,
-              isActiveCycle,
-              hasHedgeInCycle,
-              isAiClose,
-              entryPrice,
-              exitPrice,
-              costUsdt,
-              grossProfit,
-              totalLoss,
-              netProfit,
-              unrealizedPnL,
-              roePercent,
-              cutCount: cutLogs.length,
-              refillCount: refillLogs.length,
-              hedgeCount: hedgeLogs.filter(l => l.status === 'OPEN' || !l.parent_entry_id).length,
-              collapsedPhantomCount,
-              actionLabel,
-              actionBadgeClass,
-              reasonSummary,
-              representativeLog,
-              cycleLogs: sortedLogs
-          };
-      });
-  }, [tradeLogs, positions, everHedgedIds, collapsedCountByLogId]);
 
   const filteredLifecycleEntries = useMemo(() => {
       const trimmedTerm = searchTerm.trim();
@@ -1712,7 +1425,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                 <th className="px-4 py-3">交易对</th>
                                                 <th className="px-4 py-3">时间周期</th>
                                                 <th className="px-4 py-3">方向/杠杆</th>
-                                                <th className="px-4 py-3">开仓价值 (U)</th>
+                                                <th className="px-4 py-3">开仓价值 / 平仓成交额 (U)</th>
                                                 <th className="px-4 py-3">开仓价</th>
                                                 <th className="px-4 py-3">实时价/平仓价</th>
                                                 <th 
@@ -1806,7 +1519,29 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     )}
                                                 </td>
                                                 <td className="px-4 py-3 text-xs font-mono">
-                                                    <div className="font-bold text-slate-200">{entry.costUsdt.toFixed(2)} U</div>
+                                                    {entry.isActiveCycle ? (
+                                                        <>
+                                                            <div className="font-bold text-slate-200">
+                                                                <span className="text-[10px] font-sans font-normal text-cyan-300/90 mr-1">开仓价值</span>
+                                                                {entry.costUsdt.toFixed(2)} U
+                                                            </div>
+                                                            {entry.closeTurnoverUsdt > 0 && (
+                                                                <div className="text-[10px] text-amber-300/80 mt-0.5 font-sans">
+                                                                    已平仓成交: {entry.closeTurnoverUsdt.toFixed(2)} U
+                                                                </div>
+                                                            )}
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <div className="font-bold text-amber-300">
+                                                                <span className="text-[10px] font-sans font-normal text-amber-400/90 mr-1">平仓成交</span>
+                                                                {entry.closeTurnoverUsdt.toFixed(2)} U
+                                                            </div>
+                                                            <div className="text-[10px] text-slate-400 mt-0.5 font-sans">
+                                                                开仓价值: {entry.costUsdt.toFixed(2)} U
+                                                            </div>
+                                                        </>
+                                                    )}
                                                     {entry.collapsedPhantomCount > 0 && (
                                                         <div className="text-[9px] text-amber-400/80 mt-0.5 font-sans">已过滤{entry.collapsedPhantomCount}条重复同步</div>
                                                     )}
@@ -1837,9 +1572,13 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                             {entry.reasonSummary || '-'}
                                                         </span>
                                                         {entry.isActiveCycle ? (
-                                                            <span className="text-[9px] text-indigo-300 font-medium">【进行中周期】</span>
+                                                            <span className="inline-flex items-center gap-1 w-fit text-[9px] bg-emerald-900/30 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-500/30 font-bold animate-pulse">
+                                                                运行中
+                                                            </span>
                                                         ) : (
-                                                            <span className="text-[9px] text-emerald-400 font-medium">【已完结周期】</span>
+                                                            <span className="text-[9px] text-emerald-400 font-medium">
+                                                                {entry.hasHedgeInCycle && entry.netProfit >= 0 ? '【已解套归档】' : '【已完结周期】'}
+                                                            </span>
                                                         )}
                                                     </div>
                                                 </td>
@@ -1875,33 +1614,11 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                 const uniqueKey = `log-${safeEntryId}-${log.status || 'status'}-${safeTime}-${idx}`;
                                 
                                 const activePos = log.status === 'OPEN'
-                                    ? positions.find(p => p.entryId === log.entry_id || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction && (p.amount || 0) > 0.0001 && Math.abs((p.entryTime || 0) - log.entry_timestamp) < 300000))
+                                    ? (getLogClassification(log)?.matchedLivePosition || positions.find(p => p.entryId === log.entry_id || (log.binance_order_id && p.entryId?.endsWith(`_${log.binance_order_id}`)) || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction && (p.amount || 0) > 0)))
                                     : undefined;
                                 const currentPrice = activePos ? activePos.markPrice : (log.exit_price || log.entry_price || 0);
-                                const rawRealizedPnL = log.profit_usdt || 0;
-                                const realizedPnLPct = log.profit_percent || 0;
-
-                                // 🔒【真实盈亏核算对齐】优先按真实持仓成本 (cost_usdt) 与收益率 (profit_percent) 核算最终 USDT 盈亏
-                                // 彻底解决交易所回报单笔 realizedPnl 偏差导致列表误显 0.94U 而实际应为 7.28U 的显示矛盾
-                                const realizedPnL = (() => {
-                                    const cost = log.cost_usdt || 0;
-                                    if (cost > 0 && realizedPnLPct !== undefined && isFinite(realizedPnLPct) && Math.abs(realizedPnLPct) > 0) {
-                                        const expectedPnl = cost * (realizedPnLPct / 100);
-                                        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
-                                            return expectedPnl;
-                                        }
-                                    } else if (cost > 0 && log.entry_price && log.exit_price && log.entry_price > 0) {
-                                        const isLongSide = log.direction === PositionSide.LONG || String(log.direction) === 'LONG';
-                                        const pricePct = isLongSide
-                                            ? ((log.exit_price - log.entry_price) / log.entry_price) * 100
-                                            : ((log.entry_price - log.exit_price) / log.entry_price) * 100;
-                                        const expectedPnl = cost * (pricePct / 100);
-                                        if (Math.abs(expectedPnl - rawRealizedPnL) > 0.3) {
-                                            return expectedPnl;
-                                        }
-                                    }
-                                    return rawRealizedPnL;
-                                })();
+                                const realizedPnL = getAccurateLogPnL(log);
+                                const realizedPnLPct = getAccurateLogPnLPct(log);
 
                                 let recoveryInfo: { netProfit: number, grossProfit: number, totalLoss: number, hedgeCount: number, lastStopLossTime: number } | null = null;
                                 if (activeFilter === 'RECOVERY' && !selectedRecoveryId) {
@@ -2022,178 +1739,19 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                         );
                                     }
 
+                                const classified = getLogClassification(log);
                                 const isClosed = log.status === 'CLOSED';
-                                const hasActivePosition = !isClosed && !!activePos;
-                                const hasClosedLog = tradeLogs.some(l => 
-                                    (l.entry_id === log.entry_id || (normalizeSymbol(l.symbol) === normalizeSymbol(log.symbol) && l.direction === log.direction && (l.exit_timestamp || 0) >= log.entry_timestamp)) && 
-                                    l.status === 'CLOSED'
-                                );
-                                const isCompletedCycle = isClosed || (!hasActivePosition && hasClosedLog);
-
-                                const isRefill = log.entry_id?.includes('_refill_') || log.entry_id?.includes('_dca_') || log.exit_reason?.includes('补仓') || log.exit_reason?.includes('加仓');
-                                const isCut = !isRefill && (log.entry_id?.includes('_cut_') || log.exit_reason?.includes('砍仓') || log.exit_reason?.includes('减仓'));
-                                const isClear = isClosed && !isCut && !isRefill && (
-                                    log.exit_reason?.includes('清仓') || 
-                                    log.exit_reason?.includes('解套') || 
-                                    log.exit_reason?.includes('断臂') || 
-                                    log.exit_reason?.includes('对冲') ||
-                                    log.exit_reason?.includes('平仓') ||
-                                    log.exit_reason?.includes('止盈') ||
-                                    log.exit_reason?.includes('止损') ||
-                                    log.status === 'CLOSED'
-                                );
-
-                                // 判定当前日志属于对冲仓位还是原仓位：
-                                // 对冲仓位的核心特征：有 main_entry_id、或者 entry_id/is_hedge/exit_reason 明确属于防爆对冲单且非原仓位
-                                const isHedgeSide = (
-                                    log.is_hedge === true ||
-                                    !!log.main_entry_id ||
-                                    log.entry_id?.startsWith('HEDGE_') ||
-                                    (log.events?.some(e => e.action?.includes('防爆对冲') && !e.action?.includes('原仓位'))) ||
-                                    (log.exit_reason?.startsWith('防爆对冲') && !log.exit_reason?.includes('原仓位'))
-                                ) && !(log.exit_reason?.includes('原仓位') || log.events?.some(e => e.action?.includes('原仓位') || e.action?.includes('实盘开仓') || e.action?.includes('主仓开仓')));
-
-                                // 检查该币种在历史上或当前是否开启过防爆对冲
-                                const normSym = normalizeSymbol(log.symbol);
-                                const hasEverTriggeredHedge = tradeLogs.some(l => 
-                                    normalizeSymbol(l.symbol) === normSym && 
-                                    (!!l.main_entry_id || l.entry_id?.startsWith('HEDGE_') || l.is_hedge || l.exit_reason?.includes('对冲'))
-                                ) || positions.some(p => 
-                                    normalizeSymbol(p.symbol) === normSym && 
-                                    (p.isHedged || !!p.mainPositionId || (p.hedgeRetries || 0) > 0)
-                                );
-
-                                // 计算当前币种自【最近一次新开仓】过后的对冲周期总盈利与总亏损（包含当次亏损）
-                                const hedgeCycleStats = (() => {
-                                    if (!hasEverTriggeredHedge) return null;
-                                    
-                                    // 1. 获取该币种所有的相关日志（按开仓时间升序排列）
-                                    const symbolLogs = tradeLogs
-                                        .filter(l => normalizeSymbol(l.symbol) === normSym)
-                                        .sort((a, b) => (a.entry_timestamp || 0) - (b.entry_timestamp || 0));
-
-                                    // 2. 找到最近一次【独立主仓新开仓】（非对冲单、无 main_entry_id、无 parent_entry_id，且在当前日志时间戳之前或等于当前日志）
-                                    const currentLogTime = log.entry_timestamp || (log.exit_timestamp || 0);
-                                    let latestNewOpenLog: TradeLog | undefined;
-
-                                    for (let i = symbolLogs.length - 1; i >= 0; i--) {
-                                        const l = symbolLogs[i];
-                                        const lTime = l.entry_timestamp || (l.exit_timestamp || 0);
-                                        if (lTime <= currentLogTime) {
-                                            const isHedge = l.is_hedge === true || !!l.main_entry_id || l.entry_id?.startsWith('HEDGE_');
-                                            const isCutOrRefill = l.entry_id?.includes('_cut_') || l.entry_id?.includes('_refill_') || !!l.parent_entry_id;
-                                            if (!isHedge && !isCutOrRefill) {
-                                                latestNewOpenLog = l;
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    // 统计起始时间戳（自最近一次新开仓以来）
-                                    const startCycleTime = latestNewOpenLog ? (latestNewOpenLog.entry_timestamp || 0) : 0;
-
-                                    // 3. 筛选自该次新开仓以来的所有平仓日志（只统计该轮生命周期，且不超过当前查看日志的时间）
-                                    const cycleLogs = symbolLogs.filter(l => 
-                                        l.status === 'CLOSED' &&
-                                        (l.entry_timestamp || 0) >= startCycleTime &&
-                                        (l.exit_timestamp || l.entry_timestamp || 0) <= (log.exit_timestamp || log.entry_timestamp || Infinity)
-                                    );
-
-                                    let grossProfit = 0;
-                                    let totalLoss = 0;
-                                    let hasCountedCurrentLoss = false;
-
-                                    cycleLogs.forEach(l => {
-                                        const p = getAccurateLogPnL(l);
-                                        if (p > 0) {
-                                            grossProfit += p;
-                                        } else if (p < 0) {
-                                            totalLoss += Math.abs(p);
-                                            if (l.entry_id === log.entry_id) {
-                                                hasCountedCurrentLoss = true;
-                                            }
-                                        }
-                                    });
-
-                                    // 4. 确保在计算总亏损时加上当次亏损（若当前日志本身是亏损且未被累计，或当前持仓产生当次浮亏）
-                                    const currentRealized = realizedPnL;
-                                    if (currentRealized < 0 && !hasCountedCurrentLoss) {
-                                        totalLoss += Math.abs(currentRealized);
-                                    } else if (!isClosed && activePos && (activePos.unrealizedPnL || 0) < 0) {
-                                        // 运行中若有当次浮亏，也加上当次亏损
-                                        totalLoss += Math.abs(activePos.unrealizedPnL);
-                                    }
-
-                                    const netProfit = grossProfit - totalLoss;
-                                    return { grossProfit, totalLoss, netProfit };
-                                })();
-
-                                let actionLabel = '单仓位运行中';
-                                let actionBadgeClass = 'bg-cyan-900/40 text-cyan-400 border-cyan-500/20';
-
-                                if (isClosed) {
-                                    if (isHedgeSide) {
-                                        if (isCut) {
-                                            actionLabel = '防爆对冲砍仓';
-                                            actionBadgeClass = 'bg-orange-900/40 text-orange-400 border-orange-500/20';
-                                        } else if (isRefill) {
-                                            actionLabel = '防爆对冲补仓';
-                                            actionBadgeClass = 'bg-blue-900/40 text-blue-400 border-blue-500/20';
-                                        } else if (log.profit_usdt !== undefined && log.profit_usdt >= 0) {
-                                            actionLabel = '防爆对冲盈利出局';
-                                            actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
-                                        } else {
-                                            actionLabel = '防爆对冲清仓';
-                                            actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
-                                        }
-                                    } else {
-                                        // 原仓位链路
-                                        if (isCut) {
-                                            actionLabel = '原仓位砍仓';
-                                            actionBadgeClass = 'bg-orange-900/40 text-orange-400 border-orange-500/20';
-                                        } else if (isRefill) {
-                                            actionLabel = '原仓位补仓';
-                                            actionBadgeClass = 'bg-blue-900/40 text-blue-400 border-blue-500/20';
-                                        } else if (hasEverTriggeredHedge) {
-                                            const cycleIsNetLoss = (realizedPnL < 0) || (hedgeCycleStats ? hedgeCycleStats.netProfit < 0 : false);
-                                            if (!cycleIsNetLoss) {
-                                                actionLabel = '已解套盈利清仓';
-                                                actionBadgeClass = 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20';
-                                            } else {
-                                                actionLabel = '对冲后亏损清仓';
-                                                actionBadgeClass = 'bg-red-900/40 text-red-400 border-red-500/20';
-                                            }
-                                        } else {
-                                            actionLabel = (realizedPnL >= 0) ? '盈利平仓' : '止损平仓';
-                                            actionBadgeClass = (realizedPnL >= 0) 
-                                                ? 'bg-emerald-900/40 text-emerald-400 border-emerald-500/20' 
-                                                : 'bg-red-900/40 text-red-400 border-red-500/20';
-                                        }
-                                    }
-                                } else {
-                                    // OPEN 状态
-                                    if (isHedgeSide) {
-                                        if (isRefill) {
-                                            actionLabel = '防爆对冲补仓';
-                                            actionBadgeClass = 'bg-blue-900/40 text-blue-400 border-blue-500/20';
-                                        } else {
-                                            actionLabel = '对冲运行中';
-                                            actionBadgeClass = 'bg-purple-900/40 text-purple-400 border-purple-500/20';
-                                        }
-                                    } else {
-                                        if (isRefill) {
-                                            actionLabel = (log.entry_id?.includes('_dca_') || log.exit_reason?.includes('智能补仓')) ? '智能补仓' : '原仓位补仓';
-                                            actionBadgeClass = 'bg-blue-900/40 text-blue-400 border-blue-500/20';
-                                        } else if (hasEverTriggeredHedge) {
-                                            // 开启对冲后，原新开仓标记明确展示为【对冲运行中】
-                                            actionLabel = '对冲运行中';
-                                            actionBadgeClass = 'bg-indigo-900/40 text-indigo-300 border-indigo-500/20';
-                                        } else {
-                                            actionLabel = '单仓位运行中';
-                                            actionBadgeClass = 'bg-cyan-900/40 text-cyan-400 border-cyan-500/20';
-                                        }
-                                    }
-                                }
+                                const isRefill = classified ? classified.isRefill : isRefillLogEntry(log);
+                                const isCut = classified ? classified.isCut : isCutLogEntry(log);
+                                const isHedgeSide = classified ? classified.isHedgeSide : isHedgeLogEntry(log);
+                                const hasEverTriggeredHedge = classified ? classified.isHedgeCycle : false;
+                                const canShowRunning = classified ? classified.canShowRunning : (!isClosed && !isRefill && !isCut && !!activePos);
+                                const isCompletedCycle = classified ? classified.isCycleSettled : isClosed;
+                                const isFinalCloseRecord = classified ? (classified.role === 'MAIN_CLOSE' || classified.role === 'HEDGE_CLOSE') : (isClosed && !isCut && !isRefill);
+                                const isClear = isFinalCloseRecord;
+                                const hedgeCycleStats = (hasEverTriggeredHedge && classified) ? classified.cycleStats : null;
+                                const actionLabel = classified?.actionLabel || (isClosed ? '已平仓结算' : '已开仓归档');
+                                const actionBadgeClass = classified?.actionBadgeClass || 'bg-slate-800 text-slate-300 border-slate-700';
 
                                 return (
                                     <tr key={uniqueKey} className={`transition-colors ${selectedLog === log ? 'bg-indigo-900/30' : 'hover:bg-slate-800/30'} ${isGrouped ? 'bg-indigo-900/10' : ''} ${!!log.main_entry_id ? 'bg-blue-900/10' : ''} ${!!log.parent_entry_id ? 'bg-purple-900/10' : ''}`}>
@@ -2206,12 +1764,14 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     <span className="font-bold text-red-300">{new Date(log.exit_timestamp || Date.now()).toLocaleString()}</span>
                                                     <div className="flex items-center gap-1.5 flex-wrap">
                                                         <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold ${actionBadgeClass}`}>{actionLabel}</span>
-                                                        <span className="text-[9px] text-slate-500">持仓: {getDuration(log.entry_timestamp, log.exit_timestamp)}</span>
+                                                        {!isCut && <span className="text-[9px] text-slate-500">持仓: {getDuration(log.entry_timestamp, log.exit_timestamp)}</span>}
                                                     </div>
-                                                    {isCompletedCycle && (
+                                                    {isCompletedCycle && !isCut && (
                                                         <div className="mt-0.5">
                                                             <span className="text-[9px] text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-1.5 py-0.5 rounded font-medium inline-block whitespace-normal">
-                                                                【已完结仓位，和以后再次开仓无任何关系】
+                                                                {hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0
+                                                                    ? '【防爆周期已解套完结】'
+                                                                    : '【已完结仓位，和以后再次开仓无任何关系】'}
                                                             </span>
                                                         </div>
                                                     )}
@@ -2221,16 +1781,22 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     <span className="font-bold text-emerald-300">{new Date(log.entry_timestamp).toLocaleString()}</span>
                                                     <div className="flex items-center gap-1.5 flex-wrap">
                                                         <span className={`text-[9px] px-1.5 py-0.5 rounded border font-bold ${actionBadgeClass}`}>{actionLabel}</span>
-                                                        {!hasActivePosition && isCompletedCycle ? (
-                                                            <span className="text-[9px] text-slate-400 bg-slate-800 px-1 py-0.5 rounded border border-slate-700">已完结·历史记录</span>
+                                                        {isRefill ? (
+                                                            <span className="text-[9px] text-blue-300 bg-blue-950/60 px-1.5 py-0.5 rounded border border-blue-500/30 font-medium">补仓已执行</span>
+                                                        ) : canShowRunning ? (
+                                                            <span className="text-[9px] text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-500/30 font-bold">当前进行中</span>
                                                         ) : (
-                                                            <span className="text-[9px] text-emerald-400 bg-emerald-950/60 px-1 py-0.5 rounded border border-emerald-500/30">当前进行中</span>
+                                                            <span className={`text-[9px] px-1.5 py-0.5 rounded border ${classified?.statusText === '正在对冲中' ? (classified?.statusBadgeClass || 'bg-indigo-900/40 text-indigo-300 border-indigo-500/30 font-bold') : 'text-slate-400 bg-slate-800 border-slate-700'}`}>
+                                                                {classified?.statusText || '已完结·历史记录'}
+                                                            </span>
                                                         )}
                                                     </div>
-                                                    {isCompletedCycle && (
+                                                    {!isRefill && isCompletedCycle && (
                                                         <div className="mt-0.5">
                                                             <span className="text-[9px] text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-1.5 py-0.5 rounded font-medium inline-block whitespace-normal">
-                                                                【已完结仓位，和以后再次开仓无任何关系】
+                                                                {hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0
+                                                                    ? '【防爆周期已解套完结】'
+                                                                    : '【已完结仓位，和以后再次开仓无任何关系】'}
                                                             </span>
                                                         </div>
                                                     )}
@@ -2248,7 +1814,17 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         <span className="text-[11px] text-amber-300/80 font-normal ml-1">({getCoinChineseName(log.symbol)})</span>
                                                     )}
                                                     <span className="text-[10px] text-slate-400 ml-1">
-                                                        ({isRefill ? (log.entry_id?.includes('_dca_') || log.exit_reason?.includes('智能补仓') ? '智能补仓' : (isHedgeSide ? '防爆对冲补仓' : '原仓位补仓')) : (isCut ? (isHedgeSide ? '防爆对冲砍仓' : '原仓位砍仓') : (isHedgeSide ? '防爆对冲仓位' : (hasEverTriggeredHedge ? '原仓位' : '新开仓位')))})
+                                                        ({classified?.role === 'PROCESS_REFILL'
+                                                            ? (classified.isDca ? '智能补仓' : (isHedgeSide ? '防爆对冲补仓' : '原仓位补仓'))
+                                                            : classified?.role === 'PROCESS_CUT'
+                                                                ? (isHedgeSide ? '防爆对冲砍仓' : '原仓位砍仓')
+                                                                : classified?.role === 'HEDGE_CLOSE'
+                                                                    ? '对冲仓最终平仓'
+                                                                    : classified?.role === 'MAIN_CLOSE'
+                                                                        ? (hasEverTriggeredHedge ? '原主仓最终平仓' : '平仓结算')
+                                                                        : isHedgeSide
+                                                                            ? '防爆对冲开仓'
+                                                                            : (hasEverTriggeredHedge ? '原主仓开仓' : '新开仓位')})
                                                     </span>
                                                 </span>
                                                 <button onClick={(e) => { e.stopPropagation(); handleSearchChange(log.symbol); handleFilterChange('ALL'); setViewMode('RAW'); }} className="p-1 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all" title="查看流水"><Clock size={12} /></button>
@@ -2293,59 +1869,86 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                             ) : null}
                                         </td>
                                         <td className="px-4 py-3 text-xs font-mono">
-                                            <div className="font-bold text-slate-200">
-                                                {(() => {
-                                                    // 1. 补仓/砍仓/子单记录：优先展示本次订单实际发生的真实 USDT 价值 (如 6U, 12U, 24U)
-                                                    if (isRefill || isCut || !!log.parent_entry_id) {
-                                                        if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
-                                                            return `${log.cost_usdt.toFixed(2)} U`;
-                                                        }
-                                                        if (log.current_amount !== undefined && log.entry_price) {
-                                                            return `${(log.current_amount * log.entry_price).toFixed(2)} U`;
-                                                        }
-                                                        return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
-                                                    }
-                                                    // 2. 主新开仓位条目：优先展示初始开仓成本 cost_usdt
-                                                    if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
-                                                        return `${log.cost_usdt.toFixed(2)} U`;
-                                                    }
-                                                    if (activePos && log.status === 'OPEN') {
-                                                        const remainingCost = (activePos.amount ?? 0) * (activePos.entryPrice || log.entry_price || 1);
-                                                        return `${remainingCost.toFixed(2)} U`;
-                                                    }
-                                                    if (log.status === 'OPEN' && log.current_amount !== undefined && log.entry_price) {
-                                                        const remainingCost = log.current_amount * log.entry_price;
-                                                        return `${remainingCost.toFixed(2)} U`;
-                                                    }
-                                                    return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
-                                                })()}
-                                            </div>
-                                            {(() => {
-                                                if (isRefill || isCut || !!log.parent_entry_id) {
-                                                    if (log.current_amount !== undefined && log.current_amount !== null) {
-                                                        return (
+                                            {isClosed ? (() => {
+                                                const effectiveSliceCost = getEffectiveSliceCostUsdt(log);
+                                                const closeTurnover = getCloseTurnoverUsdt(log);
+                                                const closedQty = getClosedLogQty(log);
+                                                return (
+                                                    <>
+                                                        <div className="font-bold text-amber-300">
+                                                            <span className="text-[10px] font-sans font-normal text-amber-400/90 mr-1">平仓成交</span>
+                                                            {closeTurnover.toFixed(2)} U
+                                                        </div>
+                                                        <div className="text-[10px] text-slate-400 mt-0.5 font-sans">
+                                                            开仓成本: {effectiveSliceCost.toFixed(2)} U
+                                                        </div>
+                                                        {closedQty > 0 && (
                                                             <div className="text-[10px] text-blue-400/80 mt-0.5 font-sans">
-                                                                {isRefill ? '本次加仓' : '本次变动'}: {(log.current_amount ?? 0).toFixed(4)}
+                                                                {isCut || !!log.parent_entry_id ? '本次变动' : '平仓数量'}: {closedQty.toFixed(4)}
                                                             </div>
-                                                        );
-                                                    }
-                                                } else {
-                                                    const displayAmount = (activePos && log.status === 'OPEN') ? activePos.amount : log.current_amount;
-                                                    if (displayAmount !== undefined && displayAmount !== null) {
-                                                        return (
-                                                            <div className="text-[10px] text-slate-500 mt-0.5 font-sans">
-                                                                最新持仓: {(displayAmount ?? 0).toFixed(4)}
-                                                            </div>
-                                                        );
-                                                    }
-                                                }
-                                                return null;
-                                            })()}
+                                                        )}
+                                                    </>
+                                                );
+                                            })() : (
+                                                <>
+                                                    <div className="font-bold text-slate-200">
+                                                        <span className="text-[10px] font-sans font-normal text-cyan-300/90 mr-1">
+                                                            {isRefill ? '加仓价值' : '开仓价值'}
+                                                        </span>
+                                                        {(() => {
+                                                            // 1. 补仓/子单记录：优先展示本次订单实际发生的真实 USDT 价值
+                                                            if (isRefill || isCut || !!log.parent_entry_id) {
+                                                                if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
+                                                                    return `${log.cost_usdt.toFixed(2)} U`;
+                                                                }
+                                                                if (log.current_amount !== undefined && log.entry_price) {
+                                                                    return `${(log.current_amount * log.entry_price).toFixed(2)} U`;
+                                                                }
+                                                                return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
+                                                            }
+                                                            // 2. 主新开仓位条目：优先展示初始开仓成本 cost_usdt
+                                                            if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
+                                                                return `${log.cost_usdt.toFixed(2)} U`;
+                                                            }
+                                                            if (activePos && log.status === 'OPEN') {
+                                                                const remainingCost = (activePos.amount ?? 0) * (activePos.entryPrice || log.entry_price || 1);
+                                                                return `${remainingCost.toFixed(2)} U`;
+                                                            }
+                                                            if (log.status === 'OPEN' && log.current_amount !== undefined && log.entry_price) {
+                                                                const remainingCost = log.current_amount * log.entry_price;
+                                                                return `${remainingCost.toFixed(2)} U`;
+                                                            }
+                                                            return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
+                                                        })()}
+                                                    </div>
+                                                    {(() => {
+                                                        if (isRefill || isCut || !!log.parent_entry_id) {
+                                                            if (log.current_amount !== undefined && log.current_amount !== null) {
+                                                                return (
+                                                                    <div className="text-[10px] text-blue-400/80 mt-0.5 font-sans">
+                                                                        {isRefill ? '本次加仓' : '本次变动'}: {(log.current_amount ?? 0).toFixed(4)}
+                                                                    </div>
+                                                                );
+                                                            }
+                                                        } else {
+                                                            const displayAmount = (activePos && log.status === 'OPEN') ? activePos.amount : log.current_amount;
+                                                            if (displayAmount !== undefined && displayAmount !== null) {
+                                                                return (
+                                                                    <div className="text-[10px] text-slate-500 mt-0.5 font-sans">
+                                                                        最新持仓: {(displayAmount ?? 0).toFixed(4)}
+                                                                    </div>
+                                                                );
+                                                            }
+                                                        }
+                                                        return null;
+                                                    })()}
+                                                </>
+                                            )}
                                         </td>
                                         <td className="px-4 py-3 font-mono text-xs">{(log.entry_price ?? 0).toFixed(8)}</td>
                                         <td className="px-4 py-3 font-mono text-xs text-slate-300">{currentPrice > 0 ? currentPrice.toFixed(8) : '-'}</td>
-                                        <td className={`px-4 py-3 font-mono font-bold ${log.status === 'CLOSED' ? ((activeFilter === 'RECOVERY' && recoveryInfo !== null) ? (recoveryInfo.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400') : ((isClear && hasEverTriggeredHedge && hedgeCycleStats) ? (hedgeCycleStats.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400') : (realizedPnL > 0 ? 'text-emerald-400' : 'text-red-400'))) : (activePos ? (activePos.unrealizedPnL > 0 ? 'text-emerald-400' : 'text-red-400') : 'text-slate-500')}`}>
-                                            {log.status === 'CLOSED' ? (
+                                        <td className={`px-4 py-3 font-mono font-bold ${isClosed ? ((activeFilter === 'RECOVERY' && recoveryInfo !== null) ? (recoveryInfo.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400') : ((isClear && hasEverTriggeredHedge && hedgeCycleStats) ? (hedgeCycleStats.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400') : (realizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'))) : (isRefill ? 'text-blue-400' : (canShowRunning && activePos ? (activePos.unrealizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400') : 'text-slate-500'))}`}>
+                                            {isClosed ? (
                                                 <>
                                                     {activeFilter === 'RECOVERY' && recoveryInfo !== null ? (
                                                         <div className="flex flex-col items-start gap-1">
@@ -2363,39 +1966,42 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                             </div>
                                                         </div>
                                                     ) : (isClear && hasEverTriggeredHedge && hedgeCycleStats) ? (
-                                                        realizedPnL >= 0 ? (
-                                                            <div className="flex flex-col items-start gap-1">
-                                                                <div className="text-emerald-400 font-bold text-xs whitespace-nowrap">
-                                                                    总盈利: +{hedgeCycleStats.grossProfit.toFixed(2)} U
-                                                                </div>
-                                                                <div className="flex items-center gap-1 text-[10px] font-mono whitespace-nowrap">
-                                                                    <span className="text-slate-400">净盈利:</span>
-                                                                    <span className={`font-bold ${hedgeCycleStats.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                                                        {hedgeCycleStats.netProfit > 0 ? '+' : ''}{hedgeCycleStats.netProfit.toFixed(2)} U
-                                                                    </span>
-                                                                </div>
-                                                                <div className={`text-[9px] font-normal ${realizedPnLPct > 0 ? 'text-emerald-600' : 'text-red-600'}`}>
-                                                                    ROE: {realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%
-                                                                </div>
+                                                        <div className="flex flex-col items-start gap-1">
+                                                            <div className={`font-bold text-xs whitespace-nowrap ${realizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                                本仓: {realizedPnL > 0 ? '+' : ''}{realizedPnL.toFixed(2)} U
+                                                                <span className="text-[9px] font-normal ml-1 opacity-80">
+                                                                    ({realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%)
+                                                                </span>
                                                             </div>
-                                                        ) : (
-                                                            <div className="flex flex-col items-start gap-1">
-                                                                <div className="text-red-400 font-bold text-xs whitespace-nowrap">
-                                                                    总亏损: -{hedgeCycleStats.totalLoss.toFixed(2)} U
-                                                                </div>
-                                                                <div className={`text-[9px] font-normal ${realizedPnLPct > 0 ? 'text-emerald-600' : 'text-red-600'}`}>
-                                                                    ROE: {realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%
-                                                                </div>
+                                                            <div className="flex items-center gap-1 text-[10px] font-mono font-normal whitespace-nowrap">
+                                                                <span className="text-emerald-500">总盈+{hedgeCycleStats.grossProfit.toFixed(2)}</span>
+                                                                <span className="text-slate-500">/</span>
+                                                                <span className="text-red-400">总亏-{hedgeCycleStats.totalLoss.toFixed(2)}</span>
                                                             </div>
-                                                        )
+                                                            <div className="flex items-center gap-1 text-[10px] font-mono whitespace-nowrap">
+                                                                <span className="text-slate-400 font-normal">周期净盈亏:</span>
+                                                                <span className={`font-bold ${hedgeCycleStats.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                                    {hedgeCycleStats.netProfit > 0 ? '+' : ''}{hedgeCycleStats.netProfit.toFixed(2)} U
+                                                                </span>
+                                                            </div>
+                                                        </div>
                                                     ) : (
                                                         <>
-                                                            <div>{realizedPnL > 0 ? '+' : ''}{realizedPnL.toFixed(2)}</div>
-                                                            <div className={`text-[10px] font-normal ${realizedPnLPct > 0 ? 'text-emerald-600' : 'text-red-600'}`}>{realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%</div>
+                                                            <div>{realizedPnL > 0 ? '+' : ''}{realizedPnL.toFixed(2)} U</div>
+                                                            <div className={`text-[10px] font-normal ${realizedPnLPct >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>{realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%</div>
                                                         </>
                                                     )}
                                                 </>
-                                            ) : activePos ? (
+                                            ) : isRefill ? (
+                                                <div className="flex flex-col items-start gap-0.5">
+                                                    <span className="text-[11px] font-bold text-blue-300">
+                                                        +{(log.cost_usdt || 0).toFixed(2)} U
+                                                    </span>
+                                                    <span className="text-[9px] font-normal text-blue-400/80 border border-blue-500/30 bg-blue-950/40 px-1.5 py-0.5 rounded">
+                                                        补仓已执行
+                                                    </span>
+                                                </div>
+                                            ) : canShowRunning && activePos ? (
                                                 <div className="flex flex-col">
                                                     <div className="flex items-center gap-2">
                                                         <div>
@@ -2463,7 +2069,13 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         </div>
                                                     )}
                                                 </div>
-                                            ) : <span className="text-slate-600">-</span>}
+                                            ) : canShowRunning ? (
+                                                <span className="text-[9px] bg-indigo-900/40 text-indigo-300 px-1.5 py-0.5 rounded border border-indigo-500/30 whitespace-nowrap">运行中</span>
+                                            ) : classified?.statusText === '正在对冲中' ? (
+                                                <span className="text-[9px] bg-indigo-900/40 text-indigo-300 px-1.5 py-0.5 rounded border border-indigo-500/30 font-bold whitespace-nowrap">正在对冲中</span>
+                                            ) : (
+                                                <span className="text-[10px] font-normal text-slate-400">{classified?.statusText || '已归档'}</span>
+                                            )}
                                         </td>
                                         <td className="px-4 py-3 text-xs">
                                             {(() => {
@@ -2552,6 +2164,11 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         <div className="flex flex-col gap-1">
                                                             <div className="flex items-center gap-1 flex-wrap">
                                                                 {isGrouped && <Link size={10} className="text-indigo-400" />}
+                                                                {isCut && (
+                                                                    <span className="bg-orange-950/60 text-orange-300 px-1.5 py-0.5 rounded border border-orange-500/30 font-bold text-[10px] whitespace-nowrap">
+                                                                        {actionLabel}
+                                                                    </span>
+                                                                )}
                                                                 {recoveryInfo !== null && (
                                                                     <span className="text-[10px] bg-amber-900/40 text-amber-400 px-1.5 py-0.5 rounded border border-amber-500/30 whitespace-nowrap font-bold">
                                                                         最终解套盈利: {((recoveryInfo?.netProfit) ?? 0).toFixed(2)} U
@@ -2562,10 +2179,30 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                                 </span>
                                                             </div>
                                                             {structuredOpen && renderStructuredChips(true)}
-                                                            <span className="text-[9px] text-emerald-400 font-medium">【已完结仓位】</span>
+                                                            <span className={`text-[9px] font-medium ${!isCompletedCycle && !isCut ? 'text-indigo-300' : 'text-emerald-400'}`}>
+                                                                {isCut
+                                                                    ? '【砍仓已执行】'
+                                                                    : (!isCompletedCycle
+                                                                        ? '【正在对冲中】'
+                                                                        : (hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0 ? '【已解套结算】' : '【已完结仓位】'))}
+                                                            </span>
                                                         </div>
                                                     );
-                                                } else if (hasActivePosition) {
+                                                } else if (isRefill) {
+                                                    return (
+                                                        <div className="flex flex-col gap-1">
+                                                            <div className="flex items-center gap-1 flex-wrap">
+                                                                <span className="bg-blue-950/60 text-blue-300 px-1.5 py-0.5 rounded border border-blue-500/30 font-bold text-[10px] whitespace-nowrap">
+                                                                    {actionLabel}
+                                                                </span>
+                                                                <span className="text-slate-300 bg-slate-800/60 px-1.5 py-0.5 rounded border border-slate-700/60 font-medium" title={displayReason}>
+                                                                    {displayReason ? (displayReason.length > 24 ? displayReason.substring(0, 24) + '...' : displayReason) : '-'}
+                                                                </span>
+                                                            </div>
+                                                            <span className="text-[9px] text-blue-400 font-medium">【已执行·过程流水】</span>
+                                                        </div>
+                                                    );
+                                                } else if (canShowRunning) {
                                                     return (
                                                         <div className="flex flex-col gap-1">
                                                             <div className="flex items-center gap-1 flex-wrap">
@@ -2593,8 +2230,8 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     return (
                                                         <div className="flex flex-col gap-1">
                                                             <div className="flex items-center gap-1 flex-wrap">
-                                                                <span className="bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded border border-slate-700 text-[10px] whitespace-nowrap">
-                                                                    历史开仓
+                                                                <span className={`px-1.5 py-0.5 rounded border text-[10px] whitespace-nowrap font-bold ${classified?.statusBadgeClass || 'bg-slate-800 text-slate-400 border-slate-700'}`}>
+                                                                    {classified?.statusText || '历史开仓'}
                                                                 </span>
                                                                 {structuredOpen ? (
                                                                     <span className="bg-cyan-950/70 text-cyan-300 px-1.5 py-0.5 rounded border border-cyan-500/40 font-semibold text-[10px] whitespace-nowrap">
@@ -2611,7 +2248,11 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                                 )}
                                                             </div>
                                                             {structuredOpen && renderStructuredChips(false)}
-                                                            <span className="text-[9px] text-emerald-400 font-medium">【已完结仓位】</span>
+                                                            <span className={`text-[9px] font-medium ${isCompletedCycle ? 'text-emerald-400' : 'text-indigo-300'}`}>
+                                                                {isCompletedCycle
+                                                                    ? (hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0 ? '【已解套归档】' : '【已完结仓位】')
+                                                                    : (hasEverTriggeredHedge ? '【正在对冲中】' : '【持仓运行中】')}
+                                                            </span>
                                                         </div>
                                                     );
                                                 }
@@ -2696,21 +2337,40 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                             <div className="bg-slate-950/70 rounded-xl border border-indigo-500/40 p-3 space-y-2.5">
                                 <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                                     <span className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
-                                        <Layers size={13} /> 周期阶段明细（原始独立落库记录）
+                                        <Layers size={13} />
+                                        {selectedLifecycle.hasHedgeInCycle ? '防爆对冲周期全阶段明细' : '普通开平仓周期明细'}
                                     </span>
-                                    <span className={`text-[11px] font-mono font-bold ${selectedLifecycle.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                        周期净盈亏: {selectedLifecycle.netProfit > 0 ? '+' : ''}{selectedLifecycle.netProfit.toFixed(2)} U
-                                    </span>
+                                    <div className="flex items-center gap-2">
+                                        {selectedLifecycle.hasHedgeInCycle && (
+                                            <span className="text-[10px] font-mono text-slate-400">
+                                                <span className="text-emerald-400">+{selectedLifecycle.grossProfit.toFixed(2)}</span>
+                                                <span className="mx-1">/</span>
+                                                <span className="text-red-400">-{selectedLifecycle.totalLoss.toFixed(2)}</span>
+                                            </span>
+                                        )}
+                                        <span className={`text-[11px] font-mono font-bold ${selectedLifecycle.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                            周期净盈亏: {selectedLifecycle.netProfit > 0 ? '+' : ''}{selectedLifecycle.netProfit.toFixed(2)} U
+                                        </span>
+                                    </div>
                                 </div>
                                 <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
                                     {selectedLifecycle.cycleLogs.map((subLog, sIdx) => {
-                                        const subCut = isCutLogEntry(subLog);
-                                        const subRefill = isRefillLogEntry(subLog);
-                                        const subHedge = isHedgeLogEntry(subLog);
+                                        const subCls = getLogClassification(subLog);
+                                        const subCut = subCls ? subCls.isCut : isCutLogEntry(subLog);
+                                        const subRefill = subCls ? subCls.isRefill : isRefillLogEntry(subLog);
+                                        const subHedge = subCls ? subCls.isHedgeSide : isHedgeLogEntry(subLog);
                                         const subPnl = subLog.status === 'CLOSED' ? getAccurateLogPnL(subLog) : null;
-                                        const stepTag = subLog.status === 'OPEN'
-                                            ? (subRefill ? '补仓开仓' : subHedge ? '防爆对冲开仓' : '主仓开仓')
-                                            : (subCut ? '断臂/减仓' : subRefill ? '补仓记录' : subHedge ? '防爆对冲平仓' : '平仓结算');
+                                        const stepTag = subCls?.role === 'MAIN_OPEN'
+                                            ? '原主仓开仓'
+                                            : subCls?.role === 'HEDGE_OPEN'
+                                                ? '防爆对冲开仓'
+                                                : subCls?.role === 'PROCESS_CUT'
+                                                    ? (subHedge ? '防爆对冲砍仓' : '原仓位砍仓')
+                                                    : subCls?.role === 'PROCESS_REFILL'
+                                                        ? (subCls.isDca ? '智能补仓' : (subHedge ? '防爆对冲补仓' : '原仓位补仓'))
+                                                        : subCls?.role === 'HEDGE_CLOSE'
+                                                            ? '对冲仓位最终平仓'
+                                                            : (selectedLifecycle.hasHedgeInCycle ? '原主仓最终平仓' : '最终平仓结算');
                                         return (
                                             <div key={`${subLog.entry_id}-${sIdx}`} className="bg-slate-900/90 border border-slate-800 rounded-lg p-2 text-[11px] space-y-1">
                                                 <div className="flex items-center justify-between gap-2">
@@ -2733,13 +2393,21 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                         <span className={`font-mono font-bold ${subPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                                                             {subPnl > 0 ? '+' : ''}{subPnl.toFixed(2)} U
                                                         </span>
+                                                    ) : subCls?.canShowRunning ? (
+                                                        <span className="text-[10px] bg-emerald-900/40 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded font-bold animate-pulse">
+                                                            运行中
+                                                        </span>
                                                     ) : (
-                                                        <span className="text-[10px] text-cyan-400">OPEN</span>
+                                                        <span className={`text-[10px] px-1.5 py-0.5 rounded border ${subCls?.statusBadgeClass || 'bg-slate-800 text-slate-400 border-slate-700'}`}>
+                                                            {subCls?.statusText || '已完结'}
+                                                        </span>
                                                     )}
                                                 </div>
                                                 <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono flex-wrap gap-2">
                                                     <span>
-                                                        价值 {(subLog.cost_usdt || 0).toFixed(2)} U | {subLog.status === 'CLOSED' ? `均价 ${(subLog.entry_price || 0).toFixed(6)} → ${(subLog.exit_price || 0).toFixed(6)}` : `开仓价 ${(subLog.entry_price || 0).toFixed(6)}`}
+                                                        {subLog.status === 'CLOSED'
+                                                            ? `平仓成交额 ${getCloseTurnoverUsdt(subLog).toFixed(2)} U (开仓成本 ${getEffectiveSliceCostUsdt(subLog).toFixed(2)} U) | 均价 ${(subLog.entry_price || 0).toFixed(6)} → ${(subLog.exit_price || 0).toFixed(6)}`
+                                                            : `开仓价值 ${(subLog.cost_usdt || 0).toFixed(2)} U | 开仓价 ${(subLog.entry_price || 0).toFixed(6)}`}
                                                     </span>
                                                     <span className="text-slate-500">
                                                         {subLog.binance_order_id ? `订单号: ${subLog.binance_order_id}` : `ID: ${String(subLog.entry_id).slice(-8)}`}
@@ -2981,7 +2649,16 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
 
                         <div className="grid grid-cols-2 gap-4 bg-slate-800/30 p-2 rounded border border-slate-700">
                             <div><span className="text-xs text-slate-500 block mb-1">开仓时间</span><p className="font-mono text-slate-300 text-xs">{new Date(selectedLog.entry_timestamp).toLocaleString()}</p></div>
-                            <div><span className="text-xs text-slate-500 block mb-1">平仓时间</span><p className="font-mono text-slate-300 text-xs">{selectedLog.exit_timestamp ? new Date(selectedLog.exit_timestamp).toLocaleString() : '持仓中'}</p></div>
+                            <div>
+                                <span className="text-xs text-slate-500 block mb-1">平仓/状态时间</span>
+                                <p className="font-mono text-slate-300 text-xs">
+                                    {selectedLog.exit_timestamp
+                                        ? new Date(selectedLog.exit_timestamp).toLocaleString()
+                                        : (getLogClassification(selectedLog)?.canShowRunning
+                                            ? '运行中（未平仓）'
+                                            : (getLogClassification(selectedLog)?.statusText || '已完结归档'))}
+                                </p>
+                            </div>
                         </div>
                         <div><span className="text-xs text-slate-500 uppercase">交易 ID</span><p className="font-mono text-slate-400 text-xs break-all">{selectedLog.entry_id}</p></div>
                         <div className="grid grid-cols-2 gap-4">
@@ -3018,46 +2695,63 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                              <div><span className="text-xs text-slate-500">开仓均价</span><p className="font-mono text-white">{(selectedLog.entry_price ?? 0).toFixed(8)}</p></div>
                              <div><span className="text-xs text-slate-500">平仓价</span><p className="font-mono text-white">{selectedLog.exit_price?.toFixed(8) || '-'}</p></div>
                         </div>
+                        {selectedLog.status !== 'CLOSED' && (
+                            <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
+                                <div>
+                                    <span className="text-xs text-slate-500">开仓价值</span>
+                                    <p className="font-mono font-bold text-slate-200">{(selectedLog.cost_usdt || 0).toFixed(2)} U</p>
+                                </div>
+                                {selectedLog.current_amount !== undefined && selectedLog.current_amount > 0 && (
+                                    <div>
+                                        <span className="text-xs text-slate-500">持仓/变动数量</span>
+                                        <p className="font-mono text-slate-300">{selectedLog.current_amount.toFixed(4)}</p>
+                                    </div>
+                                )}
+                            </div>
+                        )}
                         {selectedLog.status === 'CLOSED' && (() => {
-                            const cost = selectedLog.cost_usdt || 0;
-                            const rawPnl = selectedLog.profit_usdt || 0;
-                            const rawPct = selectedLog.profit_percent || 0;
-                            let displayPnl = rawPnl;
-                            let displayPct = rawPct;
-
-                            if (cost > 0 && selectedLog.entry_price && selectedLog.exit_price && selectedLog.entry_price > 0) {
-                                const isLongSide = selectedLog.direction === PositionSide.LONG || String(selectedLog.direction) === 'LONG';
-                                const pricePct = isLongSide
-                                    ? ((selectedLog.exit_price - selectedLog.entry_price) / selectedLog.entry_price) * 100
-                                    : ((selectedLog.entry_price - selectedLog.exit_price) / selectedLog.entry_price) * 100;
-                                const expectedPnl = cost * (pricePct / 100);
-                                if (Math.abs(expectedPnl - rawPnl) > 0.3) {
-                                    displayPnl = expectedPnl;
-                                    displayPct = pricePct;
-                                }
-                            } else if (cost > 0 && rawPct !== 0 && isFinite(rawPct)) {
-                                const expectedPnl = cost * (rawPct / 100);
-                                if (Math.abs(expectedPnl - rawPnl) > 0.3) {
-                                    displayPnl = expectedPnl;
-                                }
-                            }
+                            const effectiveCost = getEffectiveSliceCostUsdt(selectedLog);
+                            const closeTurnover = getCloseTurnoverUsdt(selectedLog);
+                            const closedQty = getClosedLogQty(selectedLog);
+                            const displayPnl = getAccurateLogPnL(selectedLog);
+                            const displayPct = getAccurateLogPnLPct(selectedLog);
 
                             return (
-                                <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
-                                    <div>
-                                        <span className="text-xs text-slate-500">实际结算盈亏</span>
-                                        <p className={`font-mono font-bold text-sm ${displayPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                            {displayPnl >= 0 ? '+' : ''}{displayPnl.toFixed(2)} U {displayPct !== 0 && `(${displayPct >= 0 ? '+' : ''}${displayPct.toFixed(2)}%)`}
-                                        </p>
-                                    </div>
-                                    {activeFilter === 'RECOVERY' && recoveryStats.map.get(selectedLog.symbol) && (
+                                <div className="space-y-2">
+                                    <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
                                         <div>
-                                            <span className="text-xs text-indigo-300">最终解套净赚</span>
-                                            <p className={`font-mono font-bold ${(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                                {(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0) >= 0 ? '+' : ''}{(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0).toFixed(2)} U
+                                            <span className="text-xs text-slate-500">平仓成交额 (数量 × 平仓价)</span>
+                                            <p className="font-mono font-bold text-amber-300 text-sm">
+                                                {closeTurnover.toFixed(2)} U
+                                                {closedQty > 0 && <span className="text-[11px] font-normal text-slate-400 ml-1.5">(量 {closedQty.toFixed(4)})</span>}
                                             </p>
                                         </div>
-                                    )}
+                                        <div>
+                                            <span className="text-xs text-slate-500">对应开仓成本 (数量 × 开仓价)</span>
+                                            <p className="font-mono font-bold text-slate-200 text-sm">{effectiveCost.toFixed(2)} U</p>
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
+                                        <div>
+                                            <span className="text-xs text-slate-500">实际结算盈亏</span>
+                                            <p className={`font-mono font-bold text-sm ${displayPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                {displayPnl >= 0 ? '+' : ''}{displayPnl.toFixed(2)} U {displayPct !== 0 && `(${displayPct >= 0 ? '+' : ''}${displayPct.toFixed(2)}%)`}
+                                            </p>
+                                            {selectedLog.commission !== undefined && selectedLog.commission > 0 && (
+                                                <p className="text-[10px] text-slate-400 mt-0.5">
+                                                    币安手续费参考: -{selectedLog.commission.toFixed(4)} U（盈亏按不含手续费/资金费价差核算）
+                                                </p>
+                                            )}
+                                        </div>
+                                        {activeFilter === 'RECOVERY' && recoveryStats.map.get(selectedLog.symbol) && (
+                                            <div>
+                                                <span className="text-xs text-indigo-300">最终解套净赚</span>
+                                                <p className={`font-mono font-bold ${(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                    {(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0) >= 0 ? '+' : ''}{(recoveryStats.map.get(selectedLog.symbol)?.netProfit ?? 0).toFixed(2)} U
+                                                </p>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             );
                         })()}

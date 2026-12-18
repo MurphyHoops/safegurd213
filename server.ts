@@ -6,6 +6,7 @@ import cors from "cors";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import axios from "axios";
 import { backgroundDaemon } from './services/backgroundDaemon';
 import { SystemHealthGuard, SystemStatus } from './src/main/guards/SystemHealthGuard';
 import { AlertManager } from './src/main/alerts/AlertManager';
@@ -27,6 +28,31 @@ import { scoutSignalMonitor, ScoutMonitorTaskConfig } from './services/scoutSign
 import { scoutSimulationEngine } from './services/scoutSimulationEngine';
 import { scoutLiveBridge } from './services/scoutLiveBridge';
 import { getReferralConfig, updateReferralConfig } from './services/scoutReferralConfig';
+import {
+  getConfiguredProxyUrl,
+  getOkxTransportAgent,
+  getSharedProxyAgent,
+  privateHttpRequest,
+  resolveOkxExpectedEgressIp,
+  scoutPrivateWsManager,
+  type OkxExpectedEgressInfo,
+  type PrivateWsRuntimeInfo,
+} from './services/scoutPrivateWsManager';
+import {
+  mergeMaskedLeadWithFollowerPlaintext,
+  probeOkxFollowerPlaintextPositions,
+  type OkxPlaintextProbeDiagnostics,
+} from './services/okxFollowerPlaintextResolver';
+import {
+  extractIpFromOkxError,
+  formatOkxIpWhitelistMessage,
+  isOkxIpWhitelistError,
+} from './utils/okxIpWhitelist';
+import {
+  extractBinanceRequestIp,
+  isBinance2015AuthError,
+  sanitizeApiCredential,
+} from './utils/binanceIpWhitelist';
 
 // 🛡️ [进程第一前沿防护]: 在任何路由、网络与模块加载前挂载全局异常与信号拦截，确保单个路由或异步错误绝不导致 Node 退出
 const _recentPersistKeys = new Map<string, number>();
@@ -269,7 +295,8 @@ function startBinanceWSBridge() {
     console.log(`📡 [Server WS Bridge] Connecting to Binance Stream: ${url}`);
     
     try {
-      const socket = new WebSocket(url);
+      const proxyAgent = getSharedProxyAgent();
+      const socket = new WebSocket(url, proxyAgent ? { agent: proxyAgent, handshakeTimeout: 10000 } : { handshakeTimeout: 10000 });
       bws = socket;
       
       socket.on('open', () => {
@@ -1243,6 +1270,16 @@ async function startServer() {
     });
   });
 
+  const mainAccountSseListeners = new Set<(kind: 'main_binance' | 'main_okx', payload?: any) => void>();
+
+  function emitMainAccountSse(kind: 'main_binance' | 'main_okx', payload?: any) {
+    for (const listener of mainAccountSseListeners) {
+      try {
+        listener(kind, payload);
+      } catch (_) {}
+    }
+  }
+
   function broadcastToGeneralSubscribers(msgObj: any) {
     const jsonStr = JSON.stringify(msgObj);
     for (const client of generalSubscribers) {
@@ -1252,6 +1289,26 @@ async function startServer() {
         } catch (e) {}
       }
     }
+  }
+
+  type MainStreamUiStatus = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'AUTH_ERROR' | 'DISCONNECTED';
+
+  interface BinanceUserStreamStatusPayload {
+    apiKeyPrefix: string;
+    status: MainStreamUiStatus;
+    statusText: string;
+    endpoint?: string;
+    listenKeyPrefix?: string;
+    lastConnectedAt?: number;
+    lastHeartbeatAt?: number;
+    lastKeepAliveAt?: number;
+    lastEventAt?: number;
+    reconnectAttempts: number;
+    errorDetail?: string;
+    errorCode?: string | number;
+    requestIp?: string | null;
+    expectedEgressIp?: string | null;
+    updatedAt: number;
   }
 
   interface UserStreamInstance {
@@ -1269,6 +1326,78 @@ async function startServer() {
   const userStreamRetryAttempts = new Map<string, number>();
   const userStreamReconnectTimers = new Map<string, NodeJS.Timeout>();
   const userStreamHasOpenedOnce = new Set<string>();
+  const userStreamStatusMap = new Map<string, BinanceUserStreamStatusPayload>();
+  let latestBinanceMainKeyPrefix: string | null = null;
+
+  function invalidateBinanceAccountCaches(apiKey?: string) {
+    try {
+      const cleanKey = sanitizeApiCredential(apiKey);
+      if (typeof accountStateCache !== 'undefined') {
+        if (cleanKey.length >= 10) {
+          const prefix = cleanKey.substring(0, 10);
+          for (const k of accountStateCache.keys()) {
+            if (k.startsWith(prefix)) accountStateCache.delete(k);
+          }
+        } else {
+          accountStateCache.clear();
+        }
+      }
+      if (typeof userTradesCache !== 'undefined') {
+        if (cleanKey.length >= 10) {
+          const prefix = cleanKey.substring(0, 10);
+          for (const k of userTradesCache.keys()) {
+            if (k.startsWith(prefix)) userTradesCache.delete(k);
+          }
+        } else {
+          userTradesCache.clear();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function updateBinanceUserStreamStatus(
+    cleanKey: string,
+    patch: Partial<Omit<BinanceUserStreamStatusPayload, 'apiKeyPrefix' | 'updatedAt'>>
+  ): BinanceUserStreamStatusPayload {
+    const prefix = cleanKey.slice(0, 10);
+    latestBinanceMainKeyPrefix = prefix;
+    const prev = userStreamStatusMap.get(prefix);
+    const next: BinanceUserStreamStatusPayload = {
+      apiKeyPrefix: prefix,
+      status: patch.status ?? prev?.status ?? 'DISCONNECTED',
+      statusText: patch.statusText ?? prev?.statusText ?? '⚪ 未连接币安 UserData Stream',
+      endpoint: 'endpoint' in patch ? patch.endpoint : prev?.endpoint,
+      listenKeyPrefix: 'listenKeyPrefix' in patch ? patch.listenKeyPrefix : prev?.listenKeyPrefix,
+      lastConnectedAt: patch.lastConnectedAt !== undefined ? patch.lastConnectedAt : prev?.lastConnectedAt,
+      lastHeartbeatAt: patch.lastHeartbeatAt !== undefined ? patch.lastHeartbeatAt : prev?.lastHeartbeatAt,
+      lastKeepAliveAt: patch.lastKeepAliveAt !== undefined ? patch.lastKeepAliveAt : prev?.lastKeepAliveAt,
+      lastEventAt: patch.lastEventAt !== undefined ? patch.lastEventAt : prev?.lastEventAt,
+      reconnectAttempts: patch.reconnectAttempts ?? prev?.reconnectAttempts ?? 0,
+      errorDetail: 'errorDetail' in patch ? patch.errorDetail : prev?.errorDetail,
+      errorCode: 'errorCode' in patch ? patch.errorCode : prev?.errorCode,
+      requestIp: 'requestIp' in patch ? patch.requestIp : prev?.requestIp,
+      expectedEgressIp: 'expectedEgressIp' in patch ? patch.expectedEgressIp : prev?.expectedEgressIp,
+      updatedAt: Date.now(),
+    };
+    userStreamStatusMap.set(prefix, next);
+    broadcastToGeneralSubscribers({
+      type: 'BINANCE_USER_STREAM_STATUS',
+      data: next,
+    });
+    emitMainAccountSse('main_binance', { event: 'STATUS', status: next.status });
+    return next;
+  }
+
+  function getBinanceUserStreamStatus(apiKey?: string): BinanceUserStreamStatusPayload | null {
+    const cleanKey = sanitizeApiCredential(apiKey);
+    if (cleanKey.length >= 10) {
+      return userStreamStatusMap.get(cleanKey.slice(0, 10)) || null;
+    }
+    if (latestBinanceMainKeyPrefix) {
+      return userStreamStatusMap.get(latestBinanceMainKeyPrefix) || null;
+    }
+    return null;
+  }
 
   function scheduleUserStreamReconnect(cleanKey: string, minDelayMs?: number) {
     const existingTimer = userStreamReconnectTimers.get(cleanKey);
@@ -1293,13 +1422,35 @@ async function startServer() {
     userStreamReconnectTimers.set(cleanKey, timer);
   }
 
-  async function ensureUserDataStream(apiKey: string): Promise<void> {
-    if (!apiKey || typeof apiKey !== 'string' || apiKey.trim().length < 10) return;
-    const cleanKey = apiKey.trim();
+  async function ensureUserDataStream(
+    apiKey: string,
+    options?: { forceReset?: boolean }
+  ): Promise<void> {
+    const cleanKey = sanitizeApiCredential(apiKey);
+    if (!cleanKey || cleanKey.length < 10) return;
+
+    const forceReset = Boolean(options?.forceReset);
+    if (forceReset) {
+      const pendingTimer = userStreamReconnectTimers.get(cleanKey);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        userStreamReconnectTimers.delete(cleanKey);
+      }
+      userStreamRetryAttempts.delete(cleanKey);
+      updateBinanceUserStreamStatus(cleanKey, {
+        status: 'CONNECTING',
+        statusText: '🟡 正在清除错误锁并重新申请币安 listenKey...',
+        reconnectAttempts: 0,
+        errorDetail: undefined,
+        errorCode: undefined,
+        requestIp: null,
+        expectedEgressIp: null,
+      });
+    }
 
     const existing = activeUserStreams.get(cleanKey);
     if (existing) {
-      if (existing.ws && (existing.ws.readyState === WebSocket.OPEN || existing.ws.readyState === WebSocket.CONNECTING)) {
+      if (!forceReset && existing.ws && (existing.ws.readyState === WebSocket.OPEN || existing.ws.readyState === WebSocket.CONNECTING)) {
         return;
       }
       if (existing.keepAliveTimer) clearInterval(existing.keepAliveTimer);
@@ -1320,202 +1471,339 @@ async function startServer() {
       if (binanceBannedUntilTimestamp > Date.now() || limiterStatus.isFrozen) {
         const frozenUntil = Math.max(binanceBannedUntilTimestamp, limiterStatus.frozenUntil);
         const waitMs = Math.max(frozenUntil - Date.now(), 0) + 2000;
-        console.warn(`[Binance UserData Stream] Circuit breaker active until ${new Date(frozenUntil).toLocaleTimeString()}. Scheduling listenKey acquisition in ${Math.round(waitMs / 1000)}s`);
+        const waitSec = Math.ceil(waitMs / 1000);
+        console.warn(`[Binance UserData Stream] Circuit breaker active until ${new Date(frozenUntil).toLocaleTimeString()}. Scheduling listenKey acquisition in ${waitSec}s`);
+        updateBinanceUserStreamStatus(cleanKey, {
+          status: 'RECONNECTING',
+          statusText: `🟡 币安限频熔断中 (${waitSec}s 后重连 UserData Stream)`,
+          reconnectAttempts: userStreamRetryAttempts.get(cleanKey) || 0,
+          errorDetail: `币安触发 418/429 频控熔断，等待 ${waitSec}s 后自动恢复 UserData Stream`,
+          errorCode: 429,
+        });
         scheduleUserStreamReconnect(cleanKey, waitMs);
         return;
       }
 
-    console.log(`📡 [Binance UserData Stream] Initiating User Data Stream for API Key: ${cleanKey.slice(0, 8)}...`);
+      console.log(`📡 [Binance UserData Stream] Initiating User Data Stream for API Key: ${cleanKey.slice(0, 8)}...`);
+      updateBinanceUserStreamStatus(cleanKey, {
+        status: 'CONNECTING',
+        statusText: '🟡 正在向币安申请 UserData Stream listenKey...',
+        reconnectAttempts: userStreamRetryAttempts.get(cleanKey) || 0,
+        errorDetail: undefined,
+        errorCode: undefined,
+        requestIp: null,
+        expectedEgressIp: null,
+      });
 
-    try {
-      let listenKey = "";
-      let isAuthError = false;
-      const listenKeyEndpoints = [
-        "https://fapi.binance.com/fapi/v1/listenKey"
-      ];
-      for (const endpoint of listenKeyEndpoints) {
-        try {
-          const res = await fetchWithFallback(endpoint, {
-            method: "POST",
-            headers: { "X-MBX-APIKEY": cleanKey },
-            isCoreOrder: true
+      try {
+        let listenKey = "";
+        let isAuthError = false;
+        let lastAcquireError = "";
+        let lastErrCode: string | number | undefined;
+        let extractedRequestIp: string | null = null;
+        let expectedEgressIp: string | null = null;
+        const listenKeyEndpoints = [
+          "https://fapi.binance.com/fapi/v1/listenKey"
+        ];
+        for (const endpoint of listenKeyEndpoints) {
+          try {
+            // 与 /api/binance/validate-and-balance 统一走 getSharedProxyAgent() || IPv4 直连出口
+            const res = await privateHttpRequest(endpoint, {
+              method: "POST",
+              headers: { "X-MBX-APIKEY": cleanKey },
+              timeoutMs: 8000,
+            });
+            let parsedData: any = res.data;
+            if (typeof parsedData === 'string') {
+              try {
+                parsedData = JSON.parse(parsedData);
+              } catch {
+                // keep string body
+              }
+            }
+            const bodyText = typeof res.data === 'string' ? res.data : JSON.stringify(parsedData || {});
+            if (res.status === 418 || res.status === 429) {
+              binanceRateLimiter.handleResponse(res.status, res.headers, bodyText);
+              binanceBannedUntilTimestamp = parseBinanceBanTimestamp(bodyText, res.status === 418 ? 120000 : 60000);
+              binanceRateLimiter.triggerCircuitBreaker(
+                res.status === 418 ? 'IP 418 封禁' : '429 频控',
+                Math.max(binanceBannedUntilTimestamp - Date.now(), 60000)
+              );
+              lastErrCode = res.status;
+              lastAcquireError = `币安限频保护 (HTTP ${res.status})`;
+              break;
+            }
+            binanceRateLimiter.handleResponse(res.status, res.headers);
+            if (res.ok && parsedData && parsedData.listenKey) {
+              listenKey = String(parsedData.listenKey).trim();
+              break;
+            } else {
+              const errCode = parsedData?.code ?? res.status;
+              const rawMsg =
+                parsedData?.msg ||
+                parsedData?.message ||
+                (typeof res.data === 'string' && res.data.trim() ? res.data.trim() : `HTTP ${res.status}`);
+              const errMsg = String(rawMsg).replace(/\s+/g, ' ').trim();
+              lastErrCode = errCode;
+              console.warn(`[Binance UserData Stream] listenKey rejected on ${endpoint} (HTTP ${res.status}, code=${errCode}): ${errMsg}`);
+
+              const is2015OrAuth =
+                res.status === 401 ||
+                res.status === 400 ||
+                res.status === 403 ||
+                errCode === -2015 ||
+                errCode === -2014 ||
+                isBinance2015AuthError(errCode, errMsg);
+
+              if (is2015OrAuth) {
+                isAuthError = true;
+                extractedRequestIp = extractBinanceRequestIp(errMsg);
+                if (extractedRequestIp) {
+                  cachedServerIp = extractedRequestIp;
+                }
+                try {
+                  const egressInfo = await resolveOkxExpectedEgressIp(false);
+                  expectedEgressIp = egressInfo.expectedIp || cachedServerIp || null;
+                } catch {
+                  expectedEgressIp = cachedServerIp || null;
+                }
+                const ipSuffix =
+                  !extractedRequestIp && expectedEgressIp && !/request\s*ip\s*:\s*[A-Fa-f0-9.:]+/i.test(errMsg)
+                    ? ` (当前探测出口 IP: ${expectedEgressIp})`
+                    : '';
+                lastAcquireError = `listenKey 获取失败 [${errCode}]: ${errMsg}${ipSuffix}`;
+                break;
+              }
+
+              lastAcquireError = `listenKey 获取失败 [${errCode}]: ${errMsg}`;
+            }
+          } catch (err: any) {
+            const errMsg = err?.message || String(err);
+            lastAcquireError = `网络请求失败: ${errMsg}`;
+            if (errMsg.includes('[CIRCUIT_BREAKER_FROZEN]') || errMsg.includes('-1003')) {
+              console.warn(`[Binance UserData Stream] Intercepted by local circuit breaker on ${endpoint}`);
+            } else if (errMsg.includes('[RATE_LIMIT_WEIGHT_HIGH]')) {
+              console.warn(`[Binance UserData Stream] Paused listenKey acquisition due to high weight on ${endpoint}`);
+            } else {
+              console.warn(`[Binance UserData Stream] Network error on ${endpoint}:`, errMsg);
+            }
+          }
+        }
+
+        if (!listenKey) {
+          let retryDelay = isAuthError ? 30000 : 2000;
+          const curLimiterStatus = binanceRateLimiter.getStatus();
+          if (binanceBannedUntilTimestamp > Date.now() || curLimiterStatus.isFrozen) {
+            const frozenUntil = Math.max(binanceBannedUntilTimestamp, curLimiterStatus.frozenUntil);
+            retryDelay = Math.max(frozenUntil - Date.now() + 2000, 5000);
+          } else if (curLimiterStatus.isHighWeight) {
+            retryDelay = 15000;
+          }
+          console.warn(`[Binance UserData Stream] Could not acquire listenKey for API Key: ${cleanKey.slice(0, 8)}... Scheduling exponential backoff retry`);
+          updateBinanceUserStreamStatus(cleanKey, {
+            status: isAuthError ? 'AUTH_ERROR' : 'RECONNECTING',
+            statusText: isAuthError
+              ? '🔴 币安 API 鉴权或 IP 白名单受阻，已降级 REST 轮询'
+              : `🟡 币安 UserData Stream 重连中 (${lastAcquireError || '等待 listenKey'})`,
+            reconnectAttempts: (userStreamRetryAttempts.get(cleanKey) || 0) + 1,
+            errorDetail: lastAcquireError || '无法获取币安 UserData Stream listenKey',
+            errorCode: lastErrCode,
+            requestIp: extractedRequestIp,
+            expectedEgressIp,
           });
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.listenKey) {
-              listenKey = data.listenKey;
-              break;
-            }
-          } else {
-            const errData = await res.json().catch(() => null);
-            console.warn(`[Binance UserData Stream] listenKey rejected on ${endpoint} (HTTP ${res.status}): ${errData?.msg || res.statusText}`);
-            if (res.status === 401 || res.status === 400 || res.status === 403) {
-              isAuthError = true;
-              break;
-            }
-          }
-        } catch (err: any) {
-          const errMsg = err?.message || String(err);
-          if (errMsg.includes('[CIRCUIT_BREAKER_FROZEN]') || errMsg.includes('-1003')) {
-            console.warn(`[Binance UserData Stream] Intercepted by local circuit breaker on ${endpoint}`);
-          } else if (errMsg.includes('[RATE_LIMIT_WEIGHT_HIGH]')) {
-            console.warn(`[Binance UserData Stream] Paused listenKey acquisition due to high weight on ${endpoint}`);
-          } else {
-            console.warn(`[Binance UserData Stream] Network error on ${endpoint}:`, errMsg);
-          }
+          scheduleUserStreamReconnect(cleanKey, retryDelay);
+          return;
         }
-      }
 
-      if (!listenKey) {
-        let retryDelay = isAuthError ? 30000 : 1000;
-        const curLimiterStatus = binanceRateLimiter.getStatus();
-        if (binanceBannedUntilTimestamp > Date.now() || curLimiterStatus.isFrozen) {
-          const frozenUntil = Math.max(binanceBannedUntilTimestamp, curLimiterStatus.frozenUntil);
-          retryDelay = Math.max(frozenUntil - Date.now() + 2000, 5000);
-        } else if (curLimiterStatus.isHighWeight) {
-          retryDelay = 15000;
-        }
-        console.warn(`[Binance UserData Stream] Could not acquire listenKey for API Key: ${cleanKey.slice(0, 8)}... Scheduling exponential backoff retry`);
-        scheduleUserStreamReconnect(cleanKey, retryDelay);
-        return;
-      }
+        console.log(`📡 [Binance UserData Stream] Obtained listenKey: ${listenKey.slice(0, 10)}... Connecting WS...`);
 
-      console.log(`📡 [Binance UserData Stream] Obtained listenKey: ${listenKey.slice(0, 10)}... Connecting WS...`);
+        const wsUrls = [
+          `wss://fstream.binance.com/ws/${listenKey}`,
+          `wss://fstream1.binance.com/ws/${listenKey}`,
+          `wss://fstream3.binance.com/ws/${listenKey}`
+        ];
 
-      const wsUrls = [
-        `wss://fstream.binance.com/ws/${listenKey}`,
-        `wss://fstream1.binance.com/ws/${listenKey}`,
-        `wss://fstream3.binance.com/ws/${listenKey}`
-      ];
+        let wsIndex = 0;
+        const connectUserWs = () => {
+          const targetWsUrl = wsUrls[wsIndex % wsUrls.length];
+          const proxyAgent = getSharedProxyAgent();
+          const uws = new WebSocket(targetWsUrl, {
+            ...(proxyAgent ? { agent: proxyAgent } : { family: 4 }),
+            handshakeTimeout: 10000,
+          });
 
-      let wsIndex = 0;
-      const connectUserWs = () => {
-        const targetWsUrl = wsUrls[wsIndex % wsUrls.length];
-        const uws = new WebSocket(targetWsUrl);
+          const instance: UserStreamInstance = {
+            apiKey: cleanKey,
+            listenKey,
+            ws: uws,
+            keepAliveTimer: null,
+            heartbeatTimer: null,
+            lastConnected: Date.now(),
+            isAlive: true
+          };
 
-        const instance: UserStreamInstance = {
-          apiKey: cleanKey,
-          listenKey,
-          ws: uws,
-          keepAliveTimer: null,
-          heartbeatTimer: null,
-          lastConnected: Date.now(),
-          isAlive: true
-        };
+          let lastActivity = Date.now();
+          updateBinanceUserStreamStatus(cleanKey, {
+            status: 'CONNECTING',
+            statusText: '🟡 正在握手币安 UserData Stream WS...',
+            endpoint: targetWsUrl.replace(listenKey, '<listenKey>'),
+            listenKeyPrefix: listenKey.slice(0, 8),
+          });
 
-        let lastActivity = Date.now();
+          // 🔒【主动心跳探针与死链秒级阻断】双重看门狗：每12秒巡检，若连接静默>15秒主动Ping，静默>35秒且无Pong无数据立即判定为假死重连！
+          instance.heartbeatTimer = setInterval(() => {
+            const now = Date.now();
+            const inactiveDuration = now - lastActivity;
 
-        // 🔒【主动心跳探针与死链秒级阻断】双重看门狗：每12秒巡检，若连接静默>15秒主动Ping，静默>35秒且无Pong无数据立即判定为假死重连！
-        instance.heartbeatTimer = setInterval(() => {
-          const now = Date.now();
-          const inactiveDuration = now - lastActivity;
-
-          if (inactiveDuration > 35000 && !instance.isAlive) {
-            console.warn(`⚠️ [Binance UserData Stream] 心跳超时（静默 ${inactiveDuration}ms 且无响应），判定为 TCP 假死连接，立即重连: ${cleanKey.slice(0, 8)}...`);
-            if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
-            if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-            activeUserStreams.delete(cleanKey);
-            try {
-              uws.removeAllListeners();
-              uws.terminate();
-            } catch (e) {}
-            wsIndex++;
-            scheduleUserStreamReconnect(cleanKey);
-            return;
-          }
-
-          if (inactiveDuration > 15000) {
-            instance.isAlive = false;
-            try {
-              uws.ping();
-            } catch (e) {
-              instance.isAlive = false;
+            if (inactiveDuration > 35000 && !instance.isAlive) {
+              console.warn(`⚠️ [Binance UserData Stream] 心跳超时（静默 ${inactiveDuration}ms 且无响应），判定为 TCP 假死连接，立即重连: ${cleanKey.slice(0, 8)}...`);
+              if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+              if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+              activeUserStreams.delete(cleanKey);
               try {
                 uws.removeAllListeners();
                 uws.terminate();
-              } catch (err) {}
-            }
-          }
-        }, 12000);
-
-        uws.on('open', () => {
-          console.log(`🟢 [Binance UserData Stream] Successfully connected to ${targetWsUrl}`);
-          userStreamRetryAttempts.set(cleanKey, 0);
-          instance.lastConnected = Date.now();
-          lastActivity = Date.now();
-          instance.isAlive = true;
-
-          if (userStreamHasOpenedOnce.has(cleanKey)) {
-            console.log(`🔄 [Binance UserData Stream] Reconnected after disconnect, notifying clients for snapshot alignment.`);
-            broadcastToGeneralSubscribers({
-              type: "BINANCE_USER_STREAM_RECOVERED",
-              timestamp: Date.now()
-            });
-          } else {
-            userStreamHasOpenedOnce.add(cleanKey);
-          }
-
-          if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-          instance.keepAliveTimer = setInterval(async () => {
-            try {
-              if (binanceBannedUntilTimestamp > Date.now()) {
-                console.log(`[Binance UserData Stream] Skipping keepalive ping due to active IP rate limit.`);
-                return;
-              }
-              const res = await fetchWithFallback(`https://fapi.binance.com/fapi/v1/listenKey?listenKey=${encodeURIComponent(instance.listenKey)}`, {
-                method: "PUT",
-                headers: { "X-MBX-APIKEY": cleanKey },
-                isCoreOrder: true
+              } catch (e) {}
+              updateBinanceUserStreamStatus(cleanKey, {
+                status: 'RECONNECTING',
+                statusText: '🟡 币安 UserData Stream 心跳超时，正在自动重连...',
+                errorDetail: `WS 心跳超时 (${Math.round(inactiveDuration / 1000)}s 无响应)`,
+                reconnectAttempts: (userStreamRetryAttempts.get(cleanKey) || 0) + 1,
               });
-              if (res.ok) {
-                console.log(`🔄 [Binance UserData Stream] listenKey keep-alive ping sent successfully`);
-              } else {
-                console.warn(`⚠️ [Binance UserData Stream] keepalive PUT failed (HTTP ${res.status}). Invalidation detected, acquiring new listenKey...`);
-                if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-                if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+              wsIndex++;
+              scheduleUserStreamReconnect(cleanKey);
+              return;
+            }
+
+            if (inactiveDuration > 15000) {
+              instance.isAlive = false;
+              try {
+                uws.ping();
+              } catch (e) {
+                instance.isAlive = false;
                 try {
                   uws.removeAllListeners();
-                  uws.close();
-                } catch(e) {}
-                activeUserStreams.delete(cleanKey);
-                scheduleUserStreamReconnect(cleanKey, 3000);
-              }
-            } catch (e: any) {
-              const errMsg = e.message || String(e);
-              if (errMsg.includes('rate-limited') || errMsg.includes('-1003') || errMsg.includes('paused')) {
-                console.log(`[Binance UserData Stream] Keepalive deferred due to rate limit: ${errMsg}`);
-              } else {
-                console.warn(`[Binance UserData Stream] Keepalive error:`, errMsg);
+                  uws.terminate();
+                } catch (err) {}
               }
             }
-          }, 20 * 60 * 1000); // 20 minutes cycle
-        });
+          }, 12000);
 
-        uws.on('ping', () => {
-          lastActivity = Date.now();
-          instance.isAlive = true;
-          try { uws.pong(); } catch (e) {}
-        });
+          uws.on('open', () => {
+            console.log(`🟢 [Binance UserData Stream] Successfully connected to ${targetWsUrl}`);
+            userStreamRetryAttempts.set(cleanKey, 0);
+            const now = Date.now();
+            instance.lastConnected = now;
+            lastActivity = now;
+            instance.isAlive = true;
 
-        uws.on('pong', () => {
-          lastActivity = Date.now();
-          instance.isAlive = true;
-        });
+            updateBinanceUserStreamStatus(cleanKey, {
+              status: 'CONNECTED',
+              statusText: '🟢 币安 UserData Stream 毫秒实时推送中',
+              endpoint: targetWsUrl.replace(listenKey, '<listenKey>'),
+              listenKeyPrefix: listenKey.slice(0, 8),
+              lastConnectedAt: now,
+              lastHeartbeatAt: now,
+              reconnectAttempts: 0,
+              errorDetail: undefined,
+              errorCode: undefined,
+              requestIp: null,
+              expectedEgressIp: null,
+            });
 
-        uws.on('message', (raw) => {
-          lastActivity = Date.now();
-          instance.isAlive = true;
-          try {
-            const msg = JSON.parse(raw.toString());
-            if (!msg || !msg.e) return;
-
-            if (msg.e === 'ORDER_TRADE_UPDATE' && msg.o) {
-              const o = msg.o;
-              console.log(`⚡ [Binance Instant Push] ORDER_TRADE_UPDATE received: ${o.s} ${o.S} ${o.X} | AvgPrice: ${o.ap || o.L} | Qty: ${o.z || o.q} | PnL: ${o.rp}`);
-              
+            if (userStreamHasOpenedOnce.has(cleanKey)) {
+              console.log(`🔄 [Binance UserData Stream] Reconnected after disconnect, notifying clients for snapshot alignment.`);
+              invalidateBinanceAccountCaches(cleanKey);
               broadcastToGeneralSubscribers({
-                type: "BINANCE_ORDER_TRADE_UPDATE",
-                data: {
+                type: "BINANCE_USER_STREAM_RECOVERED",
+                timestamp: now
+              });
+              emitMainAccountSse('main_binance', { event: 'RECOVERED', ts: now });
+            } else {
+              userStreamHasOpenedOnce.add(cleanKey);
+            }
+
+            if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+            instance.keepAliveTimer = setInterval(async () => {
+              try {
+                if (binanceBannedUntilTimestamp > Date.now()) {
+                  console.log(`[Binance UserData Stream] Skipping keepalive ping due to active IP rate limit.`);
+                  return;
+                }
+                const res = await privateHttpRequest(`https://fapi.binance.com/fapi/v1/listenKey?listenKey=${encodeURIComponent(instance.listenKey)}`, {
+                  method: "PUT",
+                  headers: { "X-MBX-APIKEY": cleanKey },
+                  timeoutMs: 8000,
+                });
+                binanceRateLimiter.handleResponse(res.status, res.headers);
+                if (res.ok) {
+                  console.log(`🔄 [Binance UserData Stream] listenKey keep-alive ping sent successfully`);
+                  updateBinanceUserStreamStatus(cleanKey, {
+                    status: 'CONNECTED',
+                    lastKeepAliveAt: Date.now(),
+                  });
+                } else {
+                  console.warn(`⚠️ [Binance UserData Stream] keepalive PUT failed (HTTP ${res.status}). Invalidation detected, acquiring new listenKey...`);
+                  if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+                  if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+                  try {
+                    uws.removeAllListeners();
+                    uws.close();
+                  } catch(e) {}
+                  activeUserStreams.delete(cleanKey);
+                  updateBinanceUserStreamStatus(cleanKey, {
+                    status: 'RECONNECTING',
+                    statusText: '🟡 listenKey 续期失效，正在自动重建连接...',
+                    errorDetail: `PUT listenKey 返回 HTTP ${res.status}`,
+                  });
+                  scheduleUserStreamReconnect(cleanKey, 2000);
+                }
+              } catch (e: any) {
+                const errMsg = e.message || String(e);
+                if (errMsg.includes('rate-limited') || errMsg.includes('-1003') || errMsg.includes('paused')) {
+                  console.log(`[Binance UserData Stream] Keepalive deferred due to rate limit: ${errMsg}`);
+                } else {
+                  console.warn(`[Binance UserData Stream] Keepalive error:`, errMsg);
+                }
+              }
+            }, 20 * 60 * 1000); // 20 minutes cycle
+          });
+
+          uws.on('ping', () => {
+            lastActivity = Date.now();
+            instance.isAlive = true;
+            try { uws.pong(); } catch (e) {}
+          });
+
+          uws.on('pong', () => {
+            const now = Date.now();
+            lastActivity = now;
+            instance.isAlive = true;
+            updateBinanceUserStreamStatus(cleanKey, {
+              status: 'CONNECTED',
+              lastHeartbeatAt: now,
+            });
+          });
+
+          uws.on('message', (raw) => {
+            const now = Date.now();
+            lastActivity = now;
+            instance.isAlive = true;
+            try {
+              const msg = JSON.parse(raw.toString());
+              if (!msg || !msg.e) return;
+
+              if (msg.e === 'ORDER_TRADE_UPDATE' && msg.o) {
+                const o = msg.o;
+                console.log(`⚡ [Binance Instant Push] ORDER_TRADE_UPDATE received: ${o.s} ${o.S} ${o.X} | AvgPrice: ${o.ap || o.L} | Qty: ${o.z || o.q} | PnL: ${o.rp}`);
+                invalidateBinanceAccountCaches(cleanKey);
+                updateBinanceUserStreamStatus(cleanKey, {
+                  status: 'CONNECTED',
+                  lastHeartbeatAt: now,
+                  lastEventAt: now,
+                });
+
+                const payload = {
                   symbol: o.s,
                   clientOrderId: o.c,
                   side: o.S,
@@ -1532,108 +1820,155 @@ async function startServer() {
                   lastFilledPrice: parseFloat(o.L || "0"),
                   commission: parseFloat(o.n || "0"),
                   commissionAsset: o.N,
-                  tradeTime: o.T || Date.now(),
+                  tradeTime: o.T || now,
                   tradeId: o.t,
                   positionSide: o.ps,
                   realizedPnl: parseFloat(o.rp || "0"),
                   reduceOnly: o.R === true,
                   closePosition: o.cp === true
-                }
-              });
-            } else if (msg.e === 'TRADE_LITE') {
-              console.log(`⚡ [Binance Instant Push] TRADE_LITE received: ${msg.s} ${msg.S} | Price: ${msg.L || msg.p} | Qty: ${msg.l || msg.q}`);
-              broadcastToGeneralSubscribers({
-                type: "BINANCE_ORDER_TRADE_UPDATE",
-                data: {
-                  symbol: msg.s,
-                  clientOrderId: msg.c,
-                  side: msg.S,
-                  orderType: "MARKET",
-                  origQty: parseFloat(msg.q || "0"),
-                  price: parseFloat(msg.p || msg.L || "0"),
-                  avgPrice: parseFloat(msg.L || msg.p || "0"),
-                  executionType: "TRADE",
-                  orderStatus: "FILLED",
-                  orderId: String(msg.i),
-                  lastFilledQty: parseFloat(msg.l || "0"),
-                  cumFilledQty: parseFloat(msg.l || msg.q || "0"),
-                  lastFilledPrice: parseFloat(msg.L || "0"),
-                  tradeTime: msg.T || Date.now(),
-                  tradeId: msg.t
-                }
-              });
-            } else if (msg.e === 'ACCOUNT_UPDATE' && msg.a) {
-              if (Array.isArray(msg.a.P)) {
-                for (const p of msg.a.P) {
-                  const amt = parseFloat(p.pa || "0");
-                  const sym = p.s;
-                  const side = amt >= 0 ? 'LONG' : 'SHORT';
-                  const key = `${sym}_${side}`;
-                  if (Math.abs(amt) > 0.0001) {
-                    serverActivePositions.set(key, {
-                      symbol: sym,
-                      side,
-                      amount: Math.abs(amt),
-                      entryPrice: parseFloat(p.ep || "0"),
-                      unrealizedProfit: parseFloat(p.up || "0"),
-                      lastAuditTime: Date.now()
-                    });
-                  } else {
-                    serverActivePositions.delete(`${sym}_LONG`);
-                    serverActivePositions.delete(`${sym}_SHORT`);
+                };
+
+                broadcastToGeneralSubscribers({
+                  type: "BINANCE_ORDER_TRADE_UPDATE",
+                  data: payload
+                });
+                emitMainAccountSse('main_binance', { event: 'ORDER_TRADE_UPDATE', symbol: o.s, orderStatus: o.X, ts: now });
+              } else if (msg.e === 'TRADE_LITE') {
+                console.log(`⚡ [Binance Instant Push] TRADE_LITE received: ${msg.s} ${msg.S} | Price: ${msg.L || msg.p} | Qty: ${msg.l || msg.q}`);
+                invalidateBinanceAccountCaches(cleanKey);
+                updateBinanceUserStreamStatus(cleanKey, {
+                  status: 'CONNECTED',
+                  lastHeartbeatAt: now,
+                  lastEventAt: now,
+                });
+                // TRADE_LITE 缺少 ps(positionSide)/R(reduceOnly)/rp(realizedPnl)，严禁伪造为带猜测方向的 ORDER_TRADE_UPDATE；
+                // 仅作为心跳与唤醒通道广播，真实方向由紧随其后的 ORDER_TRADE_UPDATE 与 ACCOUNT_UPDATE 权威驱动。
+                broadcastToGeneralSubscribers({
+                  type: "BINANCE_TRADE_LITE",
+                  data: {
+                    symbol: msg.s,
+                    clientOrderId: msg.c,
+                    side: msg.S,
+                    orderId: String(msg.i),
+                    lastFilledQty: parseFloat(msg.l || "0"),
+                    lastFilledPrice: parseFloat(msg.L || msg.p || "0"),
+                    tradeTime: msg.T || now,
+                    tradeId: msg.t
+                  }
+                });
+                emitMainAccountSse('main_binance', { event: 'TRADE_LITE', symbol: msg.s, ts: now });
+              } else if (msg.e === 'ACCOUNT_UPDATE' && msg.a) {
+                invalidateBinanceAccountCaches(cleanKey);
+                updateBinanceUserStreamStatus(cleanKey, {
+                  status: 'CONNECTED',
+                  lastHeartbeatAt: now,
+                  lastEventAt: now,
+                });
+                if (Array.isArray(msg.a.P)) {
+                  for (const p of msg.a.P) {
+                    const amt = parseFloat(p.pa || "0");
+                    const sym = p.s;
+                    const ps = String(p.ps || "BOTH").toUpperCase();
+                    if (Math.abs(amt) > 0.0001) {
+                      const side: 'LONG' | 'SHORT' =
+                        ps === 'LONG' ? 'LONG' : ps === 'SHORT' ? 'SHORT' : (amt >= 0 ? 'LONG' : 'SHORT');
+                      const key = `${sym}_${side}`;
+                      serverActivePositions.set(key, {
+                        symbol: sym,
+                        side,
+                        amount: Math.abs(amt),
+                        entryPrice: parseFloat(p.ep || "0"),
+                        unrealizedProfit: parseFloat(p.up || "0"),
+                        lastAuditTime: now
+                      });
+                      if (ps === 'BOTH') {
+                        serverActivePositions.delete(`${sym}_${side === 'LONG' ? 'SHORT' : 'LONG'}`);
+                      }
+                    } else {
+                      if (ps === 'LONG' || ps === 'SHORT') {
+                        serverActivePositions.delete(`${sym}_${ps}`);
+                      } else {
+                        serverActivePositions.delete(`${sym}_LONG`);
+                        serverActivePositions.delete(`${sym}_SHORT`);
+                      }
+                    }
                   }
                 }
+                broadcastToGeneralSubscribers({
+                  type: "BINANCE_ACCOUNT_UPDATE",
+                  data: msg.a
+                });
+                emitMainAccountSse('main_binance', { event: 'ACCOUNT_UPDATE', ts: now });
+              } else if (msg.e === 'listenKeyExpired') {
+                console.warn(`⚠️ [Binance UserData Stream] listenKey expired notification received from Binance. Reconnecting with backoff...`);
+                invalidateBinanceAccountCaches(cleanKey);
+                if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+                if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+                activeUserStreams.delete(cleanKey);
+                try {
+                  uws.removeAllListeners();
+                  uws.close();
+                } catch (e) {}
+                updateBinanceUserStreamStatus(cleanKey, {
+                  status: 'RECONNECTING',
+                  statusText: '🟡 listenKey 已过期，正在自动重新建立连接...',
+                  errorDetail: 'listenKeyExpired',
+                });
+                scheduleUserStreamReconnect(cleanKey, 500);
               }
-              broadcastToGeneralSubscribers({
-                type: "BINANCE_ACCOUNT_UPDATE",
-                data: msg.a
-              });
-            } else if (msg.e === 'listenKeyExpired') {
-              console.warn(`⚠️ [Binance UserData Stream] listenKey expired notification received from Binance. Reconnecting with backoff...`);
-              if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-              if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
-              activeUserStreams.delete(cleanKey);
-              try {
-                uws.removeAllListeners();
-                uws.close();
-              } catch (e) {}
-              scheduleUserStreamReconnect(cleanKey);
-            }
-          } catch (err) {}
+            } catch (err) {}
+          });
+
+          uws.on('close', (code: number) => {
+            console.log(`🔴 [Binance UserData Stream] Connection closed for ${cleanKey.slice(0, 8)}... (code ${code}) Scheduling exponential backoff reconnect`);
+            if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+            if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+            activeUserStreams.delete(cleanKey);
+            try { uws.removeAllListeners(); } catch (_) {}
+            updateBinanceUserStreamStatus(cleanKey, {
+              status: 'RECONNECTING',
+              statusText: `🟡 币安 UserData Stream 断开 (code ${code})，正在自动重连...`,
+              errorDetail: `WS 连接断开 (code ${code})`,
+              reconnectAttempts: (userStreamRetryAttempts.get(cleanKey) || 0) + 1,
+            });
+            wsIndex++;
+            scheduleUserStreamReconnect(cleanKey);
+          });
+
+          uws.on('error', (err: any) => {
+            console.warn(`⚠️ [Binance UserData Stream] Error:`, err.message || err);
+            if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
+            if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
+            activeUserStreams.delete(cleanKey);
+            try {
+              uws.removeAllListeners();
+              uws.terminate();
+            } catch (e) {}
+            updateBinanceUserStreamStatus(cleanKey, {
+              status: 'RECONNECTING',
+              statusText: '🟡 币安 UserData Stream 网络异常，正在切换节点重连...',
+              errorDetail: err?.message || 'WS 网络连接异常',
+              reconnectAttempts: (userStreamRetryAttempts.get(cleanKey) || 0) + 1,
+            });
+            wsIndex++;
+            scheduleUserStreamReconnect(cleanKey);
+          });
+
+          activeUserStreams.set(cleanKey, instance);
+        };
+
+        connectUserWs();
+
+      } catch (err: any) {
+        console.warn(`[Binance UserData Stream] Initialization error:`, err.message || err);
+        updateBinanceUserStreamStatus(cleanKey, {
+          status: 'RECONNECTING',
+          statusText: '🟡 币安 UserData Stream 初始化异常，自动重试中...',
+          errorDetail: err?.message || String(err),
+          reconnectAttempts: (userStreamRetryAttempts.get(cleanKey) || 0) + 1,
         });
-
-        uws.on('close', () => {
-          console.log(`🔴 [Binance UserData Stream] Connection closed for ${cleanKey.slice(0, 8)}... Scheduling exponential backoff reconnect`);
-          if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-          if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
-          activeUserStreams.delete(cleanKey);
-          try { uws.removeAllListeners(); } catch (_) {}
-          wsIndex++;
-          scheduleUserStreamReconnect(cleanKey);
-        });
-
-        uws.on('error', (err: any) => {
-          console.warn(`⚠️ [Binance UserData Stream] Error:`, err.message || err);
-          if (instance.keepAliveTimer) clearInterval(instance.keepAliveTimer);
-          if (instance.heartbeatTimer) clearInterval(instance.heartbeatTimer);
-          activeUserStreams.delete(cleanKey);
-          try {
-            uws.removeAllListeners();
-            uws.terminate();
-          } catch (e) {}
-          wsIndex++;
-          scheduleUserStreamReconnect(cleanKey);
-        });
-
-        activeUserStreams.set(cleanKey, instance);
-      };
-
-      connectUserWs();
-
-    } catch (err: any) {
-      console.warn(`[Binance UserData Stream] Initialization error:`, err.message || err);
-      scheduleUserStreamReconnect(cleanKey);
-    }
+        scheduleUserStreamReconnect(cleanKey);
+      }
     })();
 
     userStreamInFlight.set(cleanKey, task);
@@ -1644,6 +1979,87 @@ async function startServer() {
         userStreamInFlight.delete(cleanKey);
       }
     }
+  }
+
+  // 🟠 [Main Account OKX Backend Private WS Manager (Proxy-Aware + IPv4 Pinned)]
+  let latestMainOkxRuntime: PrivateWsRuntimeInfo | null = null;
+
+  function ensureMainOkxUserStream(cfg: {
+    apiKey: string;
+    apiSecret: string;
+    passphrase: string;
+    isSimulated?: boolean;
+  }): PrivateWsRuntimeInfo | null {
+    const apiKey = String(cfg.apiKey || '').trim();
+    const apiSecret = String(cfg.apiSecret || '').trim();
+    const passphrase = String(cfg.passphrase || '').trim();
+    if (!apiKey || !apiSecret || !passphrase) {
+      scoutPrivateWsManager.stopSession('MAIN_OKX');
+      latestMainOkxRuntime = null;
+      return null;
+    }
+
+    if (okxInstrumentsCache.size === 0) {
+      void getOkxInstruments().catch(() => {});
+    }
+
+    scoutPrivateWsManager.ensureSession(
+      {
+        scoutId: 'MAIN_OKX',
+        accountRole: 'MAIN_ACCOUNT',
+        label: cfg.isSimulated ? '主账户 · 欧易 OKX (模拟盘)' : '主账户 · 欧易 OKX',
+        exchange: 'OKX',
+        apiKey,
+        apiSecret,
+        passphrase,
+        isSimulated: Boolean(cfg.isSimulated),
+        enableFillsChannel: true,
+        okxCtValLookup: (instId: string) => okxInstrumentsCache.get(String(instId || '').toUpperCase())?.ctVal || 1,
+        ensureOkxInstruments: async () => {
+          await getOkxInstruments();
+        },
+      },
+      {
+        onPositionDeltas: (deltas) => {
+          broadcastToGeneralSubscribers({
+            type: 'OKX_MAIN_POSITIONS_DELTA',
+            data: deltas,
+          });
+          emitMainAccountSse('main_okx', { event: 'POSITIONS_DELTA', count: deltas.length, ts: Date.now() });
+        },
+        onOrderFillHint: (hint) => {
+          broadcastToGeneralSubscribers({
+            type: 'OKX_MAIN_ORDER_EVENT',
+            data: hint,
+          });
+          emitMainAccountSse('main_okx', { event: 'ORDER_FILL', symbol: hint.symbol, ts: Date.now() });
+        },
+        onBalanceUpdate: (balance) => {
+          broadcastToGeneralSubscribers({
+            type: 'OKX_MAIN_BALANCE_UPDATE',
+            data: balance,
+          });
+        },
+        onReconnectReconcile: () => {
+          broadcastToGeneralSubscribers({
+            type: 'OKX_MAIN_RECOVERED',
+            timestamp: Date.now(),
+          });
+          emitMainAccountSse('main_okx', { event: 'RECOVERED', ts: Date.now() });
+        },
+        onStateChange: (info) => {
+          latestMainOkxRuntime = info;
+          broadcastToGeneralSubscribers({
+            type: 'OKX_MAIN_STREAM_STATUS',
+            data: info,
+          });
+          emitMainAccountSse('main_okx', { event: 'STATUS', channelState: info.channelState, wsConnected: info.wsConnected });
+        },
+      }
+    );
+
+    latestMainOkxRuntime = scoutPrivateWsManager.getSessionInfo('MAIN_OKX') || latestMainOkxRuntime;
+    return latestMainOkxRuntime;
   }
 
   // Initialize WebSocket server instance
@@ -1711,6 +2127,20 @@ async function startServer() {
               try { ws.send(JSON.stringify({ type: "PONG", time: Date.now() })); } catch (e) {}
             } else if (parsed.type === "REGISTER_BINANCE_API" && parsed.apiKey) {
               ensureUserDataStream(parsed.apiKey);
+              const curStatus = getBinanceUserStreamStatus(parsed.apiKey);
+              if (curStatus && ws.readyState === WebSocket.OPEN) {
+                try { ws.send(JSON.stringify({ type: 'BINANCE_USER_STREAM_STATUS', data: curStatus })); } catch (_) {}
+              }
+            } else if (parsed.type === "REGISTER_OKX_API" && parsed.apiKey && parsed.apiSecret && parsed.passphrase) {
+              const okxStatus = ensureMainOkxUserStream({
+                apiKey: parsed.apiKey,
+                apiSecret: parsed.apiSecret,
+                passphrase: parsed.passphrase,
+                isSimulated: Boolean(parsed.isSimulated),
+              });
+              if (okxStatus && ws.readyState === WebSocket.OPEN) {
+                try { ws.send(JSON.stringify({ type: 'OKX_MAIN_STREAM_STATUS', data: okxStatus })); } catch (_) {}
+              }
             }
           }
         } catch (e) {}
@@ -1977,7 +2407,8 @@ async function startServer() {
         }
         try {
           const url = "wss://ws-fapi.binance.com/ws-fapi/v1";
-          const socket = new WebSocket(url);
+          const proxyAgent = getSharedProxyAgent();
+          const socket = new WebSocket(url, proxyAgent ? { agent: proxyAgent, handshakeTimeout: 10000 } : { handshakeTimeout: 10000 });
           this.ws = socket;
 
           socket.on("open", () => {
@@ -2124,15 +2555,34 @@ async function startServer() {
         const candidateUrls = [urlStr];
 
         let lastError: any = null;
+        const transportAgent = getOkxTransportAgent();
         for (let i = 0; i < candidateUrls.length; i++) {
             const targetUrl = candidateUrls[i];
             try {
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), timeoutMs);
-                const res = await fetch(targetUrl, {
-                    ...options,
-                    redirect: "manual",
-                    signal: controller.signal
+                const axRes = await axios.request({
+                    url: targetUrl,
+                    method: (options.method as any) || "GET",
+                    headers: options.headers as any,
+                    ...(options.body ? { data: options.body } : {}),
+                    timeout: timeoutMs,
+                    signal: controller.signal,
+                    httpsAgent: transportAgent,
+                    proxy: false,
+                    maxRedirects: 0,
+                    validateStatus: () => true,
+                    responseType: "text",
+                    transformResponse: [(d) => d],
+                });
+                const respHeaders = new Headers();
+                Object.entries(axRes.headers || {}).forEach(([hk, hv]) => {
+                    if (typeof hv === "string") respHeaders.set(hk, hv);
+                    else if (Array.isArray(hv)) respHeaders.set(hk, hv.join(", "));
+                });
+                const res = new Response(typeof axRes.data === "string" ? axRes.data : JSON.stringify(axRes.data ?? ""), {
+                    status: axRes.status,
+                    headers: respHeaders,
                 });
                 clearTimeout(timeout);
 
@@ -3717,13 +4167,15 @@ async function startServer() {
 
     // 🛰️ [欧易 OKX 侦察兵统一账户持仓签名代理]: 独立原生 fetch 读取永续合约 (SWAP) 与跟单子仓位实时持仓（彻底剥离币安限频器）
     app.post("/api/okx/copy-positions", async (req, res) => {
-        let { apiKey, apiSecret, passphrase } = req.body || {};
+        let { apiKey, apiSecret, passphrase, leadTraderId, uniqueCode } = req.body || {};
         if (!apiKey || !apiSecret || !passphrase) {
             return res.status(200).json({ success: false, error: "缺少欧易 API Key、Secret Key 或 Passphrase" });
         }
         apiKey = String(apiKey).trim();
         apiSecret = String(apiSecret).trim();
         passphrase = String(passphrase).trim();
+        const rawRequestedLeadId = String(leadTraderId || uniqueCode || "").trim();
+        const requestedLeadId = /^[A-Za-z0-9_-]{3,64}$/.test(rawRequestedLeadId) ? rawRequestedLeadId : "";
 
         const OKX_TO_BINANCE_1000_BASES = new Set([
             "PEPE",
@@ -3736,6 +4188,28 @@ async function startServer() {
             "XEC",
         ]);
 
+        const pickFirstFiniteNum = (...candidates: unknown[]): number | null => {
+            for (const c of candidates) {
+                if (c === null || c === undefined) continue;
+                const s = String(c).trim();
+                if (!s) continue;
+                const n = Number(s);
+                if (Number.isFinite(n)) return n;
+            }
+            return null;
+        };
+
+        const pickFirstNonZeroNum = (...candidates: unknown[]): number => {
+            for (const c of candidates) {
+                if (c === null || c === undefined) continue;
+                const s = String(c).trim();
+                if (!s) continue;
+                const n = Number(s);
+                if (Number.isFinite(n) && Math.abs(n) > 0) return n;
+            }
+            return 0;
+        };
+
         const fetchOkxSignedJson = async (requestPath: string, timeoutMs = 8000): Promise<{ ok: boolean; status: number; data: any }> => {
             const timestamp = new Date().toISOString();
             const sign = crypto
@@ -3746,7 +4220,8 @@ async function startServer() {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
-                const okxRes = await fetch(`https://www.okx.com${requestPath}`, {
+                const okxRes = await axios.request({
+                    url: `https://www.okx.com${requestPath}`,
                     method: "GET",
                     headers: {
                         "OK-ACCESS-KEY": apiKey,
@@ -3755,29 +4230,37 @@ async function startServer() {
                         "OK-ACCESS-PASSPHRASE": passphrase,
                         "Content-Type": "application/json",
                     },
+                    timeout: timeoutMs,
                     signal: controller.signal,
+                    httpsAgent: getOkxTransportAgent(),
+                    proxy: false,
+                    validateStatus: () => true,
                 });
-                const data = await okxRes.json().catch(() => null);
-                return { ok: okxRes.ok, status: okxRes.status, data };
+                let data: any = okxRes.data ?? null;
+                if (typeof data === "string") {
+                    try {
+                        data = JSON.parse(data);
+                    } catch {}
+                }
+                return { ok: okxRes.status >= 200 && okxRes.status < 300, status: okxRes.status, data };
+            } catch (err: any) {
+                if (controller.signal.aborted || err?.code === "ECONNABORTED" || err?.name === "CanceledError") {
+                    const abortErr = new Error("Request aborted");
+                    abortErr.name = "AbortError";
+                    throw abortErr;
+                }
+                throw err;
             } finally {
                 clearTimeout(timer);
             }
         };
 
-        const resolveOutboundServerIp = async (): Promise<string> => {
-            try {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 2500);
-                const ipRes = await fetch("https://api4.ipify.org?format=json", { signal: controller.signal });
-                clearTimeout(timer);
-                if (ipRes.ok) {
-                    const ipJson: any = await ipRes.json().catch(() => null);
-                    if (ipJson?.ip) {
-                        cachedServerIp = String(ipJson.ip).trim();
-                    }
-                }
-            } catch {}
-            return cachedServerIp;
+        const resolveOutboundServerIp = async (): Promise<OkxExpectedEgressInfo> => {
+            const info = await resolveOkxExpectedEgressIp(true);
+            if (info.expectedIp) {
+                cachedServerIp = info.expectedIp;
+            }
+            return info;
         };
 
         const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -3788,16 +4271,26 @@ async function startServer() {
             leadDirectRows: any[],
             okxInstrumentsMap?: Map<string, OkxInstrumentSpec>
         ) => {
-            type SourceLabel = "普通仓" | "跟单仓" | "普通仓+跟单仓" | "跟单带单员直读";
+            type SourceLabel = string;
             const mergedMap = new Map<string, {
                 symbol: string;
+                instId?: string;
                 positionSide: "LONG" | "SHORT";
                 positionAmt: number;
+                contracts?: number;
                 entryPrice: number;
                 markPrice: number;
                 unRealizedProfit: number;
+                leverage?: number;
+                marginMode?: "CROSS" | "ISOLATED";
+                marginUsdt?: number;
+                notionalUsdt?: number;
+                liquidationPrice?: number;
+                openTime?: number;
                 updateTime: number;
                 source: SourceLabel;
+                isPrivacyMasked?: boolean;
+                plaintextRestoredFrom?: string;
             }>();
 
             const parseAndAppendRows = (
@@ -3814,13 +4307,65 @@ async function startServer() {
                 for (const item of rows) {
                     if (!item) continue;
                     const instId = String(item.instId || "").toUpperCase();
-                    if (!instId.includes("-USDT")) continue;
+                    const rawPosSide = String(item.posSide || "").trim().toLowerCase();
+                    const rawDir = String(item.direction || "").trim().toLowerCase();
+                    const rawOrderSide = String(item.side || "").trim().toLowerCase();
 
-                    const rawPosVal =
-                        mode === "NORMAL"
-                            ? parseFloat(item.pos || "0")
-                            : parseFloat(item.subPos || item.availSubPos || item.pos || "0");
-                    if (!Number.isFinite(rawPosVal) || Math.abs(rawPosVal) <= 0) continue;
+                    if (!instId.includes("-USDT")) {
+                        // 欧易 ecotrade 带单员开启合约隐私隐藏时，instId/subPos/openAvgPx 为空，但会返回 posSide/lever/margin/notionalUsd/pnl/pnlRatio/openTime
+                        if (mode !== "LEAD_DIRECT") continue;
+                        const marginVal = pickFirstNonZeroNum(item.margin, item.imr);
+                        const notionalVal = pickFirstNonZeroNum(item.notionalUsd);
+                        if (marginVal <= 0 && notionalVal <= 0) continue;
+
+                        let maskedSide: "LONG" | "SHORT" = "LONG";
+                        if (rawPosSide === "long" || rawDir === "long" || rawOrderSide === "buy" || rawOrderSide === "long") {
+                            maskedSide = "LONG";
+                        } else if (rawPosSide === "short" || rawDir === "short" || rawOrderSide === "sell" || rawOrderSide === "short") {
+                            maskedSide = "SHORT";
+                        }
+
+                        const rawItemId = String(
+                            item.tradeItemId ||
+                            item.subPosId ||
+                            (Array.isArray(item.detailIds) && item.detailIds.length > 0 ? item.detailIds[0] : "") ||
+                            ""
+                        ).trim();
+                        const maskedSuffix = rawItemId ? rawItemId.slice(-6).toUpperCase() : maskedSide;
+                        const maskedSymbol = `PRIVACY_${maskedSuffix}`;
+                        const leverVal = pickFirstNonZeroNum(item.lever);
+                        const rawMgnMode = String(item.mgnMode || "").trim().toLowerCase();
+                        const marginMode: "CROSS" | "ISOLATED" | undefined =
+                            rawMgnMode === "isolated" ? "ISOLATED" : rawMgnMode === "cross" ? "CROSS" : undefined;
+                        const unRealizedProfit = pickFirstFiniteNum(item.upl, item.pnl) ?? 0;
+                        const parsedTime = parseInt(String(item.uTime || item.cTime || item.openTime || Date.now()), 10);
+                        const updateTime = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : Date.now();
+                        const rawOpenTime = parseInt(String(item.openTime || item.cTime || "0"), 10);
+                        const openTime = Number.isFinite(rawOpenTime) && rawOpenTime > 0 ? rawOpenTime : undefined;
+                        // 使用稳定的保证金值作为占位数量，避免价格波动引起虚假加减仓抖动
+                        const stableAmt = marginVal > 0 ? marginVal : (notionalVal > 0 ? notionalVal : 1);
+                        const mergeKey = `${maskedSymbol}_${maskedSide}`;
+                        const prevMasked = mergedMap.get(mergeKey);
+                        if (!prevMasked) {
+                            mergedMap.set(mergeKey, {
+                                symbol: maskedSymbol,
+                                positionSide: maskedSide,
+                                positionAmt: stableAmt,
+                                entryPrice: 0,
+                                markPrice: 0,
+                                unRealizedProfit,
+                                ...(leverVal > 0 ? { leverage: leverVal } : {}),
+                                ...(marginMode ? { marginMode } : {}),
+                                ...(marginVal > 0 ? { marginUsdt: marginVal } : {}),
+                                ...(notionalVal > 0 ? { notionalUsdt: notionalVal } : {}),
+                                ...(openTime !== undefined ? { openTime } : {}),
+                                updateTime,
+                                source: sourceTag,
+                                isPrivacyMasked: true,
+                            });
+                        }
+                        continue;
+                    }
 
                     const rawBase = instId.split("-")[0];
                     const isScaled1000 = OKX_TO_BINANCE_1000_BASES.has(rawBase);
@@ -3835,34 +4380,64 @@ async function startServer() {
                     const isMappedThousandCoin = !instId.startsWith("1000") && cleanSymbol.startsWith("1000");
                     const scaleFactor = isMappedThousandCoin ? 1000 : 1;
 
-                    const rawSide = String(item.posSide || "net").toLowerCase();
-                    const positionSide: "LONG" | "SHORT" =
-                        rawSide === "long"
-                            ? "LONG"
-                            : rawSide === "short"
-                            ? "SHORT"
-                            : rawPosVal > 0
-                            ? "LONG"
-                            : "SHORT";
-
                     const rawEntry =
                         mode === "NORMAL"
-                            ? parseFloat(item.avgPx || item.openAvgPx || "0") || 0
-                            : parseFloat(item.openAvgPx || item.avgPx || "0") || 0;
+                            ? pickFirstNonZeroNum(item.avgPx, item.openAvgPx)
+                            : pickFirstNonZeroNum(item.openAvgPx, item.avgPx);
                     const rawMark =
                         mode === "NORMAL"
-                            ? parseFloat(item.markPx || item.last || item.avgPx || item.openAvgPx || "0") || rawEntry
-                            : parseFloat(item.markPx || item.last || item.openAvgPx || item.avgPx || "0") || rawEntry;
+                            ? pickFirstNonZeroNum(item.markPx, item.last, item.avgPx, item.openAvgPx) || rawEntry
+                            : pickFirstNonZeroNum(item.markPx, item.last, item.openAvgPx, item.avgPx) || rawEntry;
 
                     const standardizedEntryPrice = rawEntry * scaleFactor;
                     const standardizedMarkPrice = rawMark * scaleFactor;
-                    const unRealizedProfit = parseFloat(item.upl || item.pnl || "0") || 0;
+                    const notionalRaw = pickFirstNonZeroNum(item.notionalUsd);
+                    let rawPosVal =
+                        mode === "NORMAL"
+                            ? pickFirstNonZeroNum(item.pos, item.availPos, item.posAmt, item.sz)
+                            : pickFirstNonZeroNum(item.subPos, item.availSubPos, item.pos, item.sz, item.posAmt, item.availPos);
+
+                    let standardizedCoinQty = (Math.abs(rawPosVal) * ctVal) / scaleFactor;
+                    if ((!Number.isFinite(rawPosVal) || Math.abs(rawPosVal) <= 0) && mode === "LEAD_DIRECT") {
+                        const refPx = standardizedMarkPrice || standardizedEntryPrice;
+                        if (notionalRaw > 0 && refPx > 0) {
+                            standardizedCoinQty = notionalRaw / refPx;
+                            rawPosVal = standardizedCoinQty;
+                        }
+                    }
+                    if (!Number.isFinite(standardizedCoinQty) || standardizedCoinQty <= 0) continue;
+
+                    let positionSide: "LONG" | "SHORT";
+                    if (rawPosSide === "long" || rawDir === "long") {
+                        positionSide = "LONG";
+                    } else if (rawPosSide === "short" || rawDir === "short") {
+                        positionSide = "SHORT";
+                    } else if (rawOrderSide === "sell" || rawOrderSide === "short") {
+                        positionSide = "SHORT";
+                    } else if (rawOrderSide === "buy" || rawOrderSide === "long") {
+                        positionSide = "LONG";
+                    } else {
+                        positionSide = rawPosVal >= 0 ? "LONG" : "SHORT";
+                    }
+
+                    const unRealizedProfit = pickFirstFiniteNum(item.upl, item.pnl) ?? 0;
                     const parsedTime = parseInt(
                         String(item.uTime || item.cTime || item.openTime || Date.now()),
                         10
                     );
                     const updateTime = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : Date.now();
-                    const standardizedCoinQty = (Math.abs(rawPosVal) * ctVal) / scaleFactor;
+                    const rawOpenTime = parseInt(String(item.openTime || item.cTime || "0"), 10);
+                    const openTime = Number.isFinite(rawOpenTime) && rawOpenTime > 0 ? rawOpenTime : undefined;
+                    const leverageVal = pickFirstNonZeroNum(item.lever);
+                    const rawMgnMode = String(item.mgnMode || "").trim().toLowerCase();
+                    const marginMode: "CROSS" | "ISOLATED" | undefined =
+                        rawMgnMode === "isolated" ? "ISOLATED" : rawMgnMode === "cross" ? "CROSS" : undefined;
+                    const marginVal = pickFirstNonZeroNum(item.margin, item.imr);
+                    const liqVal = pickFirstNonZeroNum(item.liqPx);
+                    const notionalVal =
+                        notionalRaw > 0
+                            ? notionalRaw
+                            : standardizedCoinQty * (standardizedMarkPrice || standardizedEntryPrice || 0);
                     const mergeKey = `${cleanSymbol}_${positionSide}`;
 
                     const prev = mergedMap.get(mergeKey);
@@ -3874,6 +4449,12 @@ async function startServer() {
                             entryPrice: standardizedEntryPrice,
                             markPrice: standardizedMarkPrice,
                             unRealizedProfit,
+                            ...(leverageVal > 0 ? { leverage: leverageVal } : {}),
+                            ...(marginMode ? { marginMode } : {}),
+                            ...(marginVal > 0 ? { marginUsdt: marginVal } : {}),
+                            ...(notionalVal > 0 ? { notionalUsdt: notionalVal } : {}),
+                            ...(liqVal > 0 ? { liquidationPrice: liqVal * scaleFactor } : {}),
+                            ...(openTime !== undefined ? { openTime } : {}),
                             updateTime,
                             source: sourceTag,
                         });
@@ -3900,6 +4481,22 @@ async function startServer() {
                             entryPrice: weightedEntry,
                             markPrice: standardizedMarkPrice || prev.markPrice,
                             unRealizedProfit: prev.unRealizedProfit + unRealizedProfit,
+                            leverage: prev.leverage ?? (leverageVal > 0 ? leverageVal : undefined),
+                            marginMode: prev.marginMode ?? marginMode,
+                            marginUsdt:
+                                prev.marginUsdt !== undefined || marginVal > 0
+                                    ? (prev.marginUsdt || 0) + (marginVal || 0)
+                                    : undefined,
+                            notionalUsdt:
+                                prev.notionalUsdt !== undefined || notionalVal > 0
+                                    ? (prev.notionalUsdt || 0) + (notionalVal || 0)
+                                    : undefined,
+                            liquidationPrice:
+                                prev.liquidationPrice ?? (liqVal > 0 ? liqVal * scaleFactor : undefined),
+                            openTime:
+                                prev.openTime && openTime
+                                    ? Math.min(prev.openTime, openTime)
+                                    : prev.openTime ?? openTime,
                             updateTime: Math.max(prev.updateTime, updateTime),
                             source: nextSource,
                         });
@@ -3915,6 +4512,7 @@ async function startServer() {
         };
 
         const okxProbeTrace: string[] = [];
+        const probeWarnings: string[] = [];
         let rateLimitedHit = false;
         const isOkxRateLimit = (r: { status?: number; data?: any } | null | undefined): boolean => {
             if (!r) return false;
@@ -3923,45 +4521,67 @@ async function startServer() {
             return r.status === 429 || c === "50011" || m.includes("too many requests");
         };
 
-        try {
-            const okxInstrumentsMap = await getOkxInstruments().catch(() => undefined);
+        const routeStartedAt = Date.now();
+        const ROUTE_BUDGET_MS = 18000;
+        const remainingBudgetMs = (capMs: number): number => {
+            const left = ROUTE_BUDGET_MS - (Date.now() - routeStartedAt);
+            return Math.max(1500, Math.min(capMs, left));
+        };
+        const hasBudget = (minMs = 2000): boolean => ROUTE_BUDGET_MS - (Date.now() - routeStartedAt) >= minMs;
+        const isPermanentOkxAuthOrIpErr = (code?: string, msg?: string): boolean => {
+            const c = String(code || "").trim();
+            const m = String(msg || "").toLowerCase();
+            if (["50100", "50101", "50102", "50103", "50104", "50105", "50110", "50111", "50113", "50114", "50115", "50119", "50120"].includes(c)) {
+                return true;
+            }
+            return /invalid sign|invalid ok-access|api key|passphrase|ip.*whitelist|not included in your api key/i.test(m);
+        };
 
-            // ================= 第 1 层：普通合约持仓（错峰起步） =================
+        try {
+            const okxInstrumentsMap = await Promise.race([
+                getOkxInstruments().catch(() => undefined),
+                sleep(2500).then(() => undefined),
+            ]);
+
+            // ================= 第 1 层：普通合约持仓（SWAP 优先 + 无参兜底） =================
             let accountRes: { ok: boolean; status: number; data: any } | null = null;
             let accountAbortErr = false;
             try {
-                accountRes = await fetchOkxSignedJson("/api/v5/account/positions?instType=SWAP", 8000);
+                accountRes = await fetchOkxSignedJson("/api/v5/account/positions?instType=SWAP", remainingBudgetMs(6500));
             } catch (e: any) {
                 if (e?.name === "AbortError") accountAbortErr = true;
             }
             if (isOkxRateLimit(accountRes)) rateLimitedHit = true;
 
             const parsedNormal = accountRes?.data;
-            const normalOk = Boolean(parsedNormal && parsedNormal.code === "0");
-            const normalRows = normalOk && Array.isArray(parsedNormal.data) ? parsedNormal.data : [];
-            const activeNormalCount = normalRows.filter((r: any) => Math.abs(parseFloat(r?.pos || "0")) > 0).length;
+            let normalOk = Boolean(parsedNormal && parsedNormal.code === "0");
+            let normalRows: any[] = normalOk && Array.isArray(parsedNormal.data) ? parsedNormal.data : [];
+            let activeNormalCount = normalRows.filter(
+                (r: any) => Math.abs(pickFirstNonZeroNum(r?.pos, r?.availPos, r?.posAmt, r?.sz)) > 0
+            ).length;
+
             okxProbeTrace.push(
                 normalOk
-                    ? `普通仓: ${activeNormalCount}条`
-                    : `普通仓: 失败(${parsedNormal?.code || accountRes?.status || (accountAbortErr ? "超时" : "ERR")})`
+                    ? `普通仓(SWAP): ${activeNormalCount}条`
+                    : `普通仓(SWAP): 失败(${parsedNormal?.code || accountRes?.status || (accountAbortErr ? "超时" : "ERR")})`
             );
 
-            // ================= 第 2 层：跟单子仓位多参数穿透（去掉 instType 限制） =================
-            await sleep(130);
-            let subCopyRes: { ok: boolean; status: number; data: any } | null = null;
-            try {
-                subCopyRes = await fetchOkxSignedJson("/api/v5/copytrading/current-subpositions?subPosType=copy", 8000);
-            } catch {}
-            if (isOkxRateLimit(subCopyRes)) rateLimitedHit = true;
+            const firstLayerPermanentAuthErr =
+                !normalOk &&
+                isPermanentOkxAuthOrIpErr(parsedNormal?.code, parsedNormal?.msg);
 
-            const subCopyParsed = subCopyRes?.data;
-            const subCopyOk = Boolean(subCopyParsed && subCopyParsed.code === "0");
+            // ================= 第 2 层：跟单子仓位多参数穿透 =================
             const seenSubPosIds = new Set<string>();
             const copySubRows: any[] = [];
             const pushUniqueSubRows = (target: any[], rows: any[]) => {
                 for (const r of rows) {
                     if (!r || typeof r !== "object") continue;
-                    const subId = r.subPosId ? String(r.subPosId) : "";
+                    const subId = String(
+                        r.subPosId ||
+                        r.tradeItemId ||
+                        (Array.isArray(r.detailIds) && r.detailIds.length > 0 ? r.detailIds.join(",") : "") ||
+                        ""
+                    ).trim();
                     if (subId) {
                         if (seenSubPosIds.has(subId)) continue;
                         seenSubPosIds.add(subId);
@@ -3970,128 +4590,241 @@ async function startServer() {
                 }
             };
 
-            if (subCopyOk && Array.isArray(subCopyParsed.data)) {
-                pushUniqueSubRows(copySubRows, subCopyParsed.data);
-            }
-            okxProbeTrace.push(
-                subCopyOk
-                    ? `跟单子仓(copy): ${copySubRows.length}条`
-                    : `跟单子仓(copy): ${subCopyParsed?.code || subCopyRes?.status || "ERR"}${subCopyParsed?.msg ? `(${String(subCopyParsed.msg).slice(0, 24)})` : ""}`
-            );
+            const subAttempts = [
+                {
+                    label: "跟单子仓(SWAP+copy)",
+                    path: "/api/v5/copytrading/current-subpositions?instType=SWAP&subPosType=copy",
+                },
+                {
+                    label: "跟单子仓(copy)",
+                    path: "/api/v5/copytrading/current-subpositions?subPosType=copy",
+                },
+                {
+                    label: "跟单子仓(SWAP)",
+                    path: "/api/v5/copytrading/current-subpositions?instType=SWAP",
+                },
+                {
+                    label: "跟单子仓(无参)",
+                    path: "/api/v5/copytrading/current-subpositions",
+                },
+            ];
 
-            // 若 subPosType=copy 返回为空，错峰尝试无任何参数请求 current-subpositions
-            let subNoParamOk = false;
-            if (copySubRows.length === 0) {
-                await sleep(130);
-                let subNoParamRes: { ok: boolean; status: number; data: any } | null = null;
-                try {
-                    subNoParamRes = await fetchOkxSignedJson("/api/v5/copytrading/current-subpositions", 8000);
-                } catch {}
-                if (isOkxRateLimit(subNoParamRes)) rateLimitedHit = true;
-
-                const subNoParamParsed = subNoParamRes?.data;
-                subNoParamOk = Boolean(subNoParamParsed && subNoParamParsed.code === "0");
-                let addedCount = 0;
-                if (subNoParamOk && Array.isArray(subNoParamParsed.data)) {
-                    const beforeLen = copySubRows.length;
-                    pushUniqueSubRows(copySubRows, subNoParamParsed.data);
-                    addedCount = copySubRows.length - beforeLen;
-                }
-                okxProbeTrace.push(
-                    subNoParamOk
-                        ? `跟单子仓(无参): ${addedCount}条`
-                        : `跟单子仓(无参): ${subNoParamParsed?.code || subNoParamRes?.status || "ERR"}`
-                );
-            }
-
-            // ================= 第 3 层：直接穿透读取小号正在跟随的带单员实时当前仓位 =================
-            await sleep(130);
-            let leadTradersRes: { ok: boolean; status: number; data: any } | null = null;
-            try {
-                leadTradersRes = await fetchOkxSignedJson("/api/v5/copytrading/current-lead-traders?instType=SWAP", 8000);
-            } catch {}
-            if (isOkxRateLimit(leadTradersRes)) rateLimitedHit = true;
-
-            let leadTradersParsed = leadTradersRes?.data;
-            let leadTradersOk = Boolean(leadTradersParsed && leadTradersParsed.code === "0");
-            let leadTraderList: any[] = leadTradersOk && Array.isArray(leadTradersParsed.data) ? leadTradersParsed.data : [];
-
-            if (leadTraderList.length === 0) {
-                await sleep(130);
-                let leadTradersAllRes: { ok: boolean; status: number; data: any } | null = null;
-                try {
-                    leadTradersAllRes = await fetchOkxSignedJson("/api/v5/copytrading/current-lead-traders", 8000);
-                } catch {}
-                if (isOkxRateLimit(leadTradersAllRes)) rateLimitedHit = true;
-
-                const allParsed = leadTradersAllRes?.data;
-                if (allParsed && allParsed.code === "0") {
-                    leadTradersOk = true;
-                    leadTradersParsed = allParsed;
-                    leadTraderList = Array.isArray(allParsed.data) ? allParsed.data : [];
-                } else if (!leadTradersOk && allParsed) {
-                    leadTradersParsed = allParsed;
-                }
-            }
-
-            const uniqueCodes: string[] = Array.from(
-                new Set<string>(
-                    leadTraderList
-                        .map((lt: any) => String(lt?.uniqueCode || "").trim())
-                        .filter((c: string) => Boolean(c))
-                )
-            ).slice(0, 5);
-
-            okxProbeTrace.push(
-                leadTradersOk
-                    ? `带单员列表: ${uniqueCodes.length}人${uniqueCodes.length > 0 ? `(${uniqueCodes.slice(0, 3).join(",")})` : ""}`
-                    : `带单员列表: ${leadTradersParsed?.code || leadTradersRes?.status || "ERR"}`
-            );
-
-            const leadDirectRows: any[] = [];
-            const leadDirectHitSymbols: string[] = [];
-            for (const uc of uniqueCodes) {
-                await sleep(130);
-                let pubRes: { ok: boolean; status: number; data: any } | null = null;
-                try {
-                    pubRes = await okxNativeFetchJson(
-                        `/api/v5/copytrading/public-current-subpositions?instType=SWAP&uniqueCode=${encodeURIComponent(uc)}`,
-                        { method: "GET", timeoutMs: 8000 }
-                    );
-                } catch {}
-                if (isOkxRateLimit(pubRes)) rateLimitedHit = true;
-
-                let usedRows: any[] | null =
-                    pubRes?.data?.code === "0" && Array.isArray(pubRes.data.data)
-                        ? pubRes.data.data
-                        : null;
-
-                // 若 public-current-subpositions 报错或未返回 code="0"，错峰降级尝试带 uniqueCode 的 current-subpositions?subPosType=lead
-                if (usedRows === null) {
-                    await sleep(130);
-                    let fallbackLeadRes: { ok: boolean; status: number; data: any } | null = null;
-                    try {
-                        fallbackLeadRes = await fetchOkxSignedJson(
-                            `/api/v5/copytrading/current-subpositions?subPosType=lead&uniqueCode=${encodeURIComponent(uc)}`,
-                            8000
-                        );
-                    } catch {}
-                    if (isOkxRateLimit(fallbackLeadRes)) rateLimitedHit = true;
-
-                    if (fallbackLeadRes?.data?.code === "0" && Array.isArray(fallbackLeadRes.data.data)) {
-                        usedRows = fallbackLeadRes.data.data;
+            let anySubLayerSucceeded = false;
+            let lastSubErrCode = "";
+            let lastSubErrMsg = "";
+            let allSubTransportFailed = false;
+            let subRestricted59263 = false;
+            if (!firstLayerPermanentAuthErr && hasBudget(2000)) {
+                for (let i = 0; i < subAttempts.length; i += 1) {
+                    const attempt = subAttempts[i];
+                    if (copySubRows.length > 0 && i >= 1) break;
+                    if (!hasBudget(1800)) {
+                        okxProbeTrace.push(`${attempt.label}: 跳过(预算不足)`);
+                        break;
                     }
-                }
+                    await sleep(90);
+                    let attemptRes: { ok: boolean; status: number; data: any } | null = null;
+                    let attemptAborted = false;
+                    try {
+                        attemptRes = await fetchOkxSignedJson(attempt.path, remainingBudgetMs(6000));
+                    } catch (e: any) {
+                        if (e?.name === "AbortError") attemptAborted = true;
+                    }
+                    if (isOkxRateLimit(attemptRes)) rateLimitedHit = true;
 
-                if (usedRows && usedRows.length > 0) {
-                    const beforeCount = leadDirectRows.length;
-                    pushUniqueSubRows(leadDirectRows, usedRows);
-                    if (leadDirectRows.length > beforeCount) {
-                        for (const row of usedRows) {
-                            if (row?.instId) leadDirectHitSymbols.push(String(row.instId));
+                    const parsedAttempt = attemptRes?.data;
+                    const attemptOk = Boolean(parsedAttempt && parsedAttempt.code === "0");
+                    if (attemptOk) {
+                        anySubLayerSucceeded = true;
+                        const beforeLen = copySubRows.length;
+                        if (Array.isArray(parsedAttempt.data)) {
+                            pushUniqueSubRows(copySubRows, parsedAttempt.data);
+                        }
+                        const added = copySubRows.length - beforeLen;
+                        okxProbeTrace.push(`${attempt.label}: ${added}条`);
+                        if (copySubRows.length > 0) break;
+                    } else {
+                        const c = String(parsedAttempt?.code || attemptRes?.status || (attemptAborted ? "超时" : "ERR"));
+                        const m = String(parsedAttempt?.msg || "").trim();
+                        lastSubErrCode = c;
+                        if (m) lastSubErrMsg = m;
+                        okxProbeTrace.push(
+                            `${attempt.label}: 失败(${c}${m ? `:${m.slice(0, 28)}` : ""})`
+                        );
+                        if (c === "59263" || /allowlist/i.test(m)) {
+                            subRestricted59263 = true;
+                            break;
+                        }
+                        if (isPermanentOkxAuthOrIpErr(c, m)) {
+                            break;
+                        }
+                        if (!attemptRes && accountAbortErr) {
+                            allSubTransportFailed = true;
+                            break;
                         }
                     }
                 }
+            }
+
+            // 若 SWAP 普通仓与跟单子仓均为空，补充一次无 instType 过滤的 /api/v5/account/positions 兜底探测
+            if (!firstLayerPermanentAuthErr && !allSubTransportFailed && activeNormalCount === 0 && copySubRows.length === 0 && hasBudget(2200)) {
+                await sleep(90);
+                try {
+                    const allAccRes = await fetchOkxSignedJson("/api/v5/account/positions", remainingBudgetMs(5000));
+                    if (isOkxRateLimit(allAccRes)) rateLimitedHit = true;
+                    if (allAccRes?.data?.code === "0" && Array.isArray(allAccRes.data.data)) {
+                        normalOk = true;
+                        const extraRows = allAccRes.data.data;
+                        const extraActive = extraRows.filter(
+                            (r: any) => Math.abs(pickFirstNonZeroNum(r?.pos, r?.availPos, r?.posAmt, r?.sz)) > 0
+                        );
+                        if (extraActive.length > 0) {
+                            normalRows = extraRows;
+                            activeNormalCount = extraActive.length;
+                        }
+                        okxProbeTrace.push(`普通仓(全量兜底): ${extraActive.length}条`);
+                    }
+                } catch {}
+            }
+
+            // ================= 第 3 层：直接穿透读取小号正在跟随的带单员实时当前仓位 =================
+            let leadTradersRes: { ok: boolean; status: number; data: any } | null = null;
+            let leadTradersParsed: any = null;
+            let leadTradersOk = false;
+            let leadTraderList: any[] = [];
+            if (!firstLayerPermanentAuthErr && !allSubTransportFailed && hasBudget(2200)) {
+                await sleep(90);
+                try {
+                    leadTradersRes = await fetchOkxSignedJson("/api/v5/copytrading/current-lead-traders?instType=SWAP", remainingBudgetMs(5000));
+                } catch {}
+                if (isOkxRateLimit(leadTradersRes)) rateLimitedHit = true;
+
+                leadTradersParsed = leadTradersRes?.data;
+                leadTradersOk = Boolean(leadTradersParsed && leadTradersParsed.code === "0");
+                leadTraderList = leadTradersOk && Array.isArray(leadTradersParsed.data) ? leadTradersParsed.data : [];
+
+                if (leadTraderList.length === 0 && hasBudget(2200) && !isPermanentOkxAuthOrIpErr(leadTradersParsed?.code, leadTradersParsed?.msg)) {
+                    await sleep(90);
+                    let leadTradersAllRes: { ok: boolean; status: number; data: any } | null = null;
+                    try {
+                        leadTradersAllRes = await fetchOkxSignedJson("/api/v5/copytrading/current-lead-traders", remainingBudgetMs(5000));
+                    } catch {}
+                    if (isOkxRateLimit(leadTradersAllRes)) rateLimitedHit = true;
+
+                    const allParsed = leadTradersAllRes?.data;
+                    if (allParsed && allParsed.code === "0") {
+                        leadTradersOk = true;
+                        leadTradersParsed = allParsed;
+                        leadTraderList = Array.isArray(allParsed.data) ? allParsed.data : [];
+                    } else if (!leadTradersOk && allParsed) {
+                        leadTradersParsed = allParsed;
+                    }
+                }
+            }
+
+            const uniqueCodeSet = new Set<string>();
+            for (const lt of leadTraderList) {
+                const uc = String(lt?.uniqueCode || "").trim();
+                const un = String(lt?.uniqueName || "").trim();
+                if (uc) uniqueCodeSet.add(uc);
+                if (un) uniqueCodeSet.add(un);
+            }
+            if (requestedLeadId && !firstLayerPermanentAuthErr && !allSubTransportFailed) {
+                uniqueCodeSet.add(requestedLeadId);
+            }
+            const uniqueCodes: string[] = Array.from(uniqueCodeSet).slice(0, 5);
+
+            if (!firstLayerPermanentAuthErr && !allSubTransportFailed) {
+                okxProbeTrace.push(
+                    leadTradersOk
+                        ? `带单员列表: ${leadTraderList.length}人${uniqueCodes.length > 0 ? `(${uniqueCodes.slice(0, 3).join(",")})` : ""}`
+                        : `带单员列表: ${leadTradersParsed?.code || leadTradersRes?.status || "ERR"}${requestedLeadId ? ` · 含指定目标(${requestedLeadId})` : ""}`
+                );
+            }
+
+            const leadDirectRows: any[] = [];
+            const leadDirectHitSymbols: string[] = [];
+            if (uniqueCodes.length > 0 && hasBudget(2000)) {
+                await Promise.all(
+                    uniqueCodes.map(async (uc) => {
+                        let usedRows: any[] | null = null;
+                        // 1) 优先直读欧易 ecotrade 带单员实时持仓（兼容 numeric uniqueName 与非白名单普通跟单者）
+                        if (hasBudget(2000)) {
+                            let ecoDetailRes: { ok: boolean; status: number; data: any } | null = null;
+                            try {
+                                ecoDetailRes = await okxNativeFetchJson(
+                                    `/priapi/v5/ecotrade/public/trader/position-detail?uniqueName=${encodeURIComponent(uc)}&instType=SWAP`,
+                                    { method: "GET", timeoutMs: remainingBudgetMs(4500) }
+                                );
+                            } catch {}
+                            if (isOkxRateLimit(ecoDetailRes)) rateLimitedHit = true;
+                            if (ecoDetailRes?.data?.code === "0" && Array.isArray(ecoDetailRes.data.data)) {
+                                usedRows = ecoDetailRes.data.data;
+                            }
+                        }
+
+                        // 2) 若 position-detail 未返回数据，再尝试 ecotrade position-summary
+                        if ((usedRows === null || usedRows.length === 0) && hasBudget(1800)) {
+                            let ecoSumRes: { ok: boolean; status: number; data: any } | null = null;
+                            try {
+                                ecoSumRes = await okxNativeFetchJson(
+                                    `/priapi/v5/ecotrade/public/trader/position-summary?uniqueName=${encodeURIComponent(uc)}&instType=SWAP`,
+                                    { method: "GET", timeoutMs: remainingBudgetMs(4000) }
+                                );
+                            } catch {}
+                            if (isOkxRateLimit(ecoSumRes)) rateLimitedHit = true;
+                            if (ecoSumRes?.data?.code === "0" && Array.isArray(ecoSumRes.data.data) && ecoSumRes.data.data.length > 0) {
+                                usedRows = ecoSumRes.data.data;
+                            }
+                        }
+
+                        // 3) 兼容 16 位 hex uniqueCode 的公开 v5 接口
+                        if ((usedRows === null || usedRows.length === 0) && hasBudget(1800)) {
+                            let pubRes: { ok: boolean; status: number; data: any } | null = null;
+                            try {
+                                pubRes = await okxNativeFetchJson(
+                                    `/api/v5/copytrading/public-current-subpositions?instType=SWAP&uniqueCode=${encodeURIComponent(uc)}`,
+                                    { method: "GET", timeoutMs: remainingBudgetMs(4000) }
+                                );
+                            } catch {}
+                            if (isOkxRateLimit(pubRes)) rateLimitedHit = true;
+                            if (pubRes?.data?.code === "0" && Array.isArray(pubRes.data.data) && pubRes.data.data.length > 0) {
+                                usedRows = pubRes.data.data;
+                            }
+                        }
+
+                        // 4) 若未受 59263 限制且仍无结果，补一次签名 lead 子仓探测
+                        if (usedRows === null && !subRestricted59263 && hasBudget(1800)) {
+                            let fallbackLeadRes: { ok: boolean; status: number; data: any } | null = null;
+                            try {
+                                fallbackLeadRes = await fetchOkxSignedJson(
+                                    `/api/v5/copytrading/current-subpositions?subPosType=lead&uniqueCode=${encodeURIComponent(uc)}`,
+                                    remainingBudgetMs(4000)
+                                );
+                            } catch {}
+                            if (isOkxRateLimit(fallbackLeadRes)) rateLimitedHit = true;
+
+                            if (fallbackLeadRes?.data?.code === "0" && Array.isArray(fallbackLeadRes.data.data)) {
+                                usedRows = fallbackLeadRes.data.data;
+                            }
+                        }
+
+                        if (usedRows && usedRows.length > 0) {
+                            const beforeCount = leadDirectRows.length;
+                            pushUniqueSubRows(leadDirectRows, usedRows);
+                            if (leadDirectRows.length > beforeCount) {
+                                for (const row of usedRows) {
+                                    if (row?.instId) {
+                                        leadDirectHitSymbols.push(String(row.instId));
+                                    } else if (Number(row?.margin || row?.imr || row?.notionalUsd || 0) > 0) {
+                                        const sideTxt = String(row?.posSide || row?.side || "").toUpperCase();
+                                        leadDirectHitSymbols.push(sideTxt ? `隐私合约·${sideTxt}` : "隐私合约");
+                                    }
+                                }
+                            }
+                        }
+                    })
+                );
             }
 
             if (uniqueCodes.length > 0) {
@@ -4101,21 +4834,68 @@ async function startServer() {
                 );
             }
 
-            // ================= 余额快照（同样错峰 130ms 防 429） =================
-            await sleep(130);
+            // ================= 余额快照：交易账户(USDT + 全量兜底) + 资金账户 =================
             let okxBalanceRes: { ok: boolean; status: number; data: any } | null = null;
-            try {
-                okxBalanceRes = await okxNativeFetchJson("/api/v5/account/balance?ccy=USDT", {
-                    method: "GET",
-                    apiKey,
-                    apiSecret,
-                    passphrase,
-                    timeoutMs: 6000,
-                });
-            } catch {}
-            if (isOkxRateLimit(okxBalanceRes)) rateLimitedHit = true;
+            let balAbortErr = false;
+            let fundingUsdt: number | null = null;
+            let fundingNote = "";
+            if (!firstLayerPermanentAuthErr && !allSubTransportFailed && hasBudget(2000)) {
+                const [balAttempt, fundAttempt] = await Promise.all([
+                    okxNativeFetchJson("/api/v5/account/balance?ccy=USDT", {
+                        method: "GET",
+                        apiKey,
+                        apiSecret,
+                        passphrase,
+                        timeoutMs: remainingBudgetMs(5000),
+                    }).catch((e: any) => {
+                        if (e?.name === "AbortError") balAbortErr = true;
+                        return null;
+                    }),
+                    fetchOkxSignedJson("/api/v5/asset/balances?ccy=USDT", remainingBudgetMs(5000)).catch(() => null),
+                ]);
+                okxBalanceRes = balAttempt;
+                if (isOkxRateLimit(okxBalanceRes)) rateLimitedHit = true;
+                if (isOkxRateLimit(fundAttempt)) rateLimitedHit = true;
+                if (fundAttempt?.data?.code === "0" && Array.isArray(fundAttempt.data.data)) {
+                    const row = fundAttempt.data.data.find(
+                        (d: any) => String(d?.ccy || "").toUpperCase() === "USDT"
+                    );
+                    const fNum = pickFirstFiniteNum(row?.availBal, row?.bal);
+                    fundingUsdt = fNum !== null ? Math.round(fNum * 100) / 100 : 0;
+                    fundingNote = `资金账户: ${fundingUsdt.toFixed(2)}U`;
+                } else if (fundAttempt?.data?.code) {
+                    fundingNote = `资金账户: ${fundAttempt.data.code}`;
+                }
+            } else {
+                fundingNote = "资金账户: 跳过";
+            }
 
-            const anyLayerSucceeded = normalOk || subCopyOk || subNoParamOk || leadTradersOk;
+            let balOk = Boolean(okxBalanceRes?.data?.code === "0" && Array.isArray(okxBalanceRes.data.data));
+            let balanceRoot = balOk ? okxBalanceRes?.data?.data?.[0] : null;
+            let detailsList: any[] = Array.isArray(balanceRoot?.details) ? balanceRoot.details : [];
+            let usdtDetail = detailsList.find((d: any) => String(d?.ccy || "").toUpperCase() === "USDT");
+
+            // 若 ccy=USDT 无 detail 且无 totalEq，再尝试不带 ccy 参数读取全币种统一账户权益
+            if (balOk && !usdtDetail && pickFirstFiniteNum(balanceRoot?.totalEq) === null && hasBudget(2000)) {
+                try {
+                    const fullBalRes = await okxNativeFetchJson("/api/v5/account/balance", {
+                        method: "GET",
+                        apiKey,
+                        apiSecret,
+                        passphrase,
+                        timeoutMs: remainingBudgetMs(4500),
+                    });
+                    if (isOkxRateLimit(fullBalRes)) rateLimitedHit = true;
+                    if (fullBalRes?.data?.code === "0" && Array.isArray(fullBalRes.data.data) && fullBalRes.data.data[0]) {
+                        okxBalanceRes = fullBalRes;
+                        balanceRoot = fullBalRes.data.data[0];
+                        detailsList = Array.isArray(balanceRoot?.details) ? balanceRoot.details : [];
+                        usdtDetail = detailsList.find((d: any) => String(d?.ccy || "").toUpperCase() === "USDT");
+                    }
+                } catch {}
+            }
+
+            const anyLayerSucceeded = normalOk || anySubLayerSucceeded || leadTradersOk;
 
             if (!anyLayerSucceeded) {
                 if (rateLimitedHit) {
@@ -4136,81 +4916,261 @@ async function startServer() {
                 const errCode = String(
                     parsedNormal?.code ||
                         accountRes?.status ||
-                        subCopyParsed?.code ||
-                        subCopyRes?.status ||
+                        lastSubErrCode ||
                         leadTradersParsed?.code ||
                         "UNKNOWN"
                 );
                 const errMsgRaw = String(
                     parsedNormal?.msg ||
-                        subCopyParsed?.msg ||
+                        lastSubErrMsg ||
                         leadTradersParsed?.msg ||
                         "请检查只读权限、Passphrase 与 IP 白名单"
                 );
-                const isIpError = errCode === "50110" || errMsgRaw.toLowerCase().includes("ip");
-                const serverIp = isIpError ? await resolveOutboundServerIp() : cachedServerIp;
-                const ipSuffix = isIpError ? `（请将当前服务器出口 IP [${serverIp}] 加入欧易 API 白名单）` : "";
+                const isIpError = isOkxIpWhitelistError(errCode, errMsgRaw);
+                const okxSeenIp = isIpError ? extractIpFromOkxError(errMsgRaw) : null;
+                const egressInfo = isIpError ? await resolveOutboundServerIp() : null;
+                const expectedEgressIp = egressInfo?.expectedIp || null;
+                const formattedError = isIpError
+                    ? formatOkxIpWhitelistMessage({
+                          prefix: "欧易小号 API 校验失败",
+                          errCode,
+                          rawMessage: errMsgRaw,
+                          okxSeenIp,
+                          expectedEgressIp,
+                          proxyConfigured: egressInfo?.proxyConfigured,
+                          proxyHost: egressInfo?.proxyHost,
+                      })
+                    : `欧易 API 校验失败 (${errCode}): ${errMsgRaw}`;
 
                 return res.status(200).json({
                     success: false,
                     code: errCode,
-                    requestIp: serverIp,
+                    requestIp: expectedEgressIp || okxSeenIp || cachedServerIp,
+                    okxSeenIp,
+                    expectedEgressIp,
+                    isIpWhitelistError: isIpError,
+                    proxyConfigured: egressInfo?.proxyConfigured ?? false,
+                    proxyHost: egressInfo?.proxyHost ?? null,
                     okxProbeTrace,
-                    error: `欧易 API 校验失败 (${errCode}): ${errMsgRaw}${ipSuffix}`,
+                    error: formattedError,
                 });
             }
 
+            // 关键：若普通仓返回 0 但跟单子仓位接口失败，绝对不能悄然掩盖！如果是 IP 白名单 / 鉴权失败直接阻断报错
+            if (!anySubLayerSucceeded && lastSubErrCode) {
+                if (isOkxIpWhitelistError(lastSubErrCode, lastSubErrMsg)) {
+                    const okxSeenIp = extractIpFromOkxError(lastSubErrMsg);
+                    const egressInfo = await resolveOutboundServerIp();
+                    const formattedIpErr = formatOkxIpWhitelistMessage({
+                        prefix: "欧易跟单子仓位接口 IP 白名单拦截",
+                        errCode: lastSubErrCode,
+                        rawMessage: lastSubErrMsg,
+                        okxSeenIp,
+                        expectedEgressIp: egressInfo?.expectedIp || null,
+                        proxyConfigured: egressInfo?.proxyConfigured,
+                        proxyHost: egressInfo?.proxyHost,
+                    });
+                    return res.status(200).json({
+                        success: false,
+                        code: lastSubErrCode,
+                        requestIp: egressInfo?.expectedIp || okxSeenIp || cachedServerIp,
+                        okxSeenIp,
+                        expectedEgressIp: egressInfo?.expectedIp || null,
+                        isIpWhitelistError: true,
+                        proxyConfigured: egressInfo?.proxyConfigured ?? false,
+                        proxyHost: egressInfo?.proxyHost ?? null,
+                        okxProbeTrace,
+                        error: formattedIpErr,
+                    });
+                }
+                if (subRestricted59263) {
+                    probeWarnings.push(
+                        leadDirectRows.length > 0
+                            ? `欧易普通跟单受限(59263)，已自动切换带单员直读高频同步 (${leadDirectRows.length} 仓)`
+                            : `欧易普通跟单受限(59263)，已启用带单员直读高频监控（当前空仓）`
+                    );
+                } else {
+                    probeWarnings.push(
+                        `跟单子仓位接口 (${lastSubErrCode}) 返回异常：${lastSubErrMsg || "请确认 API Key 权限或跟单接口可用性"}`
+                    );
+                }
+            }
+
+            let balanceError: string | undefined;
             let okxAccountBalance: {
                 totalBalance: number;
                 availableMargin: number;
                 usedMargin: number;
+                fundingBalance?: number;
+                balanceError?: string;
+                balanceUpdatedAt?: number;
             } | null = null;
-            if (okxBalanceRes?.data?.code === "0" && Array.isArray(okxBalanceRes.data.data)) {
-                const balanceRoot = okxBalanceRes.data.data[0];
-                const usdtDetail = Array.isArray(balanceRoot?.details)
-                    ? balanceRoot.details.find((d: any) => String(d?.ccy || "").toUpperCase() === "USDT")
-                    : null;
-                if (usdtDetail || balanceRoot) {
-                    const totalVal = parseFloat(usdtDetail?.eq || balanceRoot?.totalEq || "0");
-                    const availVal = parseFloat(usdtDetail?.availEq || usdtDetail?.availBal || "0");
-                    const frozenVal = parseFloat(usdtDetail?.frozenBal || "0");
-                    const imrVal = parseFloat(usdtDetail?.imr || "0");
-                    const usedVal =
-                        Number.isFinite(frozenVal) && frozenVal > 0
-                            ? frozenVal
-                            : Number.isFinite(imrVal) && imrVal > 0
-                            ? imrVal
-                            : 0;
-                    okxAccountBalance = {
-                        totalBalance: Number.isFinite(totalVal) ? totalVal : 0,
-                        availableMargin: Number.isFinite(availVal) ? availVal : 0,
-                        usedMargin: usedVal,
-                    };
-                }
-            }
 
-            const normalizedPositions = normalizeAndMergeOkxPositions(
+            let normalizedPositions = normalizeAndMergeOkxPositions(
                 normalRows,
                 copySubRows,
                 leadDirectRows,
                 okxInstrumentsMap
             );
 
-            if (normalizedPositions.length > 0 || rateLimitedHit) {
+            // 若交易账户可用为空，但存在跟单子仓位占用的保证金，从 copySubRows 汇总占用保证金补充呈现
+            const copyMarginSum = copySubRows.reduce((acc, row) => {
+                const m = pickFirstNonZeroNum(row?.margin, row?.imr);
+                if (m > 0) return acc + m;
+                const notional = pickFirstNonZeroNum(row?.notionalUsd);
+                const lever = pickFirstNonZeroNum(row?.lever);
+                if (notional > 0 && lever > 0) return acc + notional / lever;
+                return acc;
+            }, 0);
+
+            if (balOk && (usdtDetail || balanceRoot)) {
+                const availRaw = pickFirstFiniteNum(
+                    usdtDetail?.availEq,
+                    usdtDetail?.availBal,
+                    balanceRoot?.availEq,
+                    usdtDetail?.cashBal
+                );
+                const totalRaw = pickFirstFiniteNum(
+                    usdtDetail?.eq,
+                    balanceRoot?.totalEq,
+                    usdtDetail?.cashBal,
+                    availRaw
+                );
+                const usedRaw = pickFirstFiniteNum(
+                    usdtDetail?.frozenBal,
+                    usdtDetail?.imr,
+                    usdtDetail?.isoEq,
+                    balanceRoot?.isoEq
+                );
+                const resolvedAvail = Math.round((availRaw ?? 0) * 100) / 100;
+                const resolvedUsed =
+                    usedRaw !== null && usedRaw > 0
+                        ? Math.round(usedRaw * 100) / 100
+                        : copyMarginSum > 0
+                        ? Math.round(copyMarginSum * 100) / 100
+                        : 0;
+                const resolvedTotal = Math.round(
+                    Math.max(totalRaw ?? 0, resolvedAvail + resolvedUsed) * 100
+                ) / 100;
+
+                okxAccountBalance = {
+                    totalBalance: resolvedTotal,
+                    availableMargin: resolvedAvail,
+                    usedMargin: resolvedUsed,
+                    ...(fundingUsdt !== null ? { fundingBalance: fundingUsdt } : {}),
+                    balanceUpdatedAt: Date.now(),
+                };
+                okxProbeTrace.push(
+                    `交易账户: 权益 ${resolvedTotal.toFixed(2)}U / 可用 ${resolvedAvail.toFixed(2)}U${
+                        resolvedUsed > 0 ? ` / 占用 ${resolvedUsed.toFixed(2)}U` : ""
+                    }`
+                );
+            } else {
+                const bCode = String(okxBalanceRes?.data?.code || okxBalanceRes?.status || (balAbortErr ? "TIMEOUT" : "ERR"));
+                const bMsg = String(okxBalanceRes?.data?.msg || (balAbortErr ? "余额接口超时" : "获取交易账户余额失败")).trim();
+                balanceError = `余额拉取异常 (${bCode}): ${bMsg}`;
+                okxProbeTrace.push(`交易账户: 失败(${bCode})`);
+                probeWarnings.push(balanceError);
+                if (fundingUsdt !== null && fundingUsdt > 0) {
+                    okxAccountBalance = {
+                        totalBalance: 0,
+                        availableMargin: 0,
+                        usedMargin: Math.round(copyMarginSum * 100) / 100,
+                        fundingBalance: fundingUsdt,
+                        balanceError,
+                        balanceUpdatedAt: Date.now(),
+                    };
+                }
+            }
+            if (fundingNote) {
+                okxProbeTrace.push(fundingNote);
+            }
+
+            // ================= 第 4 层：突破带单员隐私脱敏，从欧易小号私有成交/订单/账单/WS还原明文 =================
+            let plaintextDiagnostics: OkxPlaintextProbeDiagnostics | undefined;
+            const hasMaskedLead = normalizedPositions.some(
+                (p) => p.isPrivacyMasked || String(p.symbol || "").startsWith("PRIVACY_")
+            );
+            const shouldProbePlaintext =
+                !firstLayerPermanentAuthErr &&
+                !allSubTransportFailed &&
+                activeNormalCount === 0 &&
+                copySubRows.length === 0 &&
+                (hasMaskedLead || subRestricted59263 || (okxAccountBalance?.usedMargin ?? 0) > 1) &&
+                hasBudget(1800);
+
+            if (shouldProbePlaintext) {
+                const ctValLookup = (instId: string) => {
+                    const info =
+                        okxInstrumentsMap?.get(instId) ||
+                        okxInstrumentsMap?.get(instId.endsWith("-SWAP") ? instId : `${instId}-SWAP`);
+                    return info && info.ctVal > 0 ? info.ctVal : 1;
+                };
+                const probeRes = await probeOkxFollowerPlaintextPositions({
+                    apiKey,
+                    fetchSigned: (path) => fetchOkxSignedJson(path, remainingBudgetMs(4500)),
+                    ctValLookup,
+                    leadMaskedHints: normalizedPositions
+                        .filter((p) => p.isPrivacyMasked || String(p.symbol || "").startsWith("PRIVACY_"))
+                        .map((p) => ({
+                            symbol: p.symbol,
+                            positionSide: p.positionSide,
+                            leverage: p.leverage,
+                            marginMode: p.marginMode,
+                            marginUsdt: p.marginUsdt,
+                            notionalUsdt: p.notionalUsdt,
+                            unRealizedProfit: p.unRealizedProfit,
+                            openTime: p.openTime,
+                        })),
+                    followerUsedMarginUsdt: okxAccountBalance?.usedMargin ?? null,
+                    forceRefresh: true,
+                });
+                plaintextDiagnostics = probeRes.diagnostics;
+                for (const line of probeRes.diagnostics.traceLines) {
+                    okxProbeTrace.push(line);
+                }
+                if (probeRes.positions.length > 0) {
+                    const hybrid = mergeMaskedLeadWithFollowerPlaintext({
+                        leadPositions: normalizedPositions,
+                        followerPlaintext: probeRes.positions,
+                        followerUsedMarginUsdt: okxAccountBalance?.usedMargin ?? null,
+                    });
+                    normalizedPositions = hybrid.merged;
+                    if (hybrid.matchedCount > 0) {
+                        const filteredWarnings = probeWarnings.filter((w) => !w.includes("59263"));
+                        probeWarnings.length = 0;
+                        probeWarnings.push(
+                            ...filteredWarnings,
+                            `欧易小号私有成交/订单已成功还原 ${hybrid.matchedCount} 笔明文持仓（突破带单隐私隐藏）`
+                        );
+                    }
+                }
+            }
+
+            if (normalizedPositions.length > 0 || rateLimitedHit || probeWarnings.length > 0) {
                 console.log(
-                    `[OKX CopyPositions] 三层穿透采集: ${okxProbeTrace.join(" | ")} -> 输出 ${normalizedPositions.length} 个持仓`
+                    `[OKX CopyPositions] 四层穿透采集: ${okxProbeTrace.join(" | ")} -> 输出 ${normalizedPositions.length} 个持仓`
                 );
             }
+
+            const combinedWarning = probeWarnings.length > 0 ? probeWarnings.join("；") : undefined;
 
             return res.json({
                 success: true,
                 dualSidePosition: true,
+                channelSource: subRestricted59263 && activeNormalCount === 0 && copySubRows.length === 0 ? "OKX_59263_LEAD_DIRECT" : "REST",
+                okx59263Fallback: subRestricted59263,
                 accountBalance: okxAccountBalance,
+                ...(balanceError ? { balanceError } : {}),
+                ...(combinedWarning ? { warning: combinedWarning } : {}),
+                ...(probeWarnings.length > 0 ? { warnings: probeWarnings } : {}),
                 okxProbeTrace,
+                ...(plaintextDiagnostics ? { plaintextDiagnostics } : {}),
                 sourceCounts: {
                     normal: activeNormalCount,
                     copy: copySubRows.length,
                     leadDirect: leadDirectRows.length,
+                    plaintextMatched: plaintextDiagnostics?.matchedCount ?? 0,
                 },
                 positions: normalizedPositions,
                 timestamp: Date.now(),
@@ -4292,14 +5252,31 @@ async function startServer() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const response = await fetch(`https://www.okx.com${requestPath}`, {
+            const response = await axios.request({
+                url: `https://www.okx.com${requestPath}`,
                 method,
                 headers,
-                ...(bodyStr ? { body: bodyStr } : {}),
+                ...(bodyStr ? { data: bodyStr } : {}),
+                timeout: timeoutMs,
                 signal: controller.signal,
+                httpsAgent: getOkxTransportAgent(),
+                proxy: false,
+                validateStatus: () => true,
             });
-            const data = await response.json().catch(() => null);
-            return { ok: response.ok, status: response.status, data };
+            let data: any = response.data ?? null;
+            if (typeof data === "string") {
+                try {
+                    data = JSON.parse(data);
+                } catch {}
+            }
+            return { ok: response.status >= 200 && response.status < 300, status: response.status, data };
+        } catch (err: any) {
+            if (controller.signal.aborted || err?.code === "ECONNABORTED" || err?.name === "CanceledError") {
+                const abortErr = new Error("Request aborted");
+                abortErr.name = "AbortError";
+                throw abortErr;
+            }
+            throw err;
         } finally {
             clearTimeout(timer);
         }
@@ -4413,33 +5390,77 @@ async function startServer() {
         };
     }
 
-    async function formatOkxApiError(prefix: string, parsed: any, httpStatus: number): Promise<{ code: string; requestIp: string; error: string }> {
+    async function formatOkxApiError(
+        prefix: string,
+        parsed: any,
+        httpStatus: number
+    ): Promise<{
+        code: string;
+        requestIp: string;
+        okxSeenIp: string | null;
+        expectedEgressIp: string | null;
+        isIpWhitelistError: boolean;
+        proxyConfigured: boolean;
+        proxyHost: string | null;
+        error: string;
+    }> {
         const errCode = String(parsed?.code || parsed?.sCode || httpStatus);
         const errMsgRaw = String(parsed?.sMsg || parsed?.msg || "请检查 API Key、Secret、Passphrase 与 IP 白名单");
-        const isIpError = errCode === "50110" || errMsgRaw.toLowerCase().includes("ip");
-        let serverIp = cachedServerIp;
+        const isIpError = isOkxIpWhitelistError(errCode, errMsgRaw);
+        const okxSeenIp = isIpError ? extractIpFromOkxError(errMsgRaw) : null;
+        let egressInfo: OkxExpectedEgressInfo | null = null;
         if (isIpError) {
-            try {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 2500);
-                const ipRes = await fetch("https://api4.ipify.org?format=json", { signal: controller.signal });
-                clearTimeout(timer);
-                if (ipRes.ok) {
-                    const ipJson: any = await ipRes.json().catch(() => null);
-                    if (ipJson?.ip) {
-                        cachedServerIp = String(ipJson.ip).trim();
-                        serverIp = cachedServerIp;
-                    }
-                }
-            } catch {}
+            egressInfo = await resolveOkxExpectedEgressIp(true);
+            if (egressInfo.expectedIp) {
+                cachedServerIp = egressInfo.expectedIp;
+            }
         }
-        const ipSuffix = isIpError ? `（请将当前服务器出口 IP [${serverIp}] 加入欧易 API 白名单）` : "";
+        const expectedEgressIp = egressInfo?.expectedIp || null;
+        const formattedError = isIpError
+            ? formatOkxIpWhitelistMessage({
+                  prefix,
+                  errCode,
+                  rawMessage: errMsgRaw,
+                  okxSeenIp,
+                  expectedEgressIp,
+                  proxyConfigured: egressInfo?.proxyConfigured,
+                  proxyHost: egressInfo?.proxyHost,
+              })
+            : `${prefix} (${errCode}): ${errMsgRaw}`;
         return {
             code: errCode,
-            requestIp: serverIp,
-            error: `${prefix} (${errCode}): ${errMsgRaw}${ipSuffix}`,
+            requestIp: expectedEgressIp || okxSeenIp || cachedServerIp,
+            okxSeenIp,
+            expectedEgressIp,
+            isIpWhitelistError: isIpError,
+            proxyConfigured: egressInfo?.proxyConfigured ?? false,
+            proxyHost: egressInfo?.proxyHost ?? null,
+            error: formattedError,
         };
     }
+
+    // 1.9 GET /api/okx/instruments（缓存的欧易永续合约面值规格，供前端私有 WS 精准换算张数与币数）
+    app.get("/api/okx/instruments", async (req, res) => {
+        try {
+            const force = req.query.force === "1" || req.query.force === "true";
+            const map = await getOkxInstruments(force);
+            return res.json({
+                success: true,
+                instruments: Array.from(map.values()).map((spec) => ({
+                    instId: spec.instId,
+                    ctVal: spec.ctVal,
+                    lotSz: spec.lotSz,
+                    minSz: spec.minSz,
+                })),
+            });
+        } catch (err: any) {
+            return res.status(200).json({
+                success: false,
+                instruments: [],
+                error: err?.message || "获取欧易合约规格失败",
+            });
+        }
+    });
 
     // 2. POST /api/okx/account（欧易统一账户余额与持仓同步）
     app.post("/api/okx/account", async (req, res) => {
@@ -4773,6 +5794,20 @@ async function startServer() {
             const finalQty = (filledContracts * spec.ctVal) / scaleFactor;
             const finalPrice = fillOkxPrice * scaleFactor;
 
+            broadcastToGeneralSubscribers({
+                type: "OKX_MAIN_ORDER_EVENT",
+                data: {
+                    symbol: binanceSymbol,
+                    positionSide: logicalSide,
+                    action: orderAction,
+                    qty: finalQty,
+                    price: finalPrice,
+                    orderId: ordId,
+                    timestamp: Date.now(),
+                }
+            });
+            emitMainAccountSse('main_okx', { event: 'ORDER', symbol: binanceSymbol, action: orderAction, ts: Date.now() });
+
             return res.json({
                 success: true,
                 orderId: ordId,
@@ -4793,6 +5828,44 @@ async function startServer() {
                     ? "欧易 (OKX) 下单请求超时 (8秒)，请检查网络或订单状态"
                     : err?.message || "欧易下单接口异常",
             });
+        }
+    });
+
+    // 4. POST /api/okx/user-stream/start | stop | status（欧易主账户服务端代理感知私有 WS 实时通道）
+    app.post("/api/okx/user-stream/start", (req, res) => {
+        try {
+            const { apiKey, apiSecret, passphrase, isSimulated } = req.body || {};
+            if (!apiKey || !apiSecret || !passphrase) {
+                return res.status(400).json({ success: false, error: "缺少欧易主账户 API 密钥参数" });
+            }
+            const status = ensureMainOkxUserStream({
+                apiKey,
+                apiSecret,
+                passphrase,
+                isSimulated: Boolean(isSimulated),
+            });
+            return res.json({ success: true, status });
+        } catch (err: any) {
+            return res.status(500).json({ success: false, error: err?.message || "启动欧易私有 WS 失败" });
+        }
+    });
+
+    app.post("/api/okx/user-stream/stop", (_req, res) => {
+        try {
+            scoutPrivateWsManager.stopSession("MAIN_OKX");
+            latestMainOkxRuntime = null;
+            return res.json({ success: true });
+        } catch (err: any) {
+            return res.status(500).json({ success: false, error: err?.message || "停止欧易私有 WS 失败" });
+        }
+    });
+
+    app.get("/api/okx/user-stream/status", (_req, res) => {
+        try {
+            const info = scoutPrivateWsManager.getSessionInfo("MAIN_OKX") || latestMainOkxRuntime;
+            return res.json({ success: true, status: info });
+        } catch (err: any) {
+            return res.status(500).json({ success: false, error: err?.message || "查询欧易私有 WS 状态失败" });
         }
     });
 
@@ -5040,62 +6113,94 @@ async function startServer() {
 
     app.get("/api/server-ip", async (req, res) => {
         try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 4000);
-            // Force IPv4 lookup (api4.ipify.org) so it never returns an IPv6 address incompatible with Binance API whitelist
-            const response = await fetch("https://api4.ipify.org?format=json", { signal: controller.signal });
-            clearTimeout(timeout);
-            if (response.ok) {
-                const data = await response.json();
-                if (data.ip) cachedServerIp = data.ip;
-                return res.json({ success: true, ip: data.ip });
-            } else {
-                throw new Error(`Failed with status ${response.status}`);
+            const transportAgent = getOkxTransportAgent();
+            const probeUrls = [
+                "https://api4.ipify.org?format=json",
+                "https://ipv4.icanhazip.com",
+            ];
+            for (const probeUrl of probeUrls) {
+                try {
+                    const axRes = await axios.request({
+                        url: probeUrl,
+                        method: "GET",
+                        timeout: 4000,
+                        httpsAgent: transportAgent,
+                        proxy: false,
+                        validateStatus: () => true,
+                    });
+                    if (axRes.status >= 200 && axRes.status < 300) {
+                        const rawIp =
+                            typeof axRes.data === "object" && axRes.data !== null
+                                ? axRes.data.ip
+                                : String(axRes.data || "").trim();
+                        if (rawIp) {
+                            cachedServerIp = String(rawIp).trim();
+                            return res.json({ success: true, ip: cachedServerIp });
+                        }
+                    }
+                } catch (_) {}
             }
+            return res.json({ success: true, ip: cachedServerIp });
         } catch (e: any) {
-            try {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 4000);
-                const response = await fetch("https://ipv4.icanhazip.com", { signal: controller.signal });
-                clearTimeout(timeout);
-                if (response.ok) {
-                    const ip = (await response.text()).trim();
-                    if (ip) cachedServerIp = ip;
-                    return res.json({ success: true, ip });
-                }
-            } catch (inner: any) {}
             return res.json({ success: true, ip: cachedServerIp });
         }
     });
 
+    app.get("/api/okx/egress-info", async (req, res) => {
+        try {
+            const refresh = String(req.query?.refresh || "").toLowerCase() === "true";
+            const info = await resolveOkxExpectedEgressIp(refresh);
+            if (info.expectedIp) {
+                cachedServerIp = info.expectedIp;
+            }
+            return res.json({
+                success: true,
+                expectedIp: info.expectedIp,
+                proxyConfigured: info.proxyConfigured,
+                proxyHost: info.proxyHost,
+                source: info.source,
+                checkedAt: info.checkedAt,
+            });
+        } catch (err: any) {
+            return res.status(200).json({
+                success: false,
+                expectedIp: null,
+                proxyConfigured: false,
+                proxyHost: null,
+                error: err?.message || "获取欧易出口 IP 信息失败",
+            });
+        }
+    });
+
     app.post("/api/binance/validate-and-balance", async (req, res) => {
-        let { apiKey, apiSecret, force, bypassCache } = req.body;
+        const apiKey = sanitizeApiCredential(req.body?.apiKey);
+        const apiSecret = sanitizeApiCredential(req.body?.apiSecret);
+        const { force, bypassCache } = req.body || {};
         if (!apiKey || !apiSecret) {
             return res.json({ success: false, error: "请提供完整的 API Key 和 Secret Key" });
         }
-
-        apiKey = typeof apiKey === 'string' ? apiKey.trim() : apiKey;
-        apiSecret = typeof apiSecret === 'string' ? apiSecret.trim() : apiSecret;
 
         const cacheKey = `${apiKey.substring(0, 10)}_${apiKey.slice(-6)}`;
         const now = Date.now();
         const cached = accountStateCache.get(cacheKey);
 
-        // 🔒 如果当前处于币安临时限频保护期或高权重期，绝对避免重复请求撞墙
+        // 🔒 如果当前处于币安临时限频保护期或高权重期，避免无效请求撞墙；但严禁把超过 15 秒的陈旧缓存当成当前真实持仓返回！
         const limiterStatus = binanceRateLimiter.getStatus();
         const effectiveBanUntil = Math.max(binanceBannedUntilTimestamp, limiterStatus.frozenUntil);
-        if (effectiveBanUntil > now || (!force && !bypassCache && limiterStatus.isHighWeight)) {
+        const isActuallyBanned = effectiveBanUntil > now;
+        const isFreshDuringHighWeight = cached && (now - cached.timestamp < 15000);
+        if (isActuallyBanned || (!force && !bypassCache && limiterStatus.isHighWeight && isFreshDuringHighWeight)) {
             const remaining = Math.max(1, Math.ceil((effectiveBanUntil - now) / 1000));
             const remainingMin = Math.ceil(remaining / 60);
 
-            // 后台静默定时巡检 (!force && !bypassCache)：优先返回缓存；若无缓存则静默跳过(silentSkip)，彻底杜绝每60秒刷屏红字 HTTP 418 报警！
+            // 后台静默定时巡检 (!force && !bypassCache)：若处于 418 封禁期且无未失效缓存则静默跳过(silentSkip)
             if (!force && !bypassCache) {
-                if (cached) {
+                if (cached && (!isActuallyBanned || now - cached.timestamp < 60000)) {
                     return res.json({
                         ...cached.data,
                         isCachedFallback: true,
                         rateLimited: true,
-                        silentSkip: true,
+                        silentSkip: !isActuallyBanned ? false : true,
                         bannedUntil: effectiveBanUntil,
                         remainingSeconds: remaining
                     });
@@ -5110,8 +6215,7 @@ async function startServer() {
                 });
             }
 
-            // 仅当用户主动手动点击校验且无缓存时，才提示当前处于限频保护期
-            if (cached) {
+            if (cached && isActuallyBanned && now - cached.timestamp < 60000) {
                 return res.json({
                     ...cached.data,
                     isCachedFallback: true,
@@ -5120,17 +6224,19 @@ async function startServer() {
                     remainingSeconds: remaining
                 });
             }
-            return res.json({
-                success: false,
-                rateLimited: true,
-                bannedUntil: effectiveBanUntil,
-                remainingSeconds: remaining,
-                error: `币安官方网络出口限频保护中 (HTTP 418)，请等待约 ${remainingMin} 分钟 (${remaining} 秒) 待币安自动解封后再试。`
-            });
+            if (isActuallyBanned) {
+                return res.json({
+                    success: false,
+                    rateLimited: true,
+                    bannedUntil: effectiveBanUntil,
+                    remainingSeconds: remaining,
+                    error: `币安官方网络出口限频保护中 (HTTP 418)，请等待约 ${remainingMin} 分钟 (${remaining} 秒) 待币安自动解封后再试。`
+                });
+            }
         }
 
-        // Return fresh cache if within 10 seconds to reduce rate limit pressure (unless explicitly forced)
-        if (!force && !bypassCache && cached && (now - cached.timestamp < 10000)) {
+        // Return fresh cache only within 2.5 seconds to reduce rate limit pressure without delaying external open/close detection
+        if (!force && !bypassCache && cached && (now - cached.timestamp < 2500)) {
             return res.json(cached.data);
         }
 
@@ -5151,23 +6257,41 @@ async function startServer() {
             let success = false;
             let resultData: any = null;
             let isRateLimitHit = false;
+            // 与 ensureUserDataStream / listenKey 完全一致：优先走共享代理，无代理时强制固定 IPv4 出口
+            const transportAgent = getOkxTransportAgent();
 
             for (const baseUrl of baseUrls) {
                 const url = `${baseUrl}/fapi/v2/account?${queryString}&signature=${signature}`;
                 try {
                     const controller = new AbortController();
                     const timeout = setTimeout(() => controller.abort(), 8000); // 8s timeout
-                    
-                    const response = await fetch(url, {
+
+                    const axRes = await axios.request({
+                        url,
                         method: "GET",
                         headers: {
                             "X-MBX-APIKEY": apiKey,
                             "Content-Type": "application/json"
                         },
-                        redirect: "manual",
-                        signal: controller.signal
+                        timeout: 8000,
+                        signal: controller.signal,
+                        httpsAgent: transportAgent,
+                        proxy: false,
+                        maxRedirects: 0,
+                        validateStatus: () => true,
+                        responseType: "text",
+                        transformResponse: [(d) => d],
                     });
-                    
+                    const respHeaders = new Headers();
+                    Object.entries(axRes.headers || {}).forEach(([hk, hv]) => {
+                        if (typeof hv === "string") respHeaders.set(hk, hv);
+                        else if (Array.isArray(hv)) respHeaders.set(hk, hv.join(", "));
+                    });
+                    const response = new Response(typeof axRes.data === "string" ? axRes.data : JSON.stringify(axRes.data ?? ""), {
+                        status: axRes.status,
+                        headers: respHeaders,
+                    });
+
                     clearTimeout(timeout);
 
                     if (response.status >= 300 && response.status < 400) {
@@ -5218,10 +6342,9 @@ async function startServer() {
                         } catch (e) {}
 
                         if (errCode === -2015 || (typeof errMsg === 'string' && (errMsg.includes('-2015') || errMsg.includes('Invalid API-key')))) {
-                            const ipMatch = String(errMsg || '').match(/request ip:\s*([\d\.]+)/i);
-                            if (ipMatch && ipMatch[1]) {
-                                const blockedIp = ipMatch[1];
-                                if (blockedIp) cachedServerIp = blockedIp;
+                            const blockedIp = extractBinanceRequestIp(errMsg);
+                            if (blockedIp) {
+                                cachedServerIp = blockedIp;
                                 lastError = `【币安 IP 被拒绝 (code: -2015)】币安明确拦截了当前请求 IP [${blockedIp}]。请登录币安 API 管理中心，将 IP [${blockedIp}] 添加至白名单，或在币安设置为“无 IP 限制”。`;
                             } else {
                                 lastError = `【币安合约权限未开启或密钥失效 (code: -2015)】检测到非 IP 拦截原因。请登录币安 API 管理中心：1. 确认该 API Key 是否已勾选【允许合约/期货 (Enable Futures)】权限（新建 API 默认未勾选合约）；2. 检查 API Key 是否在币安已过期 (币安 90 天安全失效机制) 或被删除重置；3. 重新复制 API Key 和 Secret 粘贴至系统设置。`;
@@ -5433,19 +6556,38 @@ async function startServer() {
 
     // 启动/维持币安用户数据流 WebSocket (POST /api/binance/user-stream/start)
     app.post("/api/binance/user-stream/start", async (req, res) => {
-        const { apiKey } = req.body || {};
-        if (!apiKey) {
+        const cleanKey = sanitizeApiCredential(req.body?.apiKey);
+        const force = Boolean(req.body?.force);
+        if (!cleanKey) {
             return res.status(400).json({ success: false, error: "Missing apiKey" });
         }
         try {
-            // 有界等待 1200ms：若网络慢则立即后台异步续建，绝不阻塞前端首屏启动链路长达 8 秒
+            // 有界等待：手动重连给予更充裕等待(3000ms)以立即拿到最新 listenKey 或 -2015 明细
+            const waitBudgetMs = force ? 3000 : 1200;
             const outcome = await Promise.race([
-                ensureUserDataStream(apiKey).then(() => 'ready'),
-                new Promise<string>(resolve => setTimeout(() => resolve('pending'), 1200))
+                ensureUserDataStream(cleanKey, { forceReset: force }).then(() => 'ready'),
+                new Promise<string>(resolve => setTimeout(() => resolve('pending'), waitBudgetMs))
             ]);
-            return res.json({ success: true, active: outcome === 'ready', pending: outcome === 'pending' });
+            return res.json({
+                success: true,
+                active: outcome === 'ready',
+                pending: outcome === 'pending',
+                status: getBinanceUserStreamStatus(cleanKey),
+            });
         } catch (e: any) {
             return res.status(500).json({ success: false, error: e.message || e });
+        }
+    });
+
+    app.get("/api/binance/user-stream/status", (req, res) => {
+        try {
+            const apiKey = typeof req.query?.apiKey === 'string' ? sanitizeApiCredential(req.query.apiKey) : undefined;
+            return res.json({
+                success: true,
+                status: getBinanceUserStreamStatus(apiKey),
+            });
+        } catch (e: any) {
+            return res.status(500).json({ success: false, error: e?.message || String(e) });
         }
     });
 
@@ -6742,7 +7884,7 @@ async function startServer() {
     };
   };
 
-  app.post('/api/scout/monitor/sync', (req, res) => {
+  app.post('/api/scout/monitor/sync', async (req, res) => {
     try {
       const body = req.body || {};
       const rawRunMode = body.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
@@ -6766,7 +7908,10 @@ async function startServer() {
           return cfg;
         });
 
-      const monitor = scoutSignalMonitor.syncScoutTasks(sanitizedConfigs);
+      let monitor = scoutSignalMonitor.syncScoutTasks(sanitizedConfigs);
+      if (body.forceReconcile) {
+        monitor = await scoutSignalMonitor.reconcileActiveTasksNow(true);
+      }
       const activeScoutId = body.activeScoutId ? String(body.activeScoutId) : undefined;
       const simulation = scoutSimulationEngine.getReport(activeScoutId);
       return res.json({ success: true, monitor, simulation });
@@ -6774,6 +7919,38 @@ async function startServer() {
       return res.status(500).json({
         success: false,
         error: err?.message || '同步侦察兵采集任务失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/monitor/reconcile', async (_req, res) => {
+    try {
+      const monitor = await scoutSignalMonitor.reconcileActiveTasksNow();
+      return res.json({ success: true, monitor });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '即时对账侦察兵持仓失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/monitor/reconnect-ws', async (req, res) => {
+    try {
+      const scoutId = req.body?.scoutId ? String(req.body.scoutId).trim() : '';
+      let reconnected = false;
+      if (scoutId) {
+        reconnected = scoutPrivateWsManager.forceReconnectSession(scoutId);
+      } else {
+        scoutPrivateWsManager.forceReconnectAll();
+        reconnected = true;
+      }
+      const monitor = await scoutSignalMonitor.reconcileActiveTasksNow(false);
+      return res.json({ success: true, reconnected, monitor });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '重连侦察兵私有 WS 通道失败',
       });
     }
   });
@@ -6804,6 +7981,51 @@ async function startServer() {
         error: err?.message || '获取采集器状态失败',
       });
     }
+  });
+
+  app.get('/api/scout/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const sendEvent = (kind: 'connected' | 'monitor' | 'live' | 'sim' | 'main_binance' | 'main_okx', data?: any) => {
+      if (closed || res.writableEnded) return;
+      try {
+        res.write(`data: ${JSON.stringify({ kind, ts: Date.now(), ...(data !== undefined ? { data } : {}) })}\n\n`);
+      } catch {}
+    };
+
+    sendEvent('connected');
+    const unsubMonitor = scoutSignalMonitor.onStateChange(() => {
+      sendEvent('monitor', scoutSignalMonitor.getMonitorState());
+    });
+    const unsubLive = scoutLiveBridge.onChange(() => sendEvent('live'));
+    const unsubSim = scoutSimulationEngine.onChange(() => sendEvent('sim'));
+    const mainSseCb = (kind: 'main_binance' | 'main_okx', payload?: any) => sendEvent(kind, payload);
+    mainAccountSseListeners.add(mainSseCb);
+    const keepaliveTimer = setInterval(() => {
+      if (closed || res.writableEnded) return;
+      try {
+        res.write(': keepalive\n\n');
+      } catch {}
+    }, 25000);
+    keepaliveTimer.unref?.();
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(keepaliveTimer);
+      mainAccountSseListeners.delete(mainSseCb);
+      unsubMonitor();
+      unsubLive();
+      unsubSim();
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   });
 
   app.get('/api/scout/simulation/report', (req, res) => {

@@ -11,7 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import { ENABLE_COMMERCIAL_LIMIT } from '../../config/commercialConfig';
-import { ScoutAccountConfig } from '../../src/copySignal/copySignalTypes';
+import {
+  formatScoutDisplayLabel,
+  ScoutAccountConfig,
+} from '../../src/copySignal/copySignalTypes';
 import { SystemSettings } from '../../types';
 import { getBoundLeadTraderDisplay, ScoutProExtraConfig } from '../ScoutConfigPanel';
 import { ScoutLicenseStatusData, ScoutTier } from '../TierAndActivationModal';
@@ -163,7 +166,7 @@ export const ScoutOpenParamsModal: React.FC<ScoutOpenParamsModalProps> = ({
                 {mode === 'LIVE_CONFIRM' ? '💰 实盘跟单确认与参数微调' : '⚙️ 单人独立开仓参数'}
               </span>
               <h3 className="text-sm sm:text-base font-black text-white truncate">
-                {scout.name} · {leadTraderName || (leadTraderId ? `ID:${leadTraderId}` : '已绑定信号源')}
+                {formatScoutDisplayLabel(scout)} · {leadTraderName || (leadTraderId ? `ID:${leadTraderId}` : '已绑定信号源')}
               </h3>
               <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono font-bold">
                 {sourceExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
@@ -271,7 +274,7 @@ export const ScoutOpenParamsModal: React.FC<ScoutOpenParamsModalProps> = ({
 
           {resetNotice && (
             <div className="px-3 py-2 rounded-xl bg-cyan-950/40 border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold">
-              已还原为 2 区统一全局默认参数，点击下方按钮保存后该带单员将显示「沿用全局」。
+              已还原为 2 区「跟单号实盘开仓设置」参数，点击下方按钮保存后该带单员将显示「沿用全局」。
             </div>
           )}
 

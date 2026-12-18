@@ -505,7 +505,7 @@ export const List4Control: React.FC<List4PanelProps> = ({
             <span className="text-[10px] text-slate-500 font-bold uppercase flex items-center gap-1">
               <ShieldCheck
                 size={10}
-                className={config.enable1440Fuse !== false ? "text-amber-400" : ""}
+                className={config.enable1440Fuse === true ? "text-amber-400" : ""}
               />{" "}
               4. 1440分钟(24H)动能双层熔断
               <ChevronRight
@@ -518,20 +518,20 @@ export const List4Control: React.FC<List4PanelProps> = ({
                 e.stopPropagation();
                 setConfig((p) => ({
                   ...p,
-                  enable1440Fuse: config.enable1440Fuse === false ? true : false,
+                  enable1440Fuse: !p.enable1440Fuse,
                 }));
               }}
-              className={`w-7 h-3.5 rounded-full p-0.5 transition-colors cursor-pointer ${config.enable1440Fuse !== false ? "bg-amber-600" : "bg-slate-700"}`}
+              className={`w-7 h-3.5 rounded-full p-0.5 transition-colors cursor-pointer ${config.enable1440Fuse === true ? "bg-amber-600" : "bg-slate-700"}`}
             >
               <div
-                className={`w-2.5 h-2.5 bg-white rounded-full shadow transition-transform ${config.enable1440Fuse !== false ? "translate-x-3.5" : "translate-x-0"}`}
+                className={`w-2.5 h-2.5 bg-white rounded-full shadow transition-transform ${config.enable1440Fuse === true ? "translate-x-3.5" : "translate-x-0"}`}
               />
             </div>
           </div>
 
           {!is1440FuseCollapsed && (
             <div
-              className={`space-y-2 pt-2 animate-in slide-in-from-top-1 duration-200 ${config.enable1440Fuse !== false ? "opacity-100" : "opacity-40 pointer-events-none"}`}
+              className={`space-y-2 pt-2 animate-in slide-in-from-top-1 duration-200 ${config.enable1440Fuse === true ? "opacity-100" : "opacity-40 pointer-events-none"}`}
             >
               {/* Long Section */}
               <div className="bg-slate-800/50 p-2 rounded border border-slate-700/50 space-y-1.5">

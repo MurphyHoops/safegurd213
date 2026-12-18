@@ -5,6 +5,7 @@ process.env.PORT = '3000';
 const { app, BrowserWindow, shell, powerSaveBlocker, Tray, Menu, nativeImage, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const http = require('http');
 const { spawn } = require('child_process');
 
@@ -22,8 +23,16 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,HighEfficiencyModeAvailable,AudioServiceOutOfProcess');
 
+let mainWindow = null;
+let serverProcess = null;
+let tray = null;
+let isExplicitQuitting = false;
+let serverStarted = false;
+let serverMode = 'none';
+let powerResumeGraceUntil = 0;
+
 // 🛡️ [Node.js 永续生命线 Keep-Alive]: 维持主进程事件循环永不排空
-const _daemonKeepAliveTimer = setInterval(() => {
+let _daemonKeepAliveTimer = setInterval(() => {
   // 保持主进程事件循环持续活跃
 }, 15000);
 
@@ -33,6 +42,88 @@ const _daemonKeepAliveTimer = setInterval(() => {
  */
 const MAX_ELECTRON_LOG_BYTES = 5 * 1024 * 1024;
 const MAX_ELECTRON_LOG_BACKUPS = 3;
+
+function isDirWritable(dirPath) {
+  try {
+    if (!dirPath) return false;
+    if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function getWritableLogDirs() {
+  const candidates = [];
+  try {
+    if (app && typeof app.getPath === 'function') {
+      const userData = app.getPath('userData');
+      if (userData) {
+        candidates.push(path.join(userData, 'logs'));
+        candidates.push(userData);
+      }
+    }
+  } catch (_) {}
+
+  const appDataRoot = process.env.APPDATA || process.env.LOCALAPPDATA;
+  if (appDataRoot) {
+    candidates.push(path.join(appDataRoot, '0211-savior-trader', 'logs'));
+  }
+
+  try {
+    const cwd = process.cwd();
+    if (cwd && !/\\system32$/i.test(cwd)) {
+      candidates.push(path.join(cwd, 'data'));
+      candidates.push(cwd);
+    }
+  } catch (_) {}
+
+  candidates.push(path.join(os.tmpdir(), '0211-savior-trader-logs'));
+
+  const unique = [];
+  const seen = new Set();
+  for (const dir of candidates) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    if (isDirWritable(dir)) {
+      unique.push(dir);
+    }
+  }
+  return unique;
+}
+
+function buildRuntimeStateSnapshot() {
+  const mem = process.memoryUsage ? process.memoryUsage() : {};
+  let winExists = false;
+  let winVisible = false;
+  let winCrashed = false;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      winExists = true;
+      winVisible = Boolean(mainWindow.isVisible());
+      winCrashed = Boolean(
+        mainWindow.webContents &&
+        typeof mainWindow.webContents.isCrashed === 'function' &&
+        mainWindow.webContents.isCrashed()
+      );
+    }
+  } catch (_) {}
+
+  return {
+    uptimeSec: Math.round(process.uptime()),
+    rssMB: Math.round((mem.rss || 0) / 1024 / 1024),
+    heapUsedMB: Math.round((mem.heapUsed || 0) / 1024 / 1024),
+    heapTotalMB: Math.round((mem.heapTotal || 0) / 1024 / 1024),
+    externalMB: Math.round((mem.external || 0) / 1024 / 1024),
+    isPackaged: Boolean(app && app.isPackaged),
+    serverStarted,
+    serverMode,
+    isExplicitQuitting,
+    inPowerGrace: Date.now() < powerResumeGraceUntil,
+    mainWindow: { exists: winExists, visible: winVisible, crashed: winCrashed },
+  };
+}
 
 function rotateFileIfNeededSync(filePath, maxBytes = MAX_ELECTRON_LOG_BYTES, maxBackups = MAX_ELECTRON_LOG_BACKUPS) {
   try {
@@ -79,13 +170,13 @@ function atomicWriteJsonSync(filePath, data) {
   }
 }
 
-// 🛡️ [持久化崩溃黑匣子写入工具]：使用原子写入落盘到工作目录与 userData 目录
+// 🛡️ [持久化崩溃黑匣子写入工具]：使用原子写入落盘到 userData/logs 与可写工作目录
 function logCrashToFile(moduleName, message, stack, traceId) {
   try {
     const timestamp = Date.now();
     const timeStr = new Date(timestamp).toLocaleString();
     const tid = traceId || `tr_main_${timestamp.toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
-    const mem = process.memoryUsage ? process.memoryUsage() : {};
+    const snapshot = buildRuntimeStateSnapshot();
     const entry = {
       id: 'electron_' + timestamp.toString(36) + '_' + Math.random().toString(36).substring(2, 6),
       traceId: tid,
@@ -96,22 +187,19 @@ function logCrashToFile(moduleName, message, stack, traceId) {
       message: String(message || '未知异常'),
       stack: String(stack || ''),
       type: moduleName || 'ELECTRON_CRASH',
-      memoryRssMB: Math.round((mem.rss || 0) / 1024 / 1024),
-      memoryHeapMB: Math.round((mem.heapUsed || 0) / 1024 / 1024),
+      memoryRssMB: snapshot.rssMB,
+      memoryHeapMB: snapshot.heapUsedMB,
+      runtimeState: snapshot,
       unacknowledged: true
     };
 
-    let targetPaths = [
-      path.join(process.cwd(), 'crash_reports.json'),
-      path.join(process.cwd(), 'data', 'crash_dump.json')
-    ];
-    try {
-      if (app && typeof app.getPath === 'function') {
-        targetPaths.push(path.join(app.getPath('userData'), 'crash_reports.json'));
-      }
-    } catch (_) {}
+    const writableDirs = getWritableLogDirs();
+    const jsonTargets = [];
+    for (const dir of writableDirs) {
+      jsonTargets.push(path.join(dir, 'crash_reports.json'));
+    }
 
-    for (const targetPath of targetPaths) {
+    for (const targetPath of jsonTargets.slice(0, 3)) {
       try {
         rotateFileIfNeededSync(targetPath);
         let reports = [];
@@ -130,13 +218,15 @@ function logCrashToFile(moduleName, message, stack, traceId) {
       } catch (_) {}
     }
 
-    // 追加写入纯文本日志
-    const txtLog = `[${timeStr}] [TraceID:${tid}] [${moduleName}] ${message}\n${stack ? stack + '\n' : ''}`;
-    try {
-      const electronCrashLog = path.join(process.cwd(), 'electron_crash.log');
-      rotateFileIfNeededSync(electronCrashLog);
-      fs.appendFileSync(electronCrashLog, txtLog, 'utf-8');
-    } catch (_) {}
+    // 追加写入纯文本日志（优先 userData/logs 与可写目录）
+    const txtLog = `[${timeStr}] [TraceID:${tid}] [${moduleName}] ${message} | State=${JSON.stringify(snapshot)}\n${stack ? stack + '\n' : ''}`;
+    for (const dir of writableDirs.slice(0, 3)) {
+      try {
+        const electronCrashLog = path.join(dir, 'electron_crash.log');
+        rotateFileIfNeededSync(electronCrashLog);
+        fs.appendFileSync(electronCrashLog, txtLog, 'utf-8');
+      } catch (_) {}
+    }
   } catch (_) {}
 }
 
@@ -145,20 +235,15 @@ function recordPhysicalExit(eventName, details) {
   try {
     const now = new Date();
     const timeStr = now.toISOString().replace('T', ' ').replace('Z', '');
-    const mem = process.memoryUsage ? process.memoryUsage() : {};
-    const memSummary = `RSS: ${Math.round((mem.rss || 0) / 1024 / 1024)}MB, Heap: ${Math.round((mem.heapUsed || 0) / 1024 / 1024)}MB/${Math.round((mem.heapTotal || 0) / 1024 / 1024)}MB`;
+    const snapshot = buildRuntimeStateSnapshot();
+    const memSummary = `RSS: ${snapshot.rssMB}MB, Heap: ${snapshot.heapUsedMB}MB/${snapshot.heapTotalMB}MB, Ext: ${snapshot.externalMB}MB`;
     const detailsStr = typeof details === 'object' ? JSON.stringify(details) : String(details);
-    const line = `[${timeStr}] [ELECTRON_MAIN] [PID:${process.pid}|PPID:${process.ppid}] [EVENT:${eventName}] ${detailsStr} | Uptime: ${Math.round(process.uptime())}s | Memory: ${memSummary}\n`;
-    
-    let targetPaths = [path.join(process.cwd(), 'process_exit.log')];
-    try {
-      if (app && typeof app.getPath === 'function') {
-        targetPaths.push(path.join(app.getPath('userData'), 'process_exit.log'));
-      }
-    } catch (_) {}
+    const line = `[${timeStr}] [ELECTRON_MAIN] [PID:${process.pid}|PPID:${process.ppid}] [EVENT:${eventName}] ${detailsStr} | Uptime: ${snapshot.uptimeSec}s | Memory: ${memSummary} | State: ${JSON.stringify({ serverMode: snapshot.serverMode, win: snapshot.mainWindow, explicitQuit: snapshot.isExplicitQuitting })}\n`;
 
-    for (const targetPath of targetPaths) {
+    const writableDirs = getWritableLogDirs();
+    for (const dir of writableDirs.slice(0, 3)) {
       try {
+        const targetPath = path.join(dir, 'process_exit.log');
         rotateFileIfNeededSync(targetPath);
         fs.appendFileSync(targetPath, line, 'utf-8');
       } catch (_) {}
@@ -166,18 +251,41 @@ function recordPhysicalExit(eventName, details) {
   } catch (_) {}
 }
 
-// 🛡️ [单实例互斥锁与子进程放行]
-if (process.env.ELECTRON_RUN_AS_NODE === '1') {
-  console.log('🚀 [Electron Guard] 纯 Node.js 服务模式运行，跳过 UI 单实例互斥');
-} else {
-  const gotTheLock = app.requestSingleInstanceLock();
+function acquireSingleInstanceWithTakeoverGrace() {
+  if (process.env.ELECTRON_RUN_AS_NODE === '1') {
+    console.log('🚀 [Electron Guard] 纯 Node.js 服务模式运行，跳过 UI 单实例互斥');
+    return true;
+  }
+
+  let gotTheLock = app.requestSingleInstanceLock();
+  if (gotTheLock) return true;
+
+  // 若携带 --relaunched 标志，旧进程可能正在释放 Windows 命名互斥锁，采用短暂重试避免自杀竞争
+  const isRelaunched = process.argv.includes('--relaunched');
+  if (isRelaunched) {
+    const deadline = Date.now() + 3500;
+    const sab = new SharedArrayBuffer(4);
+    const view = new Int32Array(sab);
+    while (!gotTheLock && Date.now() < deadline) {
+      try {
+        Atomics.wait(view, 0, 0, 250);
+      } catch (_) {
+        break;
+      }
+      gotTheLock = app.requestSingleInstanceLock();
+    }
+  }
+
   if (!gotTheLock) {
     console.log('⚠️ [Electron Guard] 检测到已有实例正在运行，自动退出重复进程并聚焦主实例');
-    recordPhysicalExit('DUPLICATE_INSTANCE_EXIT', { pid: process.pid });
+    recordPhysicalExit('DUPLICATE_INSTANCE_EXIT', { pid: process.pid, isRelaunched });
     app.quit();
     process.exit(0);
   }
+  return true;
 }
+
+acquireSingleInstanceWithTakeoverGrace();
 
 // 🛡️ [操作系统物理防挂起休眠锁]
 let powerBlockerId = null;
@@ -229,7 +337,6 @@ if (app && typeof app.setLoginItemSettings === 'function') {
 
 // 通知后台守护引擎与主服务处理电源/休眠唤醒事件
 let lastPowerSuspendAt = 0;
-let powerResumeGraceUntil = 0;
 let lastClockTickAt = Date.now();
 
 function notifyLocalServerPowerEvent(event, graceMs = 30000) {
@@ -245,21 +352,36 @@ function notifyLocalServerPowerEvent(event, graceMs = 30000) {
           'Content-Length': Buffer.byteLength(payload)
         }
       },
-      () => {}
+      (res) => { res.resume(); }
     );
     req.on('error', () => {});
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} });
     req.write(payload);
     req.end();
   } catch (_) {}
 }
 
+function notifyRendererPowerResume(sourceEvent) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents
+        .executeJavaScript(
+          `window.dispatchEvent(new CustomEvent('savior-power-resume', { detail: { source: ${JSON.stringify(String(sourceEvent || 'resume'))}, at: ${Date.now()} } }))`
+        )
+        .catch(() => {});
+    }
+  } catch (_) {}
+}
+
 function notifyBackendPowerResume() {
   try {
-    const req = http.request('http://127.0.0.1:8089/api/reconnect-ws', { method: 'GET', timeout: 3000 }, () => {});
+    const req = http.request('http://127.0.0.1:8089/api/reconnect-ws', { method: 'GET', timeout: 3000 }, (res) => { res.resume(); });
     req.on('error', () => {});
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} });
     req.end();
   } catch (_) {}
   notifyLocalServerPowerEvent('resume', 35000);
+  notifyRendererPowerResume('power-resume');
 }
 
 // 时钟跳跃保护：即便某些休眠场景未触发 powerMonitor:resume，也自动检测 5 秒巡检时间差跳跃并授予心跳宽限期
@@ -271,6 +393,7 @@ const _clockJumpGuardTimer = setInterval(() => {
     powerResumeGraceUntil = now + 35000;
     console.log(`🛡️ [PowerMonitor] 检测到系统时钟跳跃 (+${Math.round(delta / 1000)}s)，授予 35 秒心跳恢复宽限期并重置计时`);
     notifyLocalServerPowerEvent('clock_jump', 35000);
+    notifyRendererPowerResume('clock_jump');
   }
 }, 5000);
 
@@ -308,10 +431,14 @@ if (powerMonitor) {
   powerMonitor.on('unlock-screen', () => {
     powerResumeGraceUntil = Math.max(powerResumeGraceUntil, Date.now() + 20000);
     notifyLocalServerPowerEvent('resume', 20000);
+    notifyRendererPowerResume('unlock-screen');
     console.log('🛡️ [PowerMonitor] 屏幕解锁/RDP重连，恢复主窗口并刷新宽限期');
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (!mainWindow.isVisible()) mainWindow.show();
     }
+  });
+  powerMonitor.on('shutdown', () => {
+    recordPhysicalExit('powerMonitor:shutdown', { reason: 'OS shutting down or user logging off' });
   });
 }
 
@@ -336,8 +463,11 @@ process.on('exit', (code) => {
 });
 
 process.on('beforeExit', (code) => {
-  recordPhysicalExit('beforeExit', { code, reason: 'Event loop empty, preventing termination' });
-  setTimeout(() => {}, 5000);
+  recordPhysicalExit('beforeExit', { code, reason: isExplicitQuitting ? 'Explicit quit' : 'Event loop empty, re-arming keepalive' });
+  if (!isExplicitQuitting) {
+    if (_daemonKeepAliveTimer) clearInterval(_daemonKeepAliveTimer);
+    _daemonKeepAliveTimer = setInterval(() => {}, 15000);
+  }
 });
 
 process.on('SIGINT', () => {
@@ -348,7 +478,55 @@ process.on('SIGTERM', () => {
   recordPhysicalExit('SIGTERM', { signal: 'SIGTERM', source: 'Termination signal from OS or parent process, intercepted' });
 });
 
-const RECOVERABLE_MAIN_ERROR_CODES = new Set(['EPIPE', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED']);
+const RECOVERABLE_MAIN_ERROR_CODES = new Set([
+  'EPIPE',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'ENOBUFS',
+  'EPROTO',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_SOCKET_CLOSED',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'Z_DATA_ERROR',
+  'Z_BUF_ERROR',
+  'WS_ERR_INVALID_CLOSE_CODE',
+  'WS_ERR_INVALID_UTF8',
+  'WS_ERR_UNEXPECTED_MASK',
+]);
+
+function isRecoverableMainError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  if (code && (RECOVERABLE_MAIN_ERROR_CODES.has(code) || code.startsWith('ERR_SSL_') || code.startsWith('UND_ERR_'))) {
+    return true;
+  }
+  const msg = String(err.message || err || '');
+  if (
+    /EPIPE|ECONNRESET|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|socket hang up|read ECONNRESET|write EPIPE|Client network socket disconnected|Unexpected server response|WebSocket is not open|Invalid WebSocket frame|fetch failed|aborted/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  const stack = String(err.stack || '');
+  if (/node:_http_|node:https|node:tls|node:net|WebSocket|undici|scoutPrivateWsManager/i.test(stack)) {
+    return true;
+  }
+  return false;
+}
+
 const recentMainCrashKeys = new Map();
 function isMainCrashThrottled(key) {
   const now = Date.now();
@@ -362,46 +540,78 @@ function isMainCrashThrottled(key) {
   return false;
 }
 
-// 🛡️ [uncaughtException 紧急安全通道及看门狗自愈重启]
+let nonRecoverableMainErrors = [];
+
+function performRaceFreeRelaunch(reasonTag) {
+  try {
+    recordPhysicalExit('WATCHDOG_SAFE_RELAUNCH', { reasonTag });
+    releasePowerSaveBlocker();
+    if (_daemonKeepAliveTimer) clearInterval(_daemonKeepAliveTimer);
+    if (_clockJumpGuardTimer) clearInterval(_clockJumpGuardTimer);
+    if (serverProcess) {
+      try { serverProcess.kill(); } catch (_) {}
+      serverProcess = null;
+    }
+    try {
+      if (typeof app.releaseSingleInstanceLock === 'function') {
+        app.releaseSingleInstanceLock();
+      }
+    } catch (_) {}
+    const cleanArgs = process.argv
+      .slice(1)
+      .filter((a) => a !== '--relaunched')
+      .concat(['--relaunched']);
+    app.relaunch({ args: cleanArgs });
+    app.exit(0);
+  } catch (e) {
+    console.error('❌ safe relaunch failed:', e);
+  }
+}
+
+// 🛡️ [uncaughtException 隔离防护 + 仅在高频不可恢复异常时安全自愈重启]
 process.on('uncaughtException', (err) => {
-  if (err && err.code && RECOVERABLE_MAIN_ERROR_CODES.has(String(err.code))) {
-    console.warn(`🛡️ [Electron Main] 捕获可恢复网络/管道瞬断 (${err.code})，主进程继续常驻运行`);
+  if (isRecoverableMainError(err)) {
+    const codeTag = err && err.code ? err.code : String(err && err.message ? err.message : 'NET_ERR').slice(0, 60);
+    if (!isMainCrashThrottled(`rec:${codeTag}`)) {
+      console.warn(`🛡️ [Electron Main] 捕获可恢复网络/Socket/WS 异常 (${codeTag})，已安全隔离并保持主进程常驻运行`);
+    }
     return;
   }
+
   const traceId = `tr_uncaught_${Date.now().toString(36)}`;
-  console.error(`🚨 [Electron Main] Fatal Uncaught Exception (${traceId}):`, err);
+  console.error(`🚨 [Electron Main] Uncaught Exception (${traceId}):`, err);
   if (!isMainCrashThrottled(`uncaught:${err ? err.message : ''}`)) {
     logCrashToFile('ELECTRON_MAIN_UNCAUGHT', err ? err.message : 'Uncaught Exception', err ? err.stack : '', traceId);
-    recordPhysicalExit('uncaughtException', { traceId, message: err?.message, stack: err?.stack });
+    recordPhysicalExit('uncaughtException', { traceId, code: err?.code, message: err?.message, stack: err?.stack });
   }
 
-  // 紧急安全通道：释放防休眠锁，平滑自愈重启
-  try {
-    releasePowerSaveBlocker();
-    app.relaunch({ args: process.argv.slice(1).concat(['--relaunched']) });
-    app.exit(0);
-  } catch (_) {
-    process.exit(1);
+  const now = Date.now();
+  nonRecoverableMainErrors.push(now);
+  nonRecoverableMainErrors = nonRecoverableMainErrors.filter((t) => now - t < 60000);
+
+  // 仅当 60 秒内连续出现 >=3 次不可恢复主进程异常时才触发带锁释放的安全重启，杜绝单次局部异常引发重启竞争自杀
+  if (nonRecoverableMainErrors.length >= 3) {
+    performRaceFreeRelaunch(`HIGH_FREQ_UNCAUGHT_${traceId}`);
   }
 });
 
 process.on('unhandledRejection', (reason) => {
-  if (reason && reason.code && RECOVERABLE_MAIN_ERROR_CODES.has(String(reason.code))) {
-    console.warn(`🛡️ [Electron Main] 捕获可恢复异步网络异常 (${reason.code})，主进程继续运行`);
+  const errObj = reason instanceof Error ? reason : { message: String(reason || ''), code: reason && reason.code };
+  if (isRecoverableMainError(errObj)) {
+    const codeTag = errObj.code || String(errObj.message || 'ASYNC_NET_ERR').slice(0, 60);
+    if (!isMainCrashThrottled(`rej_rec:${codeTag}`)) {
+      console.warn(`🛡️ [Electron Main] 捕获可恢复异步网络/WS 拒绝 (${codeTag})，主进程继续运行`);
+    }
     return;
   }
   const msg = typeof reason === 'string' ? reason : (reason && reason.message) || 'Unhandled Rejection';
+  const stack = reason && reason.stack ? reason.stack : '';
   if (isMainCrashThrottled(`rej:${msg}`)) return;
   const traceId = `tr_rejection_${Date.now().toString(36)}`;
   console.error(`⚠️ [Electron Main] Unhandled Rejection (${traceId}):`, reason);
-  logCrashToFile('ELECTRON_MAIN_REJECTION', msg, '', traceId);
+  logCrashToFile('ELECTRON_MAIN_REJECTION', msg, stack, traceId);
   recordPhysicalExit('unhandledRejection', { traceId, reason: msg });
 });
-
-let mainWindow = null;
-let serverProcess = null;
-let tray = null;
-let isExplicitQuitting = false;
 
 app.on('before-quit', (e) => {
   recordPhysicalExit('app:before-quit', { defaultPrevented: e ? e.defaultPrevented : false, isExplicitQuitting });
@@ -529,50 +739,53 @@ function createWindow() {
     const reasonCat = details.reason === 'oom' ? 'OOM内存溢出' : details.reason === 'crashed' ? '显卡/内核崩溃' : details.reason === 'killed' ? '系统强杀' : details.reason;
     console.error(`🛡️ [Electron Guard] 渲染进程异常终止 (${reasonCat}): reason=${details.reason}, exitCode=${details.exitCode}`);
     logCrashToFile('ELECTRON_RENDERER_GONE', `渲染进程异常 (${reasonCat}): reason=${details.reason}, exitCode=${details.exitCode}`, '', traceId);
-    
+    recordPhysicalExit('render-process-gone', { traceId, reason: details.reason, exitCode: details.exitCode });
+
     if (!isExplicitQuitting) {
       const now = Date.now();
       rendererCrashTimes.push(now);
-      rendererCrashTimes = rendererCrashTimes.filter(t => now - t < 60000);
+      rendererCrashTimes = rendererCrashTimes.filter((t) => now - t < 120000);
 
-      // 看门狗阈值：1 分钟 3 次崩溃触发 app.relaunch() 自愈重启
-      if (rendererCrashTimes.length >= 3) {
-        console.warn('🚨 [Watchdog Guard] 检测到渲染窗口高频崩溃，触发 app.relaunch() 全局重新拉起！');
-        logCrashToFile('WATCHDOG_RELAUNCH_TRIGGERED', '渲染窗口高频崩溃，触发 app.relaunch() 自愈重启', '', traceId);
-        try {
-          app.relaunch({ args: process.argv.slice(1).concat(['--relaunched']) });
-          app.exit(0);
-          return;
-        } catch (err) {
-          console.error('❌ app.relaunch 异常:', err);
-        }
+      // 仅在 2 分钟内 >=5 次连续崩溃时才执行锁安全整体重启，平时优先保护内嵌后台交易引擎并重建干净窗口
+      if (rendererCrashTimes.length >= 5) {
+        console.warn('🚨 [Watchdog Guard] 检测到渲染窗口 2 分钟内高频崩溃 >=5 次，触发无锁竞争全局重启！');
+        logCrashToFile('WATCHDOG_RELAUNCH_TRIGGERED', '渲染窗口高频崩溃，触发安全全局重启', '', traceId);
+        performRaceFreeRelaunch(`RENDERER_CRASH_LOOP_${traceId}`);
+        return;
       }
 
-      console.log(`🔄 [Electron Guard] 正在尝试原地 reload 恢复渲染窗口...`);
-      try {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.reload();
-          return;
-        }
-      } catch (_) {}
+      const recoverDelayMs = rendererCrashTimes.length >= 3 ? 3000 : 300;
+      console.log(`🔄 [Electron Guard] 将在 ${recoverDelayMs}ms 后重建渲染窗口以隔离崩溃现场...`);
 
       try {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
       } catch (_) {}
       mainWindow = null;
 
-      setImmediate(() => {
+      setTimeout(() => {
         try {
           if (!isExplicitQuitting && (!mainWindow || mainWindow.isDestroyed())) createWindow();
         } catch (e) {
           console.error('❌ 重建看盘主窗口异常:', e);
         }
-      });
+      }, recoverDelayMs);
     }
   });
 
   // 🛡️ [webContents 无响应与插件崩溃钩子 (结合 isCrashed 与休眠宽限期容错)]
   let unresponsiveConfirmTimer = null;
+  let unresponsiveHardRecoverTimer = null;
+  const clearUnresponsiveTimers = () => {
+    if (unresponsiveConfirmTimer) {
+      clearTimeout(unresponsiveConfirmTimer);
+      unresponsiveConfirmTimer = null;
+    }
+    if (unresponsiveHardRecoverTimer) {
+      clearTimeout(unresponsiveHardRecoverTimer);
+      unresponsiveHardRecoverTimer = null;
+    }
+  };
+
   mainWindow.webContents.on('unresponsive', () => {
     const now = Date.now();
     const isCrashed = mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && typeof mainWindow.webContents.isCrashed === 'function'
@@ -596,16 +809,28 @@ function createWindow() {
       return;
     }
 
-    if (unresponsiveConfirmTimer) clearTimeout(unresponsiveConfirmTimer);
+    clearUnresponsiveTimers();
     unresponsiveConfirmTimer = setTimeout(() => {
       unresponsiveConfirmTimer = null;
       if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents) return;
       const stillCrashed = typeof mainWindow.webContents.isCrashed === 'function' && mainWindow.webContents.isCrashed();
       if (Date.now() < powerResumeGraceUntil && !stillCrashed) return;
       const traceId = `tr_unresponsive_${Date.now().toString(36)}`;
-      console.warn(`⚠️ [Electron Guard] 渲染窗口持续无响应挂起 (isCrashed=${stillCrashed})，记录诊断快照...`);
-      logCrashToFile('ELECTRON_RENDERER_UNRESPONSIVE', `渲染窗口无响应挂起 (unresponsive, isCrashed=${stillCrashed})`, '', traceId);
-    }, 10000);
+      console.warn(`⚠️ [Electron Guard] 渲染窗口持续无响应挂起 12s (isCrashed=${stillCrashed})，记录诊断快照...`);
+      logCrashToFile('ELECTRON_RENDERER_UNRESPONSIVE', `渲染窗口无响应挂起 12s (unresponsive, isCrashed=${stillCrashed})`, '', traceId);
+
+      // 二次确认：若持续卡死超过 30 秒且 JS 探针无响应，自动刷新渲染页面恢复界面，同时保留后端挂机进程
+      unresponsiveHardRecoverTimer = setTimeout(() => {
+        unresponsiveHardRecoverTimer = null;
+        if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents || isExplicitQuitting) return;
+        if (Date.now() < powerResumeGraceUntil) return;
+        console.warn('🔄 [Electron Guard] 渲染窗口持续冻结超 30s，执行原地重载恢复...');
+        logCrashToFile('ELECTRON_RENDERER_FROZEN_RELOAD', '渲染窗口持续无响应超 30s，自动执行 reload 恢复', '', traceId);
+        try {
+          mainWindow.reload();
+        } catch (_) {}
+      }, 18000);
+    }, 12000);
   });
 
   mainWindow.webContents.on('plugin-crashed', (event, name, version) => {
@@ -615,22 +840,25 @@ function createWindow() {
   });
 
   mainWindow.webContents.on('responsive', () => {
-    if (unresponsiveConfirmTimer) {
-      clearTimeout(unresponsiveConfirmTimer);
-      unresponsiveConfirmTimer = null;
-    }
+    clearUnresponsiveTimers();
     notifyLocalServerPowerEvent('resume', 15000);
     console.log('✅ [Electron Guard] 渲染窗口恢复响应，重置看门狗宽限计时');
   });
 
   // 防假死显示兜底
+  let readyShowFallbackTimer = null;
   mainWindow.once('ready-to-show', () => {
+    if (readyShowFallbackTimer) {
+      clearTimeout(readyShowFallbackTimer);
+      readyShowFallbackTimer = null;
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
     }
   });
-  setTimeout(() => {
+  readyShowFallbackTimer = setTimeout(() => {
+    readyShowFallbackTimer = null;
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       mainWindow.show();
       mainWindow.focus();
@@ -667,16 +895,20 @@ function createWindow() {
     }
   };
 
+  mainWindow.webContents.on('did-finish-load', () => {
+    loadFailCount = 0;
+    healthProbeAttempts = 0;
+  });
+
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return; // -3 ERR_ABORTED 属于正常跳转中断
     loadFailCount++;
     console.warn(`⚠️ [Electron Guard] 主页面加载失败 (${errorCode}: ${errorDescription}) url=${validatedURL}, retry=${loadFailCount}`);
-    if (loadFailCount > 8) {
-      logCrashToFile('ELECTRON_DID_FAIL_LOAD_LIMIT', `主界面加载重试超过上限: ${errorCode} ${errorDescription}`, '', `tr_load_${Date.now().toString(36)}`);
-      return;
+    if (loadFailCount === 8) {
+      logCrashToFile('ELECTRON_DID_FAIL_LOAD_RETRYING', `主界面加载连续失败 8 次，切换至 5s 慢速持久探测: ${errorCode} ${errorDescription}`, '', `tr_load_${Date.now().toString(36)}`);
     }
     if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
-    const delay = Math.min(350 * loadFailCount, 2000);
+    const delay = loadFailCount > 8 ? 5000 : Math.min(400 * loadFailCount, 2500);
     checkAndLoadTimer = setTimeout(checkAndLoad, delay);
   });
 
@@ -690,7 +922,7 @@ function createWindow() {
           mainWindow.loadURL(targetUrl).catch(() => {
             if (!mainWindow || mainWindow.isDestroyed()) return;
             if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
-            checkAndLoadTimer = setTimeout(checkAndLoad, 1000);
+            checkAndLoadTimer = setTimeout(checkAndLoad, 1500);
           });
         } catch (_) {}
       } else {
@@ -711,6 +943,11 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    clearUnresponsiveTimers();
+    if (readyShowFallbackTimer) {
+      clearTimeout(readyShowFallbackTimer);
+      readyShowFallbackTimer = null;
+    }
     if (checkAndLoadTimer) {
       clearTimeout(checkAndLoadTimer);
       checkAndLoadTimer = null;
@@ -732,7 +969,6 @@ app.on('child-process-gone', (event, details) => {
 });
 
 // 启动本地后台服务 (server.ts / server.cjs)
-let serverStarted = false;
 let serverRestartAttempts = 0;
 let stableRunTimer = null;
 
@@ -743,6 +979,7 @@ function startBackendServer() {
     const isDev = !app.isPackaged && process.env.NODE_ENV === 'development';
     if (isDev) {
       serverStarted = true;
+      serverMode = 'dev-external';
       return;
     }
 
@@ -750,12 +987,14 @@ function startBackendServer() {
     try {
       require(serverScript);
       serverStarted = true;
+      serverMode = 'in-process';
       console.log('✅ [Electron Guard] 后台量化服务已成功内嵌至主进程');
       return;
     } catch (inProcessErr) {
-      logCrashToFile('BACKEND_SERVER_INPROCESS_FALLBACK', inProcessErr ? inProcessErr.message : '');
+      logCrashToFile('BACKEND_SERVER_INPROCESS_FALLBACK', inProcessErr ? inProcessErr.message : '', inProcessErr ? inProcessErr.stack : '');
     }
 
+    serverMode = 'child-process';
     serverProcess = spawn(process.execPath, [serverScript], {
       cwd: __dirname,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'production', PORT: '3000' },
@@ -800,6 +1039,7 @@ app.whenReady().then(() => {
   startBackendServer();
   createWindow();
   createTray();
+  recordPhysicalExit('app:ready', { isPackaged: app.isPackaged, relaunched: process.argv.includes('--relaunched') });
 
   app.on('activate', () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -815,7 +1055,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', (e) => {
   if (e && typeof e.preventDefault === 'function') e.preventDefault();
   recordPhysicalExit('app:window-all-closed', { isExplicitQuitting });
-  
+
   if (isExplicitQuitting) {
     if (serverProcess) { try { serverProcess.kill(); } catch (e) {} }
     app.quit();
@@ -835,6 +1075,8 @@ app.on('will-quit', (e) => {
     e.preventDefault();
   } else {
     releasePowerSaveBlocker();
+    if (_daemonKeepAliveTimer) clearInterval(_daemonKeepAliveTimer);
+    if (_clockJumpGuardTimer) clearInterval(_clockJumpGuardTimer);
     if (serverProcess) { try { serverProcess.kill(); } catch (e) {} }
   }
 });

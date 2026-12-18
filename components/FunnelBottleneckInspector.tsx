@@ -133,6 +133,13 @@ export const FunnelBottleneckInspector: React.FC<FunnelBottleneckInspectorProps>
   const [searchInput, setSearchInput] = useState<string>('');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [cooldownRev, setCooldownRev] = useState(0);
+
+  useEffect(() => {
+    const onCooldownUpdated = () => setCooldownRev((r) => r + 1);
+    window.addEventListener('SAVIOR_COOLDOWN_UPDATED', onCooldownUpdated);
+    return () => window.removeEventListener('SAVIOR_COOLDOWN_UPDATED', onCooldownUpdated);
+  }, []);
 
   // Sync initial symbol when opened
   useEffect(() => {
@@ -344,17 +351,17 @@ export const FunnelBottleneckInspector: React.FC<FunnelBottleneckInspectorProps>
 
     const l3AutoFlag = list3Config?.autoSimOpen === true;
     const l4AutoFlag = resolvedList4Config?.autoExecute === true;
-    const l4AutoOn = l3AutoFlag && l4AutoFlag;
+    const l4AutoOn = l4AutoFlag;
     const l4DirFilter = resolvedList4Config?.directionFilter || 'BOTH';
     gateChecks.push({
-      label: '列表3 / 列表4 自动开仓开关',
+      label: '列表4 自动开仓开关',
       ok: l4AutoOn,
       level: l4AutoOn ? (l4DirFilter !== 'BOTH' ? 'WARN' : 'PASS') : 'BLOCK',
       detail: !l4AutoOn
-        ? `自动开仓开关未开启 (列表3:${l3AutoFlag ? '开' : '关'} / 列表4:${l4AutoFlag ? '开' : '关'}，仅监控不自动下单)`
+        ? `列表4 自动开仓开关处于关闭状态，仅监控不自动下单 (列表3独立开关:${l3AutoFlag ? '开' : '关'})`
         : l4DirFilter === 'BOTH'
-          ? '已开启 · 多空双向突破均可触发下单'
-          : `已开启 · 仅允许【${l4DirFilter === 'LONG' ? '做多' : '做空'}】方向突破下单`,
+          ? `已开启 · 多空双向突破均可触发下单 (列表3独立开关:${l3AutoFlag ? '开' : '关'})`
+          : `已开启 · 仅允许【${l4DirFilter === 'LONG' ? '做多' : '做空'}】方向突破下单 (列表3独立开关:${l3AutoFlag ? '开' : '关'})`,
     });
 
     const l6MasterOn = actionConfig?.enabled !== false;
@@ -384,7 +391,7 @@ export const FunnelBottleneckInspector: React.FC<FunnelBottleneckInspectorProps>
       detail: isBlacklisted
         ? '该币种在黑名单中，已被列表1直接屏蔽'
         : inPanicCooldown
-          ? `处于一键清仓/手动平仓冷却期（剩余约 ${cooldownRemainMin} 分钟），期间禁止自动复开`
+          ? `处于平仓冷却期（剩余约 ${cooldownRemainMin} 分钟），期间禁止自动复开`
           : posList.length > 0
             ? `当前已有 ${posList.length} 笔持仓，触发持仓避让与防重复开仓保护`
             : matchingExecLocks.length > 0
@@ -812,6 +819,7 @@ export const FunnelBottleneckInspector: React.FC<FunnelBottleneckInspectorProps>
     activePositions,
     allPositions,
     currentPrices,
+    cooldownRev,
   ]);
 
   if (!isOpen) return null;
@@ -1223,17 +1231,49 @@ export const FunnelBottleneckInspector: React.FC<FunnelBottleneckInspectorProps>
                         )}
                         <span className="font-bold text-slate-200">{g.label}</span>
                       </div>
-                      <span
-                        className={`text-[11px] text-right ${
-                          g.level === 'PASS'
-                            ? 'text-emerald-300/90'
-                            : g.level === 'WARN'
-                              ? 'text-amber-300'
-                              : 'text-rose-300 font-semibold'
-                        }`}
-                      >
-                        {g.detail}
-                      </span>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <span
+                          className={`text-[11px] text-right ${
+                            g.level === 'PASS'
+                              ? 'text-emerald-300/90'
+                              : g.level === 'WARN'
+                                ? 'text-amber-300'
+                                : 'text-rose-300 font-semibold'
+                          }`}
+                        >
+                          {g.detail}
+                        </span>
+                        {g.label === '黑名单 / 平仓冷却 / 防重锁' && diagnosis.inPanicCooldown && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                window.dispatchEvent(
+                                  new CustomEvent('SAVIOR_CLEAR_COOLDOWN', {
+                                    detail: { symbols: [diagnosis.normSym] },
+                                  })
+                                )
+                              }
+                              className="px-2 py-0.5 rounded bg-amber-600/80 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer transition-colors"
+                              title="立即清除该币种的平仓冷却记录"
+                            >
+                              解除该币冷却
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                window.dispatchEvent(
+                                  new CustomEvent('SAVIOR_CLEAR_COOLDOWN', { detail: {} })
+                                )
+                              }
+                              className="px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer transition-colors"
+                              title="清空全部币种的平仓冷却记录"
+                            >
+                              清空全部冷却
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>

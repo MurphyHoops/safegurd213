@@ -15,6 +15,13 @@ import { binanceWsApi } from '../services/binanceWsApi';
 import { binanceWs } from '../services/binanceWs';
 import { calculateEMA, calculateRSI, calculateATR, calculateBollingerBands, checkEmaDivergence } from '../services/indicators';
 import { analyzeList2Crossing } from '../services/rules/list2_crossing';
+import {
+    evaluateStrictRules,
+    getEffectiveAmplitudeRange,
+    getEffectiveMinTurnoverU,
+    normalizeStrictRulesConfig,
+} from '../services/rules/list2_strict_rules';
+import { validateCandleCrossEma4Alignment } from '../services/rules/list2_signal_validation';
 import { analyzeList3Structure, getList3SignalRejectReason } from '../services/rules/list3_structure';
 import { getVolume8am } from '../services/volume8amService';
 import { eventBus } from '../core/EventBus';
@@ -146,6 +153,7 @@ const DEFAULT_LIST4_CONFIG: List4Config = {
     directionFilter: 'BOTH',
     enableThresholds: true,
     enableAntiChase: false,
+    enable1440Fuse: false,
     enableRev3K: false,
     rev3KCandles: 3,
     enableThrust: false,
@@ -801,6 +809,9 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
             let e10Last = 0, e20Last = 0, e30Last = 0, e40Last = 0, e80Last: number | null = null;
             let isEmaDivergent = false;
             let isCrossingPresent = false;
+            let isCrossingRawPresent = false;
+            let candleCrossEma4Passed = true;
+            let candleCrossEma4Reason = '';
             let divergenceCrossBacktrackOk = false;
             let flatCandlesCount = 0;
             let signalLagActual = primaryL2?.lag ?? 999;
@@ -873,22 +884,68 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
                         }
                     }
 
-                    // Check physical crossing in recent bars
-                    for (let b = 0; b <= maxLookback && curIdx - b >= 0; b++) {
+                    // Check physical crossing in recent closed bars (strict bar-local EMA10..40 + opposing 4-EMA alignment hard filter)
+                    const curEma4Long = validateCandleCrossEma4Alignment({
+                        direction: 'LONG',
+                        open: primaryTfPk.opens[curIdx],
+                        close: primaryTfPk.closes[curIdx],
+                        ema10: e10,
+                        ema20: e20,
+                        ema30: e30,
+                        ema40: e40,
+                        klineCount: primaryTfPk.closes.length,
+                    });
+                    const curEma4Short = validateCandleCrossEma4Alignment({
+                        direction: 'SHORT',
+                        open: primaryTfPk.opens[curIdx],
+                        close: primaryTfPk.closes[curIdx],
+                        ema10: e10,
+                        ema20: e20,
+                        ema30: e30,
+                        ema40: e40,
+                        klineCount: primaryTfPk.closes.length,
+                    });
+                    const curPrimaryEma4 = primaryDirection === 'LONG' ? curEma4Long : curEma4Short;
+                    if (!curPrimaryEma4.passed) {
+                        candleCrossEma4Passed = false;
+                        candleCrossEma4Reason = curPrimaryEma4.blockReason || 'EMA10/20/30/40 反向排列过滤';
+                    }
+
+                    for (let b = 1; b <= maxLookback && curIdx - b > 0; b++) {
                         const bi = curIdx - b;
+                        const b10 = getE(ema10Arr, 10, bi);
+                        const b20 = getE(ema20Arr, 20, bi);
+                        const b30 = getE(ema30Arr, 30, bi);
+                        const b40 = getE(ema40Arr, 40, bi);
+                        if (b10 === null || b20 === null || b30 === null || b40 === null) continue;
                         const bHigh = primaryTfPk.highs[bi];
                         const bLow = primaryTfPk.lows[bi];
-                        const bMaxEma = Math.max(e10, e20, e30, e40);
-                        const bMinEma = Math.min(e10, e20, e30, e40);
+                        const bMaxEma = Math.max(b10, b20, b30, b40);
+                        const bMinEma = Math.min(b10, b20, b30, b40);
                         if (bHigh >= bMaxEma && bLow <= bMinEma) {
-                            if (primaryDirection === 'LONG' && primaryTfPk.closes[bi] >= primaryTfPk.opens[bi]) {
-                                isCrossingPresent = true;
-                                if (signalLagActual === 999) signalLagActual = b;
-                                break;
-                            } else if (primaryDirection === 'SHORT' && primaryTfPk.closes[bi] <= primaryTfPk.opens[bi]) {
-                                isCrossingPresent = true;
-                                if (signalLagActual === 999) signalLagActual = b;
-                                break;
+                            const barBull = primaryTfPk.closes[bi] > primaryTfPk.opens[bi];
+                            const barBear = primaryTfPk.closes[bi] < primaryTfPk.opens[bi];
+                            if ((primaryDirection === 'LONG' && barBull) || (primaryDirection === 'SHORT' && barBear)) {
+                                isCrossingRawPresent = true;
+                                const barEma4 = validateCandleCrossEma4Alignment({
+                                    direction: primaryDirection,
+                                    open: primaryTfPk.opens[bi],
+                                    close: primaryTfPk.closes[bi],
+                                    ema10: b10,
+                                    ema20: b20,
+                                    ema30: b30,
+                                    ema40: b40,
+                                    klineCount: primaryTfPk.closes.length,
+                                });
+                                const curEma4 = primaryDirection === 'LONG' ? curEma4Long : curEma4Short;
+                                if (barEma4.passed && curEma4.passed) {
+                                    isCrossingPresent = true;
+                                    if (signalLagActual === 999) signalLagActual = b;
+                                    break;
+                                } else {
+                                    candleCrossEma4Passed = false;
+                                    candleCrossEma4Reason = barEma4.blockReason || curEma4.blockReason || 'EMA10/20/30/40 反向排列过滤';
+                                }
                             }
                         }
                     }
@@ -996,21 +1053,52 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
                 divergenceCrossBacktrackOk = true;
             }
 
-            const reqCrossing = Boolean(effectiveList2Config.requireCrossing);
+            const reqCrossing = effectiveList2Config.requireCandleCross !== undefined
+                ? Boolean(effectiveList2Config.requireCandleCross)
+                : Boolean(effectiveList2Config.requireCrossing ?? true);
             const reqAlignment = Boolean(effectiveList2Config.requireAlignment);
             const reqMa = Boolean(effectiveList2Config.requireMaCross);
             const maLookback = effectiveList2Config.maCrossLookbackBars || 15;
 
-            // 1. K线穿越实体 (requireCrossing)
+            // 1. K线穿越实体 (requireCandleCross / requireCrossing)
             if (reqCrossing) {
                 l2Rows.push({
                     name: 'K线穿越实体',
-                    targetRange: '实体穿越 EMA10-40 簇且同向收盘',
-                    actualValue: isCrossingPresent ? '实测存在有效穿越K线' : '未检测到实体穿越K线',
+                    targetRange: '已收盘K线区间覆盖 EMA10-40 且同向收盘',
+                    actualValue: isCrossingPresent
+                        ? '实测存在有效穿越K线'
+                        : (isCrossingRawPresent && !candleCrossEma4Passed
+                            ? `存在穿越K线，但被均线反向排列拦截`
+                            : '未检测到实体穿越K线'),
                     passed: isCrossingPresent,
-                    statusText: isCrossingPresent ? '✅ 实体穿越达标' : '❌ 无有效穿越K线'
+                    statusText: isCrossingPresent
+                        ? '✅ 实体穿越达标'
+                        : (isCrossingRawPresent && !candleCrossEma4Passed
+                            ? `❌ 均线反向排列拦截`
+                            : '❌ 无有效穿越K线')
                 });
-                if (!isCrossingPresent) l2BlockReasons.push('未检测到K线穿越实体');
+                if (!isCrossingPresent) {
+                    l2BlockReasons.push(
+                        isCrossingRawPresent && !candleCrossEma4Passed
+                            ? (candleCrossEma4Reason || 'K线穿越被EMA反向排列过滤')
+                            : '未检测到K线穿越实体'
+                    );
+                }
+
+                l2Rows.push({
+                    name: 'K线穿越 EMA10/20/30/40 过滤',
+                    targetRange: primaryDirection === 'LONG'
+                        ? '禁止 EMA10 < EMA20 < EMA30 < EMA40 空头排列'
+                        : '禁止 EMA10 > EMA20 > EMA30 > EMA40 多头排列',
+                    actualValue: candleCrossEma4Passed
+                        ? 'EMA10/20/30/40 未形成反向排列'
+                        : (candleCrossEma4Reason || '检测到反向排列或K线不足40根'),
+                    passed: candleCrossEma4Passed,
+                    statusText: candleCrossEma4Passed ? '✅ 均线排列未反向' : '❌ 反向均线排列禁止进入列表2'
+                });
+                if (!candleCrossEma4Passed) {
+                    l2BlockReasons.push(candleCrossEma4Reason || 'K线穿越均线反向排列拦截');
+                }
             } else {
                 l2Rows.push({
                     name: 'K线穿越实体',
@@ -1203,19 +1291,50 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
                 });
             }
 
-            // 8. 严格过滤条件 (STRICT RULES)
+            // 8. 严格过滤条件 (9宫格规则全量对齐 STRICT RULES)
             if (effectiveList2Config.strictFiltering) {
-                const minAmp = effectiveList2Config.squeezeThreshold ?? 0.5;
-                const maxAmp = effectiveList2Config.maxAmplitude ?? 50;
-                const volMul = effectiveList2Config.volMultiplier ?? 1.0;
-                const minBody = effectiveList2Config.minBodyRatio ?? 60;
+                const diagStrictRules = normalizeStrictRulesConfig(effectiveList2Config, scanConfig);
+                const effAmpDiag = getEffectiveAmplitudeRange(diagStrictRules, primaryTf);
+                const minAmp = effAmpDiag.min;
+                const maxAmp = effAmpDiag.max;
+                const volMul = diagStrictRules.volumeMultiplier;
+                const minBody = diagStrictRules.minBodyPct;
+                const volWin = diagStrictRules.lookbackBars;
+                const minQuoteVol = getEffectiveMinTurnoverU(diagStrictRules, primaryTf);
+
+                const fallbackClosedIdx = primaryTfPk.closes.length > 1 ? primaryTfPk.closes.length - 2 : primaryTfPk.closes.length - 1;
+                const refOpen = primaryL2?.kOpen ?? (fallbackClosedIdx >= 0 ? primaryTfPk.opens[fallbackClosedIdx] : 0);
+                const refClose = primaryL2?.kClose ?? (fallbackClosedIdx >= 0 ? primaryTfPk.closes[fallbackClosedIdx] : lastPrice);
+                const refHigh = primaryL2?.kHigh ?? (fallbackClosedIdx >= 0 ? primaryTfPk.highs[fallbackClosedIdx] : refClose);
+                const refLow = primaryL2?.kLow ?? (fallbackClosedIdx >= 0 ? primaryTfPk.lows[fallbackClosedIdx] : refClose);
+                const refRange = Math.max(0, refHigh - refLow);
+                const signalBodyActual = primaryL2?.bodyRatio !== undefined
+                    ? primaryL2.bodyRatio
+                    : (refRange > 0 ? (Math.abs(refClose - refOpen) / refRange) * 100 : 0);
+
+                const strictDiagEval = evaluateStrictRules({
+                    symbol: bSym,
+                    timeframe: primaryTf,
+                    direction: primaryDirection,
+                    config: effectiveList2Config,
+                    scanConfig,
+                    ampPct: signalAmpActual,
+                    bodyPct: signalBodyActual,
+                    volValid: primaryL2?.volValid,
+                    maxVolRatio: primaryL2?.maxVolRatio,
+                    maxQuoteVol: primaryL2?.maxQuoteVol,
+                    isConsecutiveRising: primaryL2?.isConsecutiveRising,
+                    closePrice: refClose,
+                    ema10: e10Last > 0 ? e10Last : undefined,
+                    ema20: e20Last > 0 ? e20Last : undefined,
+                });
 
                 const ampMinPassed = signalAmpActual >= minAmp;
                 const ampMaxPassed = signalAmpActual <= maxAmp;
 
                 l2Rows.push({
                     name: '严格过滤 - 最小振幅 (MIN)',
-                    targetRange: `振幅 ≥ ${minAmp}%`,
+                    targetRange: `振幅 ≥ ${minAmp}% (${primaryTf})`,
                     actualValue: `实测振幅 ${signalAmpActual.toFixed(2)}%`,
                     passed: ampMinPassed,
                     statusText: ampMinPassed ? '✅ 振幅达标' : `❌ 振幅过小 (${signalAmpActual.toFixed(2)}% < ${minAmp}%)`
@@ -1224,59 +1343,99 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
 
                 l2Rows.push({
                     name: '严格过滤 - 最大振幅 (MAX)',
-                    targetRange: `振幅 ≤ ${maxAmp}%`,
+                    targetRange: `振幅 ≤ ${maxAmp}% (${primaryTf})`,
                     actualValue: `实测振幅 ${signalAmpActual.toFixed(2)}%`,
                     passed: ampMaxPassed,
                     statusText: ampMaxPassed ? '✅ 振幅安全' : `❌ 振幅超标 (${signalAmpActual.toFixed(2)}% > ${maxAmp}%)`
                 });
                 if (!ampMaxPassed) l2BlockReasons.push(`最大振幅超标(${signalAmpActual.toFixed(2)}%)`);
 
-                const volWin = effectiveList2Config.strictVolWindow ?? 3;
-                const minQuoteVol = effectiveList2Config.strictMinQuoteVolume ?? 100000;
-
+                const volCheckItem = strictDiagEval.checks.find((c) => c.key === 'volume');
+                const volPassed = volCheckItem ? volCheckItem.passed : (primaryL2?.volValid !== false);
                 const isConsecutive = !!primaryL2?.isConsecutiveRising;
                 let volStatusText = '❌ 放量不足';
-                if (primaryL2?.volValid !== false) {
+                if (volPassed) {
                     volStatusText = isConsecutive 
                         ? '✅ 连续递增放量达标 (龙抬头)' 
                         : (primaryL2?.maxVolRatio !== undefined ? `✅ 单根爆发放量达标 (${primaryL2.maxVolRatio.toFixed(1)}x)` : '✅ 点火放量达标');
                 } else {
-                    volStatusText = `❌ 放量不足 (< ${volMul}x 且未连续递增)`;
+                    volStatusText = volCheckItem?.reason || `❌ 放量不足 (< ${volMul}x 且未连续递增)`;
                 }
 
                 l2Rows.push({
                     name: '严格过滤 - 点火放量 (双轨制)',
-                    targetRange: `最新${volWin}根内 ≥ ${volMul}x 均量 或 连续递增放量`,
+                    targetRange: `最新${volWin}根内 ≥ ${volMul}x 均量${diagStrictRules.dragonHeadEnabled ? ' 或 连续递增放量' : ' (仅单根)'}`,
                     actualValue: isConsecutive 
                         ? `连续递增(龙抬头) / 最大 ${primaryL2?.maxVolRatio?.toFixed(2) ?? '-'}x` 
-                        : (primaryL2?.maxVolRatio !== undefined ? `实测最大 ${primaryL2.maxVolRatio.toFixed(2)}x` : (primaryL2?.volValid !== false ? '放量达标' : '放量不足')),
-                    passed: primaryL2?.volValid !== false,
+                        : (primaryL2?.maxVolRatio !== undefined ? `实测最大 ${primaryL2.maxVolRatio.toFixed(2)}x` : (volPassed ? '放量达标' : '放量不足')),
+                    passed: volPassed,
                     statusText: volStatusText
                 });
-                if (primaryL2?.volValid === false) l2BlockReasons.push(`放量不足(< ${volMul}x 且未连续递增)`);
+                if (!volPassed) l2BlockReasons.push(volCheckItem?.reason || `放量不足(< ${volMul}x)`);
 
                 if (minQuoteVol > 0) {
+                    const turnoverCheckItem = strictDiagEval.checks.find((c) => c.key === 'turnover');
                     const formattedMinQuote = minQuoteVol >= 1000 ? `${(minQuoteVol / 1000).toFixed(0)}K U` : `${minQuoteVol} U`;
                     const actualQuoteStr = primaryL2?.maxQuoteVol !== undefined 
                         ? (primaryL2.maxQuoteVol >= 1000 ? `${(primaryL2.maxQuoteVol / 1000).toFixed(1)}K U` : `${primaryL2.maxQuoteVol.toFixed(0)} U`)
                         : '已核验';
-                    const quotePassed = primaryL2?.volValid !== false;
+                    const quotePassed = turnoverCheckItem ? turnoverCheckItem.passed : (primaryL2?.volValid !== false);
                     l2Rows.push({
-                        name: '严格过滤 - 周期成交额 (USDT)',
+                        name: `严格过滤 - 周期成交额 (${primaryTf})`,
                         targetRange: `单根成交额 ≥ ${formattedMinQuote}`,
                         actualValue: `实测最大 ${actualQuoteStr}`,
                         passed: quotePassed,
                         statusText: quotePassed ? '✅ 成交额达标' : `❌ 成交额不足 (< ${formattedMinQuote})`
                     });
+                    if (!quotePassed) l2BlockReasons.push(`周期成交额不足 (< ${formattedMinQuote})`);
                 }
 
+                const bodyCheckItem = strictDiagEval.checks.find((c) => c.key === 'body');
+                const bodyPassed = bodyCheckItem ? bodyCheckItem.passed : (signalBodyActual >= minBody);
                 l2Rows.push({
                     name: '严格过滤 - 实体比例 (BODY)',
                     targetRange: `实体 ≥ ${minBody}%`,
-                    actualValue: primaryL2?.bodyValid !== false ? '实体比例充实' : '影线过长',
-                    passed: primaryL2?.bodyValid !== false,
-                    statusText: primaryL2?.bodyValid !== false ? '✅ 实体达标' : '❌ 实体比例不足'
+                    actualValue: `实测实体 ${signalBodyActual.toFixed(1)}%`,
+                    passed: bodyPassed,
+                    statusText: bodyPassed ? '✅ 实体达标' : `❌ 实体比例不足 (${signalBodyActual.toFixed(1)}% < ${minBody}%)`
                 });
+                if (!bodyPassed) l2BlockReasons.push(`实体比例不足 (${signalBodyActual.toFixed(1)}% < ${minBody}%)`);
+
+                const oiCheck = strictDiagEval.checks.find((c) => c.key === 'oi1h');
+                if (oiCheck && !oiCheck.skipped) {
+                    l2Rows.push({
+                        name: '严格过滤 - 1H持仓(OI)变化',
+                        targetRange: oiCheck.label,
+                        actualValue: oiCheck.passed ? '已达标' : (oiCheck.reason || '未达标'),
+                        passed: oiCheck.passed,
+                        statusText: oiCheck.passed ? '✅ 1H OI 达标' : `❌ ${oiCheck.reason || '1H OI 未达标'}`
+                    });
+                    if (!oiCheck.passed && oiCheck.reason) l2BlockReasons.push(oiCheck.reason);
+                }
+
+                const fundingCheck = strictDiagEval.checks.find((c) => c.key === 'funding');
+                if (fundingCheck && !fundingCheck.skipped) {
+                    l2Rows.push({
+                        name: '严格过滤 - 资金费率阈值',
+                        targetRange: fundingCheck.label,
+                        actualValue: fundingCheck.passed ? '已达标' : (fundingCheck.reason || '未达标'),
+                        passed: fundingCheck.passed,
+                        statusText: fundingCheck.passed ? '✅ 资金费率达标' : `❌ ${fundingCheck.reason || '资金费率未达标'}`
+                    });
+                    if (!fundingCheck.passed && fundingCheck.reason) l2BlockReasons.push(fundingCheck.reason);
+                }
+
+                const ema20Check = strictDiagEval.checks.find((c) => c.key === 'ema20');
+                if (ema20Check && !ema20Check.skipped) {
+                    l2Rows.push({
+                        name: '严格过滤 - 短线均线确认',
+                        targetRange: ema20Check.label,
+                        actualValue: ema20Check.passed ? '均线确认达标' : (ema20Check.reason || '未达标'),
+                        passed: ema20Check.passed,
+                        statusText: ema20Check.passed ? '✅ 短线均线达标' : `❌ ${ema20Check.reason || '短线均线未达标'}`
+                    });
+                    if (!ema20Check.passed && ema20Check.reason) l2BlockReasons.push(ema20Check.reason);
+                }
             } else {
                 l2Rows.push({
                     name: '严格过滤条件 (STRICT RULES)',
@@ -1637,14 +1796,14 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
                     statusText: breakoutStatus
                 });
 
-                // 突破偏离上限 (振幅% / 防追高)
+                // 突破偏离上限 (振幅% / 跟随阈值限制开关)
                 if (isBreakoutReached) {
                     const actualDevPrice = sigDir === 'LONG' ? (lastPrice - entryTrigger) : (entryTrigger - lastPrice);
                     const actualDevPctOfRange = price_range > 0 ? (actualDevPrice / price_range * 100) : 0;
                     const isOverDeviated = actualDevPctOfRange > maxDevPct;
 
                     l4Rows.push({
-                        name: '突破偏离上限 (振幅% / 防追高)',
+                        name: '突破偏离上限 (振幅%)',
                         targetRange: `突破偏离 ≤ ${maxDevPct}% 振幅 (上限 ${formatPrice(sigDir === 'LONG' ? maxAllowedLongPrice : minAllowedShortPrice)})`,
                         actualValue: `实测偏离 ${actualDevPctOfRange >= 0 ? '+' : ''}${actualDevPctOfRange.toFixed(1)}% 振幅 (现价 ${formatPrice(lastPrice)})`,
                         passed: !isOverDeviated,
@@ -1655,7 +1814,7 @@ export const SymbolFilterDiagnosticBar: React.FC<Props> = ({
                     if (isOverDeviated) l4BlockReasons.push(`突破偏离过大拦截(${actualDevPctOfRange.toFixed(1)}% > ${maxDevPct}%)`);
                 } else {
                     l4Rows.push({
-                        name: '突破偏离上限 (振幅% / 防追高)',
+                        name: '突破偏离上限 (振幅%)',
                         targetRange: `突破偏离 ≤ ${maxDevPct}% 振幅 (基准: 信号K振幅 ${formatPrice(price_range)})`,
                         actualValue: '尚未触及突破线',
                         passed: 'NEUTRAL',

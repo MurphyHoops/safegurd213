@@ -210,6 +210,14 @@ export interface TradeEvent {
     newEntryPrice?: number;
 }
 
+export type TradeLogRole =
+    | 'MAIN_OPEN'
+    | 'HEDGE_OPEN'
+    | 'PROCESS_CUT'
+    | 'PROCESS_REFILL'
+    | 'MAIN_CLOSE'
+    | 'HEDGE_CLOSE';
+
 export interface TradeLog {
     symbol: string;
     entry_id: string;
@@ -239,6 +247,7 @@ export interface TradeLog {
     events?: TradeEvent[]; // Collection of all actions during the trade lifecycle
     dcaRecords?: DcaRecord[]; // 📜 智能补仓历史明细与信号依据
     cycle_sealed?: boolean; // 🔒 周期已封存标记：解套盈利清仓或盈利平仓后设为 true，严禁与新一轮开仓负债关联
+    log_role?: TradeLogRole; // 🏷️ 交易生命周期角色分类（主仓开仓 / 对冲开仓 / 过程砍仓 / 过程补仓 / 主仓平仓 / 对冲平仓）
 }
 
 export interface SystemEvent {

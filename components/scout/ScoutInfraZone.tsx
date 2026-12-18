@@ -21,8 +21,12 @@ import {
 } from 'lucide-react';
 import { copySignalEngine } from '../../src/copySignal/copySignalEngine';
 import { copySignalStore } from '../../src/copySignal/copySignalStore';
+import { dualExchangeWsClient } from '../../src/realtime/dualExchangeWsClient';
+import { formatFetchErrorMessage, resilientFetch } from '../../src/utils/apiFetch';
 import {
   CopySignalPersistedState,
+  formatScoutDisplayLabel,
+  normalizeScoutRemark,
   ScoutAccountConfig,
 } from '../../src/copySignal/copySignalTypes';
 import { SystemSettings } from '../../types';
@@ -44,6 +48,13 @@ import {
   saveCommercialRelayConfig,
 } from './scoutInfraStorage';
 import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
+import {
+  DualExchangeWsDiagnosticsBar,
+  MainAccountWsMiniBadge,
+} from './DualExchangeWsDiagnosticsBar';
+import { OkxWhitelistIpAlert } from './OkxWhitelistIpAlert';
+import { extractIpFromOkxError } from '../../utils/okxIpWhitelist';
+import { TraderLivePositionsDrawer } from '../LeadTraderSearchModal';
 
 interface ScoutApiDraft {
   exchange: 'OKX' | 'BINANCE';
@@ -57,7 +68,16 @@ interface ScoutApiTestState {
   testing: boolean;
   status?: 'OK' | 'ERROR';
   balanceUsdt?: number | null;
+  totalBalance?: number | null;
+  fundingUsdt?: number | null;
+  usedMargin?: number | null;
+  balanceError?: string;
+  okxProbeTrace?: string[];
+  lastProbeAt?: number;
+  positionsCount?: number;
   message?: string;
+  okxSeenIp?: string | null;
+  expectedEgressIp?: string | null;
 }
 
 function formatApiVerifyFailReason(raw?: string): string {
@@ -65,7 +85,10 @@ function formatApiVerifyFailReason(raw?: string): string {
   if (!msg) return '';
   if (/50114|passphrase/i.test(msg)) return 'Passphrase 错误';
   if (/50113|invalid sign|signature/i.test(msg)) return 'Secret 签名错误';
-  if (/50110|ip|whitelist|permission denied/i.test(msg)) return 'IP 受限';
+  if (/50110|ip.*whitelist|your\s+ip\b.*not\s+included|白名单|permission denied/i.test(msg)) {
+    const ip = extractIpFromOkxError(msg);
+    return ip ? `IP 受限 ${ip}` : 'IP 受限';
+  }
   if (/50111|invalid ok-access-key|invalid api-key|-2015|-2014|api-key format/i.test(msg)) {
     return '密钥或权限错误';
   }
@@ -125,13 +148,21 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
 }) => {
   const [execTestState, setExecTestState] = useState<{
     BINANCE?: { testing: boolean; ok?: boolean; text?: string };
-    OKX?: { testing: boolean; ok?: boolean; text?: string };
+    OKX?: {
+      testing: boolean;
+      ok?: boolean;
+      text?: string;
+      okxSeenIp?: string | null;
+      expectedEgressIp?: string | null;
+    };
   }>({});
   const [apiDrafts, setApiDrafts] = useState<Record<string, ScoutApiDraft>>({});
   const [apiTestMap, setApiTestMap] = useState<Record<string, ScoutApiTestState>>({});
+  const [reconnectingWsMap, setReconnectingWsMap] = useState<Record<string, boolean>>({});
   const [confirmDeleteScoutId, setConfirmDeleteScoutId] = useState<string | null>(null);
   const [editingRemarkScoutId, setEditingRemarkScoutId] = useState<string | null>(null);
   const [remarkDraft, setRemarkDraft] = useState<string>('');
+  const cancelRemarkEditRef = useRef<boolean>(false);
   const [blacklistDraft, setBlacklistDraft] = useState<string>(() =>
     storeState.globalConfig.symbolBlacklist.join(', ')
   );
@@ -170,6 +201,52 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
       saveCommercialRelayConfig(next, 'ScoutInfraZone');
       return next;
     });
+  };
+
+  const commitRemarkEdit = (scout: ScoutAccountConfig) => {
+    if (cancelRemarkEditRef.current) {
+      cancelRemarkEditRef.current = false;
+      setEditingRemarkScoutId(null);
+      return;
+    }
+    const prevRemark = normalizeScoutRemark(scout.remark);
+    const nextRemark = normalizeScoutRemark(remarkDraft);
+    setEditingRemarkScoutId(null);
+    if (nextRemark === prevRemark) return;
+    copySignalStore.updateScoutPatch(scout.id, { remark: nextRemark });
+    showToast(
+      'success',
+      nextRemark
+        ? `已更新「${scout.name}」备注为「${nextRemark}」，2/3/4区已自动同步`
+        : `已清空「${scout.name}」备注，2/3/4区已自动同步`
+    );
+  };
+
+  const handleReconnectScoutWs = async (scout: ScoutAccountConfig, exchange: 'OKX' | 'BINANCE') => {
+    setReconnectingWsMap((prev) => ({ ...prev, [scout.id]: true }));
+    try {
+      dualExchangeWsClient.reconnectChannel(`SCOUT::${scout.id}::${exchange}`);
+      const resp = await resilientFetch('/api/scout/monitor/reconnect-ws', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scoutId: scout.id }),
+        timeoutMs: 12000,
+        retries: 1,
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        if (data.monitor) {
+          dualExchangeWsClient.ingestBackendSnapshot(data.monitor);
+        }
+        showToast('success', `已触发「${formatScoutDisplayLabel(scout)}」私有 WS 重连与快照对齐`);
+      } else {
+        showToast('error', data?.error || `触发 WS 重连失败 (HTTP ${resp.status})`);
+      }
+    } catch (err: any) {
+      showToast('error', formatFetchErrorMessage(err, '触发 WS 重连网络异常'));
+    } finally {
+      setReconnectingWsMap((prev) => ({ ...prev, [scout.id]: false }));
+    }
   };
 
   const handleTestRelayConnectivity = async () => {
@@ -338,7 +415,16 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
         showToast('success', `欧易执行主账户 ${text}`);
       } else {
         const errText = data?.error || `校验失败 (HTTP ${resp.status})`;
-        setExecTestState((prev) => ({ ...prev, OKX: { testing: false, ok: false, text: errText } }));
+        setExecTestState((prev) => ({
+          ...prev,
+          OKX: {
+            testing: false,
+            ok: false,
+            text: errText,
+            okxSeenIp: data?.okxSeenIp || null,
+            expectedEgressIp: data?.expectedEgressIp || null,
+          },
+        }));
         showToast('error', `欧易主账户连通失败：${errText}`);
       }
     } catch (err: any) {
@@ -365,7 +451,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     if (!apiKey || !apiSecret || (draft.exchange === 'OKX' && !passphrase)) {
       showToast(
         'warn',
-        `请先补全「${scout.name}」的只读 API Key、Secret Key${
+        `请先补全「${formatScoutDisplayLabel(scout)}」的只读 API Key、Secret Key${
           draft.exchange === 'OKX' ? ' 与 Passphrase' : ''
         }`
       );
@@ -380,60 +466,203 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     try {
       const endpoint =
         draft.exchange === 'OKX' ? '/api/okx/copy-positions' : '/api/binance/copy-positions';
+      const boundLeadId = String(scout.leadPortfolioId || scout.leadTraderId || '').trim();
       const payload =
         draft.exchange === 'OKX'
-          ? { apiKey, apiSecret, passphrase }
+          ? {
+              apiKey,
+              apiSecret,
+              passphrase,
+              ...(boundLeadId ? { leadTraderId: boundLeadId } : {}),
+            }
           : { apiKey, apiSecret };
-      const resp = await fetch(endpoint, {
+      const resp = await resilientFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        timeoutMs: 22000,
+        retries: 2,
       });
       const data = await resp.json().catch(() => null);
       const ms = Date.now() - start;
 
       if (resp.ok && data?.success) {
-        const availRaw = data.accountBalance?.availableMargin ?? data.accountBalance?.totalBalance;
+        let availRaw = data.accountBalance?.availableMargin;
+        let totalRaw = data.accountBalance?.totalBalance;
+        let fundingRaw = data.accountBalance?.fundingBalance;
+        let usedRaw = data.accountBalance?.usedMargin;
+        const balanceError =
+          typeof (data.accountBalance?.balanceError || data.balanceError) === 'string'
+            ? String(data.accountBalance?.balanceError || data.balanceError)
+            : '';
+        const rawPosList: any[] = Array.isArray(data.positions) ? data.positions : [];
+        let posCount = rawPosList.length;
+        let extraNote = '';
+
+        if (draft.exchange === 'BINANCE') {
+          const wallets: any[] = Array.isArray(data.walletBalances) ? data.walletBalances : [];
+          const copyWallet = wallets.find((w) => /copy/i.test(String(w?.walletName || '')));
+          const copyBal = copyWallet ? parseFloat(String(copyWallet.balance ?? '')) : NaN;
+          if (Number.isFinite(copyBal) && copyBal > 0 && (!Number.isFinite(Number(availRaw)) || Number(availRaw) <= 0)) {
+            availRaw = copyBal;
+          }
+          if (posCount === 0) {
+            const copyBalDesc =
+              Number.isFinite(copyBal) && copyBal > 0
+                ? `跟单钱包余额 ${copyBal.toFixed(2)}U，`
+                : '';
+            if (boundLeadId) {
+              const leadResp = await resilientFetch('/api/binance/lead-positions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ portfolioId: boundLeadId }),
+                timeoutMs: 12000,
+                retries: 1,
+                skipHealthProbeOnFail: true,
+              }).catch(() => null);
+              const leadJson = leadResp ? await leadResp.json().catch(() => null) : null;
+              const leadCount = Array.isArray(leadJson?.positions) ? leadJson.positions.length : 0;
+              if (leadResp?.ok && leadJson?.success && leadCount > 0) {
+                posCount = leadCount;
+                extraNote = ` · ${copyBalDesc}普通合约无仓，已穿透带单公开接口识别 ${leadCount} 仓`;
+              } else {
+                extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方未向跟随者开放跟单子钱包持仓接口${
+                  leadJson?.positionShow === false ? '，且绑定带单员已关闭公开持仓' : ''
+                }）`;
+              }
+            } else if (copyBalDesc) {
+              extraNote = `（${copyBalDesc}普通合约 fapi 无持仓，且币安官方不通过 fapi 返回跟单子钱包持仓）`;
+            }
+          }
+        }
+
         const avail =
           typeof availRaw === 'number' && Number.isFinite(availRaw) ? availRaw : null;
-        const posCount = Array.isArray(data.positions) ? data.positions.length : 0;
-        const msg = `连通成功 (${ms}ms) · 识别持仓 ${posCount} 个`;
-        if (data.accountBalance) {
-          copySignalStore.updateScoutPatch(scout.id, {
-            accountBalance: {
-              totalBalance: Number(data.accountBalance.totalBalance || 0),
-              availableMargin: Number(data.accountBalance.availableMargin || 0),
-              usedMargin: Number(data.accountBalance.usedMargin || 0),
-            },
-          });
+        const total =
+          typeof totalRaw === 'number' && Number.isFinite(totalRaw) ? totalRaw : null;
+        const funding =
+          typeof fundingRaw === 'number' && Number.isFinite(fundingRaw) ? fundingRaw : null;
+        const used =
+          typeof usedRaw === 'number' && Number.isFinite(usedRaw) ? usedRaw : null;
+        const probeTrace = Array.isArray(data.okxProbeTrace)
+          ? data.okxProbeTrace.map(String)
+          : undefined;
+        const respTs = Number(data.timestamp || Date.now());
+        if (data.warning && !extraNote) {
+          extraNote = ` · ${String(data.warning)}`;
         }
+        const msg = `连通成功 (${ms}ms) · 识别持仓 ${posCount} 个${extraNote}`;
+
+        const normalizedDetected = rawPosList
+          .filter((item: any) => item && Math.abs(Number(item.positionAmt || 0)) > 0)
+          .map((item: any) => ({
+            symbol: String(item.symbol || '').toUpperCase(),
+            ...(typeof item.instId === 'string' && item.instId ? { instId: item.instId } : {}),
+            positionSide: (item.positionSide === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
+            positionAmt: Math.abs(Number(item.positionAmt || 0)),
+            ...(Number(item.contracts || 0) > 0 ? { contracts: Number(item.contracts) } : {}),
+            entryPrice: Number(item.entryPrice || 0),
+            markPrice: Number(item.markPrice || item.entryPrice || 0),
+            unRealizedProfit: Number(item.unRealizedProfit || 0),
+            ...(Number(item.leverage || 0) > 0 ? { leverage: Number(item.leverage) } : {}),
+            ...(item.marginMode === 'ISOLATED' || item.marginMode === 'CROSS'
+              ? { marginMode: item.marginMode as 'CROSS' | 'ISOLATED' }
+              : {}),
+            ...(Number(item.marginUsdt || 0) > 0 ? { marginUsdt: Number(item.marginUsdt) } : {}),
+            ...(Number(item.notionalUsdt || 0) > 0 ? { notionalUsdt: Number(item.notionalUsdt) } : {}),
+            ...(Number(item.liquidationPrice || 0) > 0
+              ? { liquidationPrice: Number(item.liquidationPrice) }
+              : {}),
+            ...(Number(item.openTime || 0) > 0 ? { openTime: Number(item.openTime) } : {}),
+            updateTime: Number(item.updateTime || respTs),
+            source: typeof item.source === 'string' ? item.source : undefined,
+            ...(item.isPrivacyMasked ? { isPrivacyMasked: true } : {}),
+            ...(typeof item.plaintextRestoredFrom === 'string' && item.plaintextRestoredFrom
+              ? { plaintextRestoredFrom: item.plaintextRestoredFrom }
+              : {}),
+          }));
+
+        copySignalStore.updateScoutPatch(scout.id, {
+          detectedPositions: normalizedDetected,
+          ...(probeTrace ? { okxProbeTrace: probeTrace } : {}),
+          lastProbeAt: respTs,
+          lastProbeChannel: String(data.channelSource || 'REST'),
+          ...(data.accountBalance
+            ? {
+                accountBalance: {
+                  totalBalance: Number(data.accountBalance.totalBalance || 0),
+                  availableMargin: Number(data.accountBalance.availableMargin || 0),
+                  usedMargin: Number(data.accountBalance.usedMargin || 0),
+                  ...(funding !== null ? { fundingBalance: funding } : {}),
+                  ...(balanceError ? { balanceError } : {}),
+                  balanceUpdatedAt: respTs,
+                },
+              }
+            : balanceError
+              ? {
+                  accountBalance: {
+                    totalBalance: scout.accountBalance?.totalBalance ?? 0,
+                    availableMargin: scout.accountBalance?.availableMargin ?? 0,
+                    usedMargin: scout.accountBalance?.usedMargin ?? 0,
+                    balanceError,
+                    balanceUpdatedAt: respTs,
+                  },
+                }
+              : {}),
+        });
+
         setApiTestMap((prev) => ({
           ...prev,
-          [scout.id]: { testing: false, status: 'OK', balanceUsdt: avail, message: msg },
+          [scout.id]: {
+            testing: false,
+            status: 'OK',
+            balanceUsdt: avail,
+            totalBalance: total,
+            fundingUsdt: funding,
+            usedMargin: used,
+            balanceError: balanceError || undefined,
+            okxProbeTrace: probeTrace,
+            lastProbeAt: respTs,
+            positionsCount: posCount,
+            message: msg,
+          },
         }));
-        if (avail !== null && avail < 20) {
+        const effectiveAsset = Math.max(total ?? 0, avail ?? 0, funding ?? 0);
+        if (balanceError) {
           showToast(
             'warn',
-            `「${scout.name}」只读小号连通成功，但可用缓冲金仅 ${avail.toFixed(2)} USDT（< 20 USDT 预警）`
+            `「${formatScoutDisplayLabel(scout)}」${msg}（注意：${balanceError}）`
+          );
+        } else if (avail !== null && effectiveAsset < 20) {
+          showToast(
+            'warn',
+            `「${formatScoutDisplayLabel(scout)}」只读小号连通成功，但可用/总资金仅 ${effectiveAsset.toFixed(2)} USDT（< 20 USDT 预警）${extraNote}`
           );
         } else {
-          showToast('success', `「${scout.name}」${msg}`);
+          showToast('success', `「${formatScoutDisplayLabel(scout)}」${msg}`);
         }
       } else {
         const err = data?.error || `校验失败 (HTTP ${resp.status})`;
         setApiTestMap((prev) => ({
           ...prev,
-          [scout.id]: { testing: false, status: 'ERROR', balanceUsdt: null, message: err },
+          [scout.id]: {
+            testing: false,
+            status: 'ERROR',
+            balanceUsdt: null,
+            message: err,
+            okxSeenIp: data?.okxSeenIp || null,
+            expectedEgressIp: data?.expectedEgressIp || null,
+          },
         }));
-        showToast('error', `「${scout.name}」小号检测失败：${err}`);
+        showToast('error', `「${formatScoutDisplayLabel(scout)}」小号检测失败：${err}`);
       }
     } catch (err: any) {
-      const msg = err?.message || '网络异常';
+      const msg = formatFetchErrorMessage(err, '网络异常');
       setApiTestMap((prev) => ({
         ...prev,
         [scout.id]: { testing: false, status: 'ERROR', balanceUsdt: null, message: msg },
       }));
-      showToast('error', `「${scout.name}」小号检测异常：${msg}`);
+      showToast('error', `「${formatScoutDisplayLabel(scout)}」小号检测异常：${msg}`);
     }
   };
 
@@ -451,7 +680,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     if (!apiKey || !apiSecret || (draft.exchange === 'OKX' && !passphrase)) {
       showToast(
         'warn',
-        `请填写完整的「${scout.name}」只读 API Key / Secret${
+        `请填写完整的「${formatScoutDisplayLabel(scout)}」只读 API Key / Secret${
           draft.exchange === 'OKX' ? ' / Passphrase' : ''
         }`
       );
@@ -614,6 +843,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 <ScoutTermTooltip text="仅需读取与合约交易权限（Enable Futures），严禁勾选提币（Withdraw）权限" />
               </div>
               <div className="flex items-center gap-2">
+                <MainAccountWsMiniBadge exchange="BINANCE" />
                 <span
                   className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                     hasBinanceMain
@@ -686,6 +916,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 <ScoutTermTooltip text="仅需读取与合约交易权限，严禁勾选提币权限；支持勾选模拟盘测试" />
               </div>
               <div className="flex items-center gap-2">
+                <MainAccountWsMiniBadge exchange="OKX" />
                 <span
                   className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                     hasOkxMain ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'
@@ -758,19 +989,35 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
             </label>
 
             {execTestState.OKX?.text && (
-              <div
-                className={`px-3 py-1.5 rounded-lg border text-[11px] font-medium ${
-                  execTestState.OKX.ok
-                    ? 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300'
-                    : 'bg-rose-950/45 border-rose-500/40 text-rose-300'
-                }`}
-              >
-                {execTestState.OKX.ok ? '✅ ' : '❌ '}
-                {execTestState.OKX.text}
+              <div className="space-y-1.5">
+                <div
+                  className={`px-3 py-1.5 rounded-lg border text-[11px] font-medium ${
+                    execTestState.OKX.ok
+                      ? 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-950/45 border-rose-500/40 text-rose-300'
+                  }`}
+                >
+                  {execTestState.OKX.ok ? '✅ ' : '❌ '}
+                  {execTestState.OKX.text}
+                </div>
+                {!execTestState.OKX.ok && (
+                  <OkxWhitelistIpAlert
+                    errorText={execTestState.OKX.text}
+                    okxSeenIp={execTestState.OKX.okxSeenIp}
+                    expectedEgressIp={execTestState.OKX.expectedEgressIp}
+                    onCopied={(ip) => showToast('success', `已复制 IP：${ip}`)}
+                  />
+                )}
               </div>
             )}
           </div>
         </div>
+
+        {/* 双所主账号 + 跟单号全覆盖 WebSocket 实时通道状态与一键重连 */}
+        <DualExchangeWsDiagnosticsBar
+          defaultExpanded={false}
+          showEventsFeed={false}
+        />
 
         {/* 仅当切换为 👑 带单员模式 (Lead-Trading) 时在主账户卡片正下方展开带单 ID 输入框 */}
         {leadTraderMode.enabled && (
@@ -894,7 +1141,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 (extra.uiExchange !== 'OKX' || (scout.passphrase || '').trim())
             );
 
-            // 小号只读 API 验证结果徽章（紧贴侦察兵编号右侧展示）
+            // 小号只读 API 验证与 WS 通道结果徽章（紧贴侦察兵编号右侧展示）
             const apiVerifyBadge = (() => {
               if (localTest?.testing) {
                 return {
@@ -914,29 +1161,36 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                   chDisplay?.errorDetail ||
                   localTest?.message ||
                   '密钥错误 / IP 受限 / Passphrase 错误';
+                const shortReason = formatApiVerifyFailReason(detail);
                 return {
                   verifiedOk: false,
-                  label: '🔴 验证失败',
+                  label: shortReason ? `🔴 WS受阻（${shortReason}）` : '🔴 WS受阻',
                   cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
                   detail,
-                  shortReason: formatApiVerifyFailReason(detail),
+                  shortReason: '',
                 };
               }
               if (chDisplay?.tone === 'WS') {
                 return {
                   verifiedOk: true,
-                  label: '🟢 WS 毫秒推送中',
+                  label: '🟢 私有WS实时广播中',
                   cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-                  detail: localTest?.message || chDisplay.timestampText || 'API 已连通，WS 毫秒推送中',
+                  detail: chDisplay.timestampText || localTest?.message || '私有 WS 实时广播在线',
                   shortReason: '',
                 };
               }
               if (chDisplay?.tone === 'FALLBACK') {
+                const isCopyWalletMode = Boolean(scoutTask?.exchange === 'BINANCE' && scoutTask?.binanceCopyWalletOnly);
+                const isFallbackCooldown = Boolean(scoutTask?.exchange === 'BINANCE' && scoutTask?.fallbackRateLimited);
                 return {
                   verifiedOk: true,
-                  label: '🟡 兜底对账',
+                  label: isCopyWalletMode
+                    ? isFallbackCooldown
+                      ? '🟡 带单兜底冷却 · WS在线'
+                      : '🟡 跟单子钱包补充对账'
+                    : '🟡 WS重连中',
                   cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-                  detail: chDisplay.timestampText || 'API 已连通，REST 热备对账中',
+                  detail: chDisplay.timestampText || 'WS 重连与补充对账中',
                   shortReason: '',
                 };
               }
@@ -948,7 +1202,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                   verifiedOk: true,
                   label: '🟢 API 已连通',
                   cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-                  detail: localTest?.message || '只读 API 已连通（待启动 WS）',
+                  detail: localTest?.message || '只读 API 已连通（开启侦察兵后自动进入私有 WS 实时广播）',
                   shortReason: '',
                 };
               }
@@ -969,12 +1223,54 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 : null) ??
               chDisplay?.availableUsdt ??
               (hasSavedKeys && !draft.dirty ? scout.accountBalance?.availableMargin ?? null : null);
+            const liveTotalUsdt =
+              (localTest?.status === 'OK' && typeof localTest.totalBalance === 'number'
+                ? localTest.totalBalance
+                : null) ??
+              chDisplay?.totalUsdt ??
+              (hasSavedKeys && !draft.dirty ? scout.accountBalance?.totalBalance ?? null : null);
+            const liveFundingUsdt =
+              (localTest?.status === 'OK' && typeof localTest.fundingUsdt === 'number'
+                ? localTest.fundingUsdt
+                : null) ??
+              chDisplay?.fundingUsdt ??
+              (hasSavedKeys && !draft.dirty ? scout.accountBalance?.fundingBalance ?? null : null);
+            const liveUsedMargin =
+              (localTest?.status === 'OK' && typeof localTest.usedMargin === 'number'
+                ? localTest.usedMargin
+                : null) ??
+              chDisplay?.usedMarginUsdt ??
+              (hasSavedKeys && !draft.dirty ? scout.accountBalance?.usedMargin ?? null : null);
+            const liveBalanceError =
+              (localTest?.status === 'OK' ? localTest.balanceError : '') ||
+              chDisplay?.balanceError ||
+              (hasSavedKeys && !draft.dirty ? scout.accountBalance?.balanceError || '' : '');
+            const liveProbeTrace =
+              localTest?.okxProbeTrace ||
+              scoutTask?.lastProbeTrace ||
+              scout.okxProbeTrace ||
+              [];
+            const liveProbeAt =
+              localTest?.lastProbeAt ||
+              scoutTask?.lastProbeAt ||
+              scoutTask?.lastSuccessAt ||
+              scout.lastProbeAt ||
+              null;
+
             const showHeaderBalance =
               isHiddenApi &&
               apiVerifyBadge.verifiedOk &&
-              liveAvailUsdt !== null &&
-              Number.isFinite(liveAvailUsdt);
-            const lowBalance = showHeaderBalance && liveAvailUsdt < 20;
+              (Boolean(liveBalanceError) ||
+                (liveAvailUsdt !== null && Number.isFinite(liveAvailUsdt)) ||
+                (liveTotalUsdt !== null && Number.isFinite(liveTotalUsdt)) ||
+                (liveFundingUsdt !== null && Number.isFinite(liveFundingUsdt)));
+            const effectiveAssetUsdt = Math.max(
+              liveAvailUsdt ?? 0,
+              liveTotalUsdt ?? 0,
+              liveFundingUsdt ?? 0
+            );
+            const lowBalance =
+              showHeaderBalance && !liveBalanceError && effectiveAssetUsdt < 20;
             const isConfirmingDelete = confirmDeleteScoutId === scout.id;
 
             return (
@@ -995,39 +1291,46 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                           scout.enabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
                         }`}
                       />
-                      <span className="text-xs font-black text-white">
-                        {scout.remark ? `${scout.name} · ${scout.remark}` : scout.name}
-                      </span>
+                      {scout.remark ? (
+                        <span className="inline-flex items-center gap-1.5 text-xs">
+                          <span className="font-black text-amber-300">{scout.remark}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800/90 text-[10px] font-bold text-slate-300">
+                            {scout.name}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-xs font-black text-white">{scout.name}</span>
+                      )}
                       {editingRemarkScoutId === scout.id ? (
                         <input
                           type="text"
                           autoFocus
                           maxLength={12}
+                          placeholder="输入备注，留空即清除"
                           value={remarkDraft}
                           onChange={(e) => setRemarkDraft(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
-                              copySignalStore.updateScoutPatch(scout.id, { remark: remarkDraft.trim() });
-                              setEditingRemarkScoutId(null);
-                              showToast('success', `已更新「${scout.name}」备注`);
+                              e.preventDefault();
+                              commitRemarkEdit(scout);
                             } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelRemarkEditRef.current = true;
                               setEditingRemarkScoutId(null);
                             }
                           }}
-                          onBlur={() => {
-                            copySignalStore.updateScoutPatch(scout.id, { remark: remarkDraft.trim() });
-                            setEditingRemarkScoutId(null);
-                          }}
-                          className="w-24 px-1.5 py-0.5 rounded bg-slate-900 border border-amber-400 text-[11px] font-bold text-white focus:outline-none"
+                          onBlur={() => commitRemarkEdit(scout)}
+                          className="w-28 px-1.5 py-0.5 rounded bg-slate-900 border border-amber-400 text-[11px] font-bold text-white focus:outline-none"
                         />
                       ) : (
                         <button
                           type="button"
                           onClick={() => {
-                            setRemarkDraft(scout.remark || '');
+                            cancelRemarkEditRef.current = false;
+                            setRemarkDraft(normalizeScoutRemark(scout.remark));
                             setEditingRemarkScoutId(scout.id);
                           }}
-                          title="编辑侦察兵备注"
+                          title="编辑侦察兵备注（自动同步至 2/3/4 区）"
                           className="p-0.5 text-slate-400 hover:text-amber-300 transition-colors cursor-pointer"
                         >
                           <Pencil size={12} />
@@ -1050,22 +1353,59 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                           )}
                         </span>
 
-                        {showHeaderBalance && liveAvailUsdt !== null && (
+                        {hasSavedKeys && !draft.dirty && (
+                          <button
+                            type="button"
+                            disabled={Boolean(reconnectingWsMap[scout.id])}
+                            onClick={() => void handleReconnectScoutWs(scout, draft.exchange)}
+                            title="立即重连该小号私有 WebSocket 实时广播通道并校准最新快照"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-[11px] font-bold leading-none whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              size={11}
+                              className={reconnectingWsMap[scout.id] ? 'animate-spin' : ''}
+                            />
+                            {reconnectingWsMap[scout.id] ? '重连中...' : '重连WS'}
+                          </button>
+                        )}
+
+                        {showHeaderBalance && (
                           <span
                             title={
-                              lowBalance
-                                ? '可用余额低于 20 USDT 预警线，请及时补充缓冲金'
-                                : '小号只读 API 查询可用 USDT 余额'
+                              liveBalanceError
+                                ? liveBalanceError
+                                : `交易账户可用: ${(liveAvailUsdt ?? 0).toFixed(2)}U | 总权益: ${(liveTotalUsdt ?? liveAvailUsdt ?? 0).toFixed(2)}U | 占用保证金: ${(liveUsedMargin ?? 0).toFixed(2)}U${
+                                    liveFundingUsdt !== null ? ` | 资金账户: ${liveFundingUsdt.toFixed(2)}U` : ''
+                                  }`
                             }
                             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border font-mono text-[11px] font-bold leading-none whitespace-nowrap ${
-                              lowBalance
-                                ? 'bg-amber-950/75 border-amber-500/60 text-amber-300'
-                                : 'bg-slate-950 border-emerald-500/35 text-emerald-300'
+                              liveBalanceError
+                                ? 'bg-rose-950/70 border-rose-500/55 text-rose-300'
+                                : lowBalance
+                                  ? 'bg-amber-950/75 border-amber-500/60 text-amber-300'
+                                  : 'bg-slate-950 border-emerald-500/35 text-emerald-300'
                             }`}
                           >
-                            {lowBalance
-                              ? `⚠️ 余额: ${liveAvailUsdt.toFixed(2)} USDT`
-                              : `余额: ${liveAvailUsdt.toFixed(2)} USDT`}
+                            {liveBalanceError
+                              ? '⚠️ 余额未获取'
+                              : (liveAvailUsdt ?? 0) <= 0 &&
+                                  ((liveTotalUsdt ?? 0) > 0 || (liveFundingUsdt ?? 0) > 0 || (liveUsedMargin ?? 0) > 0)
+                                ? `权益: ${Math.max(liveTotalUsdt ?? 0, liveUsedMargin ?? 0).toFixed(2)} U${
+                                    liveFundingUsdt && liveFundingUsdt > 0
+                                      ? ` · 资金 ${liveFundingUsdt.toFixed(2)}U`
+                                      : ' (可用 0)'
+                                  }`
+                                : lowBalance
+                                  ? `⚠️ 余额: ${(liveAvailUsdt ?? 0).toFixed(2)} USDT${
+                                      liveFundingUsdt && liveFundingUsdt > 0
+                                        ? ` · 资金 ${liveFundingUsdt.toFixed(2)}U`
+                                        : ''
+                                    }`
+                                  : `余额: ${(liveAvailUsdt ?? 0).toFixed(2)} USDT${
+                                      liveTotalUsdt !== null && liveTotalUsdt > (liveAvailUsdt ?? 0) + 0.05
+                                        ? ` / 权益 ${liveTotalUsdt.toFixed(2)}U`
+                                        : ''
+                                    }`}
                           </span>
                         )}
                       </div>
@@ -1165,7 +1505,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 {isConfirmingDelete && (
                   <div className="px-3 py-2 rounded-xl bg-rose-950/55 border border-rose-500/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-rose-200 font-bold">
-                      ⚠️ 确认移除「{scout.name}」？（
+                      ⚠️ 确认移除「{formatScoutDisplayLabel(scout)}」？（
                       {scout.enabled ? '当前正在运行中' : ''}
                       {scout.enabled && isBound ? ' · ' : ''}
                       {isBound ? `已绑定目标：${targetDisplayName}` : ''}
@@ -1332,6 +1672,120 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {!apiVerifyBadge.verifiedOk && apiVerifyBadge.detail && (
+                      <div className="space-y-1.5">
+                        {localTest?.status === 'ERROR' && localTest.message && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/45 border border-rose-500/35 text-[11px] text-rose-200 leading-relaxed">
+                            ❌ {localTest.message}
+                          </div>
+                        )}
+                        <OkxWhitelistIpAlert
+                          errorText={apiVerifyBadge.detail}
+                          okxSeenIp={localTest?.okxSeenIp}
+                          expectedEgressIp={localTest?.expectedEgressIp}
+                          onCopied={(ip) => showToast('success', `已复制 IP：${ip}`)}
+                        />
+                      </div>
+                    )}
+
+                    {/* ① 区直连小号只读探测与持仓抽屉（即使当前目标为空闲，也可直接查看小号实盘持仓与账户细节） */}
+                    {hasSavedKeys && !draft.dirty && (
+                      <div className="pt-2 border-t border-amber-500/20 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-400">
+                          <span className="font-mono">
+                            状态：{chDisplay?.badgeText || apiVerifyBadge.label}
+                            {chDisplay?.timestampText ? ` · ${chDisplay.timestampText}` : ''}
+                            {liveProbeAt
+                              ? ` · 最近探测 ${new Date(liveProbeAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+                              : ''}
+                          </span>
+                          {liveProbeTrace.length > 0 && (
+                            <span className="font-mono text-slate-500 truncate max-w-full">
+                              {liveProbeTrace.slice(0, 10).join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                        <TraderLivePositionsDrawer
+                          scoutId={scout.id}
+                          exchange={draft.exchange}
+                          traderId={(scout.leadPortfolioId || scout.leadTraderId || '').trim()}
+                          isPositionPublic={false}
+                          connectionMode="HIDDEN_API"
+                          hiddenApiCredentials={{
+                            apiKey: scout.apiKey,
+                            apiSecret: scout.apiSecret,
+                            passphrase: scout.passphrase,
+                          }}
+                          defaultExpanded={false}
+                          autoLoad={false}
+                          persistKey={`infra:${scout.id}:${draft.exchange}`}
+                          syncedSnapshot={
+                            scoutTask || scout.detectedPositions || liveProbeTrace.length > 0
+                              ? {
+                                  isRunning: scoutTask?.status === 'RUNNING',
+                                  status: scoutTask?.status,
+                                  lastSuccessAt: scoutTask?.lastSuccessAt ?? liveProbeAt ?? undefined,
+                                  lastProbeAt: liveProbeAt ?? undefined,
+                                  channelLabel: chDisplay?.badgeText,
+                                  okxProbeTrace: liveProbeTrace,
+                                  balanceSummary:
+                                    liveAvailUsdt !== null ||
+                                    liveTotalUsdt !== null ||
+                                    liveFundingUsdt !== null ||
+                                    Boolean(liveBalanceError)
+                                      ? {
+                                          totalBalance: liveTotalUsdt ?? 0,
+                                          availableMargin: liveAvailUsdt ?? 0,
+                                          usedMargin: liveUsedMargin ?? 0,
+                                          ...(liveFundingUsdt !== null
+                                            ? { fundingBalance: liveFundingUsdt }
+                                            : {}),
+                                          ...(liveBalanceError
+                                            ? { balanceError: liveBalanceError }
+                                            : {}),
+                                        }
+                                      : null,
+                                  lastError: scoutTask?.lastError,
+                                  channelErrorDetail: scoutTask?.channelErrorDetail,
+                                  positions:
+                                    scoutTask && Array.isArray(scoutTask.detectedPositions)
+                                      ? scoutTask.detectedPositions
+                                      : Array.isArray(scout.detectedPositions)
+                                        ? scout.detectedPositions
+                                        : [],
+                                }
+                              : null
+                          }
+                          onOkxProbeSuccess={(res) => {
+                            copySignalStore.updateScoutPatch(scout.id, {
+                              detectedPositions: res.detectedPositions,
+                              ...(res.okxProbeTrace ? { okxProbeTrace: res.okxProbeTrace } : {}),
+                              lastProbeAt: res.timestamp,
+                              lastProbeChannel: res.channelSource || 'REST',
+                              ...(res.accountBalance ? { accountBalance: res.accountBalance } : {}),
+                            });
+                            setApiTestMap((prev) => ({
+                              ...prev,
+                              [scout.id]: {
+                                testing: false,
+                                status: 'OK',
+                                balanceUsdt: res.accountBalance?.availableMargin ?? null,
+                                totalBalance: res.accountBalance?.totalBalance ?? null,
+                                fundingUsdt: res.accountBalance?.fundingBalance ?? null,
+                                usedMargin: res.accountBalance?.usedMargin ?? null,
+                                balanceError: res.balanceError || res.accountBalance?.balanceError,
+                                okxProbeTrace: res.okxProbeTrace,
+                                lastProbeAt: res.timestamp,
+                                positionsCount: res.detectedPositions.length,
+                                message: `实时探测成功 · 识别持仓 ${res.detectedPositions.length} 个`,
+                              },
+                            }));
+                          }}
+                          buttonSize="xs"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
