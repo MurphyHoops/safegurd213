@@ -41,8 +41,12 @@ import { loadGlobalOpenParams, loadMainAccountControl } from './scoutOpenParamsS
 import { OkxWhitelistIpAlert } from './OkxWhitelistIpAlert';
 import { isOkxIpWhitelistError } from '../../utils/okxIpWhitelist';
 import {
+  buildLeadTraderProfileUrl,
+  LeadTraderProfileLink,
+} from './LeadTraderProfileLink';
+import {
   buildScoutRealtimePanoramaSnapshot,
-  formatPanoramaDateTime,
+  formatLeadOpenTimeCompact,
   formatPanoramaHoldingDuration,
   formatPanoramaPrice,
   formatPanoramaQty,
@@ -230,14 +234,18 @@ const PanoramaPositionTable: React.FC<{
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-300">
-                    <span
-                      className={`font-semibold truncate max-w-[140px] ${
+                    <span className="text-slate-400 shrink-0">带单：</span>
+                    <LeadTraderProfileLink
+                      label={item.traderNickname}
+                      url={buildLeadTraderProfileUrl({
+                        exchange: item.exchange,
+                        traderId: item.traderId,
+                      })}
+                      className={`font-semibold max-w-[140px] ${
                         item.isHistorical ? 'text-cyan-300/75' : 'text-cyan-300'
                       }`}
-                      title={item.traderNickname}
-                    >
-                      带单：{item.traderNickname}
-                    </span>
+                      iconSize={9}
+                    />
                     {item.traderId && (
                       <span className="font-mono text-slate-500">
                         #{item.traderId.slice(-6)}
@@ -317,9 +325,39 @@ const PanoramaPositionTable: React.FC<{
 
                 {/* 3. 开仓时间 · 持仓时长 */}
                 <td className="py-2.5 px-2.5 space-y-1 font-mono">
-                  <div className={item.isHistorical ? 'text-slate-400' : 'text-slate-200'}>
-                    {formatPanoramaDateTime(item.openTime)}
-                  </div>
+                  {(() => {
+                    const openInfo = formatLeadOpenTimeCompact(
+                      item.openTime,
+                      item.openTimeSource,
+                      nowTs
+                    );
+                    const isRealOpen = openInfo.source === 'LEAD_OPEN';
+                    return (
+                      <div
+                        title={openInfo.title}
+                        className={`flex items-center gap-1 whitespace-nowrap ${
+                          item.isHistorical
+                            ? 'text-slate-400'
+                            : isRealOpen
+                              ? 'text-slate-100'
+                              : 'text-amber-200/90'
+                        }`}
+                      >
+                        {openInfo.source !== 'UNKNOWN' && (
+                          <span
+                            className={`px-1 py-0.2 rounded text-[9px] font-sans font-bold border shrink-0 ${
+                              isRealOpen
+                                ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                                : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
+                            {openInfo.label}
+                          </span>
+                        )}
+                        <span className="tabular-nums">{openInfo.timeText}</span>
+                      </div>
+                    );
+                  })()}
                   <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-[10px] font-bold">
                     <Clock size={10} className="shrink-0 text-indigo-300" />
                     <span>{formatPanoramaHoldingDuration(item.openTime, nowTs)}</span>
@@ -475,6 +513,7 @@ const TargetStatusStrip: React.FC<{
       {nonPositionTargets.map((trg) => {
         const isWarn =
           trg.stateKind === 'HIDDEN_PUBLIC' ||
+          trg.stateKind === 'COPY_WALLET_RESTRICTED' ||
           trg.stateKind === 'ERROR' ||
           trg.stateKind === 'RATE_LIMITED';
         const isIpErr = trg.stateKind === 'ERROR' && isOkxIpWhitelistError(undefined, trg.stateText);
@@ -482,7 +521,7 @@ const TargetStatusStrip: React.FC<{
           <div
             key={trg.key}
             className={`px-3 py-2 rounded-xl border space-y-1.5 text-[11px] ${
-              trg.stateKind === 'HIDDEN_PUBLIC'
+              trg.stateKind === 'HIDDEN_PUBLIC' || trg.stateKind === 'COPY_WALLET_RESTRICTED'
                 ? 'bg-amber-950/30 border-amber-500/40 text-amber-200'
                 : trg.stateKind === 'ERROR'
                   ? 'bg-rose-950/30 border-rose-500/40 text-rose-200'
@@ -512,7 +551,16 @@ const TargetStatusStrip: React.FC<{
                       {trg.exchange === 'OKX' ? '欧易' : '币安'}
                     </span>
                     <span className="font-bold text-white">{trg.scoutDisplayLabel}</span>
-                    <span className="text-cyan-300">· {trg.traderNickname}</span>
+                    <span className="text-slate-500">·</span>
+                    <LeadTraderProfileLink
+                      label={trg.traderNickname}
+                      url={buildLeadTraderProfileUrl({
+                        exchange: trg.exchange,
+                        traderId: trg.traderId,
+                      })}
+                      className="text-cyan-300 font-semibold max-w-[160px]"
+                      iconSize={10}
+                    />
                     {trg.targetStatus === 'DRAINING_CLOSE_ONLY' && (
                       <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
                         仅平仓收尾
@@ -708,13 +756,6 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
     return histVisPrefs.hiddenItemKeys.includes(stableKey);
   };
 
-  const filterItem = (item: ScoutPanoramaPositionItem): boolean => {
-    if (scoutFilter !== 'ALL' && item.parentScoutId !== scoutFilter) return false;
-    if (exchangeFilter !== 'ALL' && item.exchange !== exchangeFilter) return false;
-    if (isHistoricalItemHidden(item)) return false;
-    return true;
-  };
-
   const filterStatus = (trg: ScoutPanoramaTargetStatus): boolean => {
     if (scoutFilter !== 'ALL' && trg.parentScoutId !== scoutFilter) return false;
     if (exchangeFilter !== 'ALL' && trg.exchange !== exchangeFilter) return false;
@@ -725,6 +766,8 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
     () =>
       panorama.upperItems.filter(
         (item) =>
+          item.box === 'UPPER_SIM_PUBLIC' &&
+          item.runMode === 'SIMULATION' &&
           (scoutFilter === 'ALL' || item.parentScoutId === scoutFilter) &&
           (exchangeFilter === 'ALL' || item.exchange === exchangeFilter)
       ),
@@ -735,6 +778,8 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
     () =>
       panorama.lowerItems.filter(
         (item) =>
+          item.box === 'LOWER_LIVE_WS' &&
+          item.runMode === 'LIVE' &&
           (scoutFilter === 'ALL' || item.parentScoutId === scoutFilter) &&
           (exchangeFilter === 'ALL' || item.exchange === exchangeFilter)
       ),
@@ -742,19 +787,25 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
   );
 
   const upperItems = useMemo(
-    () => panorama.upperItems.filter(filterItem),
-    [panorama.upperItems, scoutFilter, exchangeFilter, histVisPrefs]
+    () => upperBaseFiltered.filter((item) => !isHistoricalItemHidden(item)),
+    [upperBaseFiltered, histVisPrefs]
   );
   const upperStatuses = useMemo(
-    () => panorama.upperTargetStatuses.filter(filterStatus),
+    () =>
+      panorama.upperTargetStatuses.filter(
+        (trg) => trg.box === 'UPPER_SIM_PUBLIC' && trg.runMode === 'SIMULATION' && filterStatus(trg)
+      ),
     [panorama.upperTargetStatuses, scoutFilter, exchangeFilter]
   );
   const lowerItems = useMemo(
-    () => panorama.lowerItems.filter(filterItem),
-    [panorama.lowerItems, scoutFilter, exchangeFilter, histVisPrefs]
+    () => lowerBaseFiltered.filter((item) => !isHistoricalItemHidden(item)),
+    [lowerBaseFiltered, histVisPrefs]
   );
   const lowerStatuses = useMemo(
-    () => panorama.lowerTargetStatuses.filter(filterStatus),
+    () =>
+      panorama.lowerTargetStatuses.filter(
+        (trg) => trg.box === 'LOWER_LIVE_WS' && trg.runMode === 'LIVE' && filterStatus(trg)
+      ),
     [panorama.lowerTargetStatuses, scoutFilter, exchangeFilter]
   );
 
@@ -1102,7 +1153,7 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
               上框 · 模拟跟单 · 带单员公开持仓数据
             </span>
             <span className="text-[11px] text-slate-300">
-              覆盖全部工作中的「模拟沙盒 / 公域免 API 直连」侦察兵及其带单员实时公开持仓
+              仅展示「模拟跟单 (SIMULATION)」侦察兵及其沙盒仿真/追踪持仓，与下方实盘池严格隔离
             </span>
           </div>
 
@@ -1156,7 +1207,7 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
               下框 · API 实盘跟单 · WEB 广播直推实时持仓
             </span>
             <span className="text-[11px] text-slate-300">
-              直连币安 / 欧易 WebSocket 毫秒推送（小号只读 API + 实盘跟单号 + 执行主账号实时持仓）
+              仅展示「实盘跟单 (LIVE)」侦察兵及执行主账号实盘槽位 / WebSocket 实时持仓，严禁模拟数据混入
             </span>
           </div>
 
@@ -1235,12 +1286,12 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded text-[10px] font-black ${
-                      manualOpenTarget.runMode === 'LIVE' || storeState.globalConfig.runMode === 'LIVE'
+                      manualOpenTarget.runMode === 'LIVE'
                         ? 'bg-rose-500/20 border border-rose-400/50 text-rose-200'
                         : 'bg-teal-500/20 border border-teal-400/50 text-teal-200'
                     }`}
                   >
-                    {manualOpenTarget.runMode === 'LIVE' || storeState.globalConfig.runMode === 'LIVE'
+                    {manualOpenTarget.runMode === 'LIVE'
                       ? '执行方式：主账号实盘下单'
                       : '执行方式：模拟跟单槽位（演练）'}
                   </span>
@@ -1272,6 +1323,40 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
                     </div>
                   </div>
                 </div>
+                {(() => {
+                  const openInfo = formatLeadOpenTimeCompact(
+                    manualOpenTarget.openTime,
+                    manualOpenTarget.openTimeSource,
+                    nowTs
+                  );
+                  const isRealOpen = openInfo.source === 'LEAD_OPEN';
+                  return (
+                    <div
+                      title={openInfo.title}
+                      className="pt-1 border-t border-slate-800/70 flex items-center justify-between gap-2 text-[10.5px] font-mono text-slate-400"
+                    >
+                      <span className="font-sans text-slate-400">带单开仓时间</span>
+                      <span
+                        className={`inline-flex items-center gap-1 ${
+                          isRealOpen ? 'text-cyan-200' : 'text-amber-200/90'
+                        }`}
+                      >
+                        {openInfo.source !== 'UNKNOWN' && (
+                          <span
+                            className={`px-1 py-0.2 rounded text-[9px] font-sans font-bold border ${
+                              isRealOpen
+                                ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                                : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
+                            {openInfo.label}
+                          </span>
+                        )}
+                        <span className="tabular-nums">{openInfo.timeText}</span>
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="space-y-2">

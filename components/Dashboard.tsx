@@ -45,6 +45,7 @@ interface Props {
 const Dashboard: React.FC<Props> = ({
     account,
     positions,
+    tradeLogs,
     realPrices,
     isSimulating,
     onToggleSimulation,
@@ -77,6 +78,7 @@ const Dashboard: React.FC<Props> = ({
             <FinanceMonitorModule 
                 account={account}
                 positions={positions}
+                tradeLogs={tradeLogs}
                 realPrices={realPrices}
                 isSimulating={isSimulating}
                 onToggleSimulation={onToggleSimulation}

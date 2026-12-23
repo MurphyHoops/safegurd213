@@ -19,6 +19,12 @@ import {
     STRICT_RULES_REGIME_LABELS,
     STRICT_RULES_REGIME_PRESETS,
 } from '../../../services/rules/list2_strict_rules';
+import {
+    DEFAULT_PATTERN_GRID_WAIT_BARS,
+    MAX_PATTERN_GRID_WAIT_BARS,
+    MIN_PATTERN_GRID_WAIT_BARS,
+    sanitizePatternGridWaitBars,
+} from '../../../services/rules/patternGridWaitWindow';
 
 interface Props {
     config: List2Config;
@@ -60,6 +66,16 @@ export const ConfigSection: React.FC<Props> = ({ config, setConfig, scanConfig }
             };
         });
     };
+
+    const [waitBarsInput, setWaitBarsInput] = React.useState<string>(() =>
+        String(sanitizePatternGridWaitBars(config.patternGridWaitBars, DEFAULT_PATTERN_GRID_WAIT_BARS))
+    );
+
+    React.useEffect(() => {
+        if (config.patternGridWaitBars !== undefined && !Number.isNaN(config.patternGridWaitBars)) {
+            setWaitBarsInput(String(sanitizePatternGridWaitBars(config.patternGridWaitBars, DEFAULT_PATTERN_GRID_WAIT_BARS)));
+        }
+    }, [config.patternGridWaitBars]);
 
     const displayNum = (raw: number | undefined, fallback: number): number | '' => {
         return raw !== undefined && Number.isNaN(raw) ? '' : fallback;
@@ -244,6 +260,50 @@ export const ConfigSection: React.FC<Props> = ({ config, setConfig, scanConfig }
                             <span className="text-slate-500">可点击任意预设或手动微调</span>
                         </div>
                     )}
+                </div>
+
+                {/* 形态后 9 宫格等待 K 线限制（置于 9 宫格上方） */}
+                <div
+                    className="mb-2 bg-slate-950/80 border border-cyan-500/35 rounded px-2 py-1.5 flex items-center justify-between gap-2"
+                    title="针对「K线穿越」「均线穿越」「均线发散」：从形态K线之后第1根起算，在设定根数内满足9宫格才标为信号K线进列表2，超时则不留"
+                >
+                    <div className="flex flex-col min-w-0">
+                        <span className="text-[10px] text-cyan-300 font-bold truncate">
+                            ⏳ 形态后 9 宫格等待上限
+                        </span>
+                        <span className="text-[9px] text-slate-400 truncate">
+                            形态后第1根起算 · 适用K线/均线穿越、均线发散 · 超时不留列表2
+                        </span>
+                    </div>
+                    <div className="flex items-center gap-1 bg-slate-900 px-1.5 py-0.5 rounded border border-cyan-500/45 shrink-0">
+                        <span className="text-[9px] text-slate-400 font-bold">最多</span>
+                        <input
+                            type="number"
+                            min={MIN_PATTERN_GRID_WAIT_BARS}
+                            max={MAX_PATTERN_GRID_WAIT_BARS}
+                            step={1}
+                            value={waitBarsInput}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => {
+                                e.stopPropagation();
+                                const raw = e.target.value;
+                                setWaitBarsInput(raw);
+                                if (raw.trim() === '') return;
+                                const parsed = parseInt(raw, 10);
+                                if (Number.isFinite(parsed) && parsed >= MIN_PATTERN_GRID_WAIT_BARS) {
+                                    const clamped = sanitizePatternGridWaitBars(parsed, DEFAULT_PATTERN_GRID_WAIT_BARS);
+                                    setConfig(p => ({ ...p, patternGridWaitBars: clamped }));
+                                }
+                            }}
+                            onBlur={() => {
+                                const sanitized = sanitizePatternGridWaitBars(waitBarsInput, DEFAULT_PATTERN_GRID_WAIT_BARS);
+                                setWaitBarsInput(String(sanitized));
+                                setConfig(p => ({ ...p, patternGridWaitBars: sanitized }));
+                            }}
+                            className="w-10 bg-slate-800 border border-cyan-500/40 rounded text-center text-[11px] font-bold text-cyan-200 outline-none py-0.5 font-mono [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        />
+                        <span className="text-[9px] text-cyan-400 font-bold whitespace-nowrap">根K线</span>
+                    </div>
                 </div>
 
                 {/* 3×3 Grid Parameter Cards */}

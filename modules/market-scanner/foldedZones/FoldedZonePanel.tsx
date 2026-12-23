@@ -16,7 +16,7 @@ import {
     Activity,
     EyeOff,
     Clock,
-    Search,
+    Maximize2,
     Send,
     Check,
     Filter,
@@ -41,7 +41,7 @@ import {
     normalizeFoldedSymbol,
     stripUsdt,
 } from './foldedZoneEvaluator';
-import { FoldedBatchKlineModal, FoldedBatchModalItem } from './FoldedBatchKlineModal';
+import { ScannerVisualizerModal, VisualizerItem } from '../../../components/ScannerVisualizerModal';
 
 interface FoldedZonePanelProps {
     currentPrices?: Record<string, number>;
@@ -89,10 +89,11 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
     const [isQuerySyncing, setIsQuerySyncing] = useState(false);
     const [dailySyncTick, setDailySyncTick] = useState(0);
 
-    // 批量看 K 线弹窗范围：某个区 / 全部 / 当前筛选命中
+    // 放大查看 K 线图弹窗范围：某个区 / 全部 / 当前筛选命中（默认进入单图详看）
     const [batchModalScope, setBatchModalScope] = useState<
         null | { type: 'ZONE'; zone: FoldedZoneType } | { type: 'FILTERED' }
     >(null);
+    const [emptyVisualizerNotice, setEmptyVisualizerNotice] = useState<string | null>(null);
 
     const {
         autoFeedFromCustomFilter,
@@ -371,9 +372,26 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
         store.updateRulesConfig({ [key]: Math.max(min, val) } as Partial<FoldedZoneRulesConfig>);
     };
 
-    // 批量看 K 线弹窗数据源
-    const batchModalData = useMemo((): { scopeLabel: string; items: FoldedBatchModalItem[] } => {
+    // 放大查看 K 线图弹窗数据源（复用市场初筛同款 ScannerVisualizerModal，默认单图详看）
+    const batchModalData = useMemo((): { scopeLabel: string; items: VisualizerItem[] } => {
         if (!batchModalScope) return { scopeLabel: '', items: [] };
+        const toVisualizerItem = ({
+            entry,
+            metrics,
+        }: {
+            entry: FoldedZoneEntry;
+            metrics: FoldedEntryWindowMetrics;
+        }): VisualizerItem => ({
+            symbol: entry.symbol,
+            timeframe: '1d',
+            currentPrice:
+                metrics.currentPrice > 0
+                    ? metrics.currentPrice
+                    : resolveLivePrice(entry.symbol) || undefined,
+            source: 'list1',
+            direction: entry.signalDirection || undefined,
+        });
+
         if (batchModalScope.type === 'ZONE') {
             const z = batchModalScope.zone;
             const zoneItems = evaluatedByZone[z] || [];
@@ -382,11 +400,7 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
             const chosen = matchedInZone.length > 0 ? matchedInZone : zoneItems;
             return {
                 scopeLabel: `${FOLDED_ZONE_META[z].emoji} ${FOLDED_ZONE_META[z].label} (${matchedInZone.length}/${zoneItems.length})`,
-                items: chosen.map(({ entry, metrics, isPushedToList2 }) => ({
-                    entry,
-                    metrics,
-                    isPushedToList2,
-                })),
+                items: chosen.map(toVisualizerItem),
             };
         }
         const tabLabel =
@@ -395,13 +409,22 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                 : `${FOLDED_ZONE_META[activeZoneTab].emoji} ${FOLDED_ZONE_META[activeZoneTab].label}筛选命中`;
         return {
             scopeLabel: `${tabLabel} (${filteredEvaluated.length}/${activeAllEvaluated.length})`,
-            items: filteredEvaluated.map(({ entry, metrics, isPushedToList2 }) => ({
-                entry,
-                metrics,
-                isPushedToList2,
-            })),
+            items: filteredEvaluated.map(toVisualizerItem),
         };
-    }, [batchModalScope, evaluatedByZone, activeZoneTab, filteredEvaluated, activeAllEvaluated]);
+    }, [batchModalScope, evaluatedByZone, activeZoneTab, filteredEvaluated, activeAllEvaluated, resolveLivePrice]);
+
+    const handleOpenVisualizer = useCallback(
+        (scope: { type: 'ZONE'; zone: FoldedZoneType } | { type: 'FILTERED' }, itemCount: number) => {
+            if (itemCount <= 0) {
+                setEmptyVisualizerNotice('当前命中列表为空，暂无可放大的 K 线图');
+                window.setTimeout(() => setEmptyVisualizerNotice(null), 2200);
+                return;
+            }
+            setEmptyVisualizerNotice(null);
+            setBatchModalScope(scope);
+        },
+        []
+    );
 
     return (
         <div className="bg-slate-950/85 border-b border-emerald-500/25 px-2.5 py-2 space-y-2 text-xs select-none">
@@ -706,13 +729,13 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
 
                                     <button
                                         type="button"
-                                        onClick={() => setBatchModalScope({ type: 'ZONE', zone: z })}
+                                        onClick={() => handleOpenVisualizer({ type: 'ZONE', zone: z }, count)}
                                         disabled={count === 0}
-                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 hover:bg-cyan-950/70 border border-slate-700 hover:border-cyan-500/50 text-cyan-300 text-[10px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
-                                        title={`批量放大查看${meta.label} K 线图 (默认分页加载防限频)`}
+                                        className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-indigo-400 transition-all border border-transparent hover:border-indigo-500/30 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                                        title={`放大查看${meta.label} K 线图（默认单图详看）`}
+                                        aria-label="放大查看K线图"
                                     >
-                                        <Search size={10} />
-                                        <span>批量看K线</span>
+                                        <Maximize2 size={12} />
                                     </button>
                                 </div>
                             </div>
@@ -749,13 +772,13 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
 
                             <button
                                 type="button"
-                                onClick={() => setBatchModalScope({ type: 'FILTERED' })}
+                                onClick={() => handleOpenVisualizer({ type: 'FILTERED' }, filteredEvaluated.length)}
                                 disabled={filteredEvaluated.length === 0}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 hover:bg-cyan-950/70 border border-slate-700 hover:border-cyan-500/50 text-cyan-300 text-[10px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
-                                title="批量放大查看当前筛选命中币种 K 线图"
+                                className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-indigo-400 transition-all border border-transparent hover:border-indigo-500/30 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                                title="放大查看当前筛选命中币种 K 线图（默认单图详看）"
+                                aria-label="放大查看K线图"
                             >
-                                <Search size={10} />
-                                <span>批量看K线</span>
+                                <Maximize2 size={12} />
                             </button>
                         </div>
                     </div>
@@ -971,14 +994,20 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
 
                         <button
                             type="button"
-                            onClick={() => setBatchModalScope({ type: 'FILTERED' })}
+                            onClick={() => handleOpenVisualizer({ type: 'FILTERED' }, filteredEvaluated.length)}
                             disabled={filteredEvaluated.length === 0}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-500/45 text-cyan-200 text-[10.5px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
-                            title="批量放大查看当前筛选命中的币种 K 线图"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 hover:border-indigo-500/40 text-slate-300 hover:text-indigo-400 text-[10px] font-bold transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                            title="放大查看 K 线大图（默认进入单图详看，可切换多图）"
                         >
-                            <Search size={10.5} />
-                            <span>批量看K线</span>
+                            <Maximize2 size={12} />
+                            <span>放大查看K线图</span>
                         </button>
+
+                        {emptyVisualizerNotice && (
+                            <span className="text-[10px] text-amber-300 whitespace-nowrap">
+                                {emptyVisualizerNotice}
+                            </span>
+                        )}
                     </div>
                 </div>
 
@@ -1181,24 +1210,16 @@ export const FoldedZonePanel: React.FC<FoldedZonePanelProps> = ({
                 )}
             </div>
 
-            {/* 批量放大看 K 线多图网格弹窗 (默认分页加载防限频) */}
-            <FoldedBatchKlineModal
-                isOpen={batchModalScope !== null}
-                scopeId={
-                    batchModalScope
-                        ? batchModalScope.type === 'ZONE'
-                            ? `ZONE:${batchModalScope.zone}`
-                            : `FILTERED:${activeZoneTab}`
-                        : undefined
-                }
-                scopeLabel={batchModalData.scopeLabel}
-                items={batchModalData.items}
-                onClose={() => setBatchModalScope(null)}
-                onOpenSingleChart={(sym, tf) => onOpenChart?.(sym, tf)}
-                onPushToList2={(z, sym) => store.toggleManualPushToList2(z, sym)}
-                onMoveToZone={(fromZ, sym, toZ) => store.moveEntryToZone(fromZ, sym, toZ)}
-                onRemoveFromZone={(z, sym) => store.removeEntry(z, sym)}
-            />
+            {/* 放大查看 K 线大图弹窗（复用市场初筛同款 ScannerVisualizerModal，默认单图详看带左侧币种列表切换） */}
+            {batchModalScope !== null && batchModalData.items.length > 0 && (
+                <ScannerVisualizerModal
+                    title={batchModalData.scopeLabel}
+                    items={batchModalData.items}
+                    defaultTf="1d"
+                    defaultLimit={500}
+                    onClose={() => setBatchModalScope(null)}
+                />
+            )}
         </div>
     );
 };

@@ -84,6 +84,10 @@ export interface StandardizedLeadTrader {
   isPrivate?: boolean;
   inviteCode?: string;
   privateDetectReason?: string;
+  maxLeverage?: number | null;
+  tradeCount?: number | null;
+  profitSharePct?: number | null;
+  minCopyAmountUsd?: number | null;
 }
 
 export interface LeadTraderSearchMeta {
@@ -93,6 +97,7 @@ export interface LeadTraderSearchMeta {
   resolvedId?: string;
   resolvedExchange?: LeadTraderExchange;
   bypassedFilters: boolean;
+  looksLikeAccountUid?: boolean;
 }
 
 export interface LeadTraderSearchResult {
@@ -132,12 +137,16 @@ interface BinanceDetailCacheEntry {
   startTime?: number | null;
   currentCopyCount?: number;
   maxCopyCount?: number;
-  positionShow: boolean;
+  positionShow?: boolean;
   portfolioType?: string;
   publicLeadPortfolioId?: string | null;
   leadTraderEquity: number | null;
   copierPnl: number | null;
   sharpRatio: number | null;
+  maxLeverage?: number | null;
+  tradeCount?: number | null;
+  profitSharePct?: number | null;
+  minCopyAmountUsd?: number | null;
   fetchedAt?: number;
   expiresAt: number;
 }
@@ -145,6 +154,7 @@ interface BinanceDetailCacheEntry {
 interface OkxStatsCacheEntry {
   copyTraderPnl: number | null;
   leadTraderEquity: number | null;
+  tradeCount?: number | null;
   expiresAt: number;
 }
 
@@ -155,7 +165,8 @@ const BINANCE_THROTTLE_MS = 3000; // 全局单车道串行请求最小间隔 3.0
 const BINANCE_THROTTLE_JITTER_MS = 500; // 0~500ms 随机抖动，规避机械频率风控
 const BINANCE_DIRECT_POS_CACHE_TTL_MS = 5000; // 公开带单持仓短时共享缓存 5 秒，防多处同时查询撞击 90801003
 const BINANCE_COOLDOWN_STEPS_MS = [60_000, 120_000]; // 90801003 / HTTP 429 指数退避冷却阶梯（60s -> 120s）
-const MAX_BINANCE_DETAIL_ENRICH_PER_CALL = 6; // 单次列表最多串行补全 6 条未缓存详情，避免突发请求过密
+const MAX_BINANCE_DETAIL_ENRICH_PER_CALL = 3; // 单次默认列表最多串行补全 3 条未缓存详情，避免突发请求过密触发 90801003
+const MAX_BINANCE_KEYWORD_DETAIL_ENRICH = 2; // 关键词直搜最多补全前 2 条详情，避免高延迟与额外限流风险
 const UPSTREAM_TIMEOUT_MS = 9000;
 const OKX_PAGE_LIMIT = 20; // OKX V5 public-lead-traders 单页最大合法 limit = 20
 
@@ -190,6 +201,7 @@ let lastBinanceRequestAt = 0;
 let binanceThrottleChain: Promise<void> = Promise.resolve();
 let binanceRateLimitStreak = 0;
 let binanceCooldownUntil = 0;
+let activePriorityBinanceSearchCount = 0;
 
 class BinanceRateLimitError extends Error {
   public readonly remainingMs: number;
@@ -833,11 +845,19 @@ function mapOkxItem(
     item.showPosition ??
     item.showPositions ??
     item.isPositionPublic;
+  const isPrivateOkx = Boolean(
+    item.isPrivate === true ||
+      item.inviteOnly === true ||
+      String(item.copyMode || '').toLowerCase() === 'private' ||
+      String(item.leadMode || '').toLowerCase() === 'private'
+  );
   const isHiddenFlag =
     item.hidePos === true ||
     item.hidePos === '1' ||
-    item.isPrivate === true ||
-    String(item.copyMode || '').toLowerCase() === 'private';
+    isPrivateOkx;
+  const privateDetectReason = isPrivateOkx
+    ? '欧易带单项目类型为私域带单 (private)，需邀请码并在欧易 App/Web 用小号受邀加入'
+    : undefined;
 
   // OKX public-lead-traders 默认返回公开带单员；除非显式返回隐藏/私有字段，否则识别为公开持仓
   const isPositionPublic = isHiddenFlag
@@ -852,6 +872,29 @@ function mapOkxItem(
   const leadTraderEquity =
     statsDetail?.leadTraderEquity ??
     parseNullableNumeric(item.investAmt ?? item.leadTraderEquity);
+
+  const rawOkxMaxLever = parseNullableNumeric(
+    item.maxLever ?? item.maxLeverage ?? item.lever ?? item.leverage
+  );
+  const maxLeverage =
+    rawOkxMaxLever !== null && rawOkxMaxLever > 0 ? round2(rawOkxMaxLever) : null;
+  const rawOkxTradeCount =
+    statsDetail?.tradeCount ??
+    parseNullableNumeric(item.tradeNum ?? item.totalTrades ?? item.orderNum);
+  const tradeCount =
+    rawOkxTradeCount !== null && rawOkxTradeCount > 0 ? Math.floor(rawOkxTradeCount) : null;
+  const rawOkxProfitShare = parseNullableNumeric(
+    item.profitSharingRatio ?? item.profitShareRatio ?? item.profitRatio
+  );
+  const profitSharePct =
+    rawOkxProfitShare !== null && rawOkxProfitShare >= 0
+      ? round2(rawOkxProfitShare <= 1 ? rawOkxProfitShare * 100 : rawOkxProfitShare)
+      : null;
+  const rawOkxMinCopy = parseNullableNumeric(
+    item.minCopyAmt ?? item.minFollowAmt ?? item.copyMinAmt ?? item.minCopyAmount
+  );
+  const minCopyAmountUsd =
+    rawOkxMinCopy !== null && rawOkxMinCopy > 0 ? round2(rawOkxMinCopy) : null;
 
   const sharpeRatio =
     curveStats.sharpeRatio ?? estimateSharpeFromRoiAndMdd(periodRoi, maxDrawdown, period);
@@ -907,6 +950,11 @@ function mapOkxItem(
       leadTraderEquity !== null && leadTraderEquity > 0 ? round2(leadTraderEquity) : null,
     aiTags,
     aiSummary,
+    ...(isPrivateOkx ? { isPrivate: true, privateDetectReason } : {}),
+    ...(maxLeverage !== null ? { maxLeverage } : {}),
+    ...(tradeCount !== null ? { tradeCount } : {}),
+    ...(profitSharePct !== null ? { profitSharePct } : {}),
+    ...(minCopyAmountUsd !== null ? { minCopyAmountUsd } : {}),
   };
 }
 
@@ -976,9 +1024,22 @@ async function enrichOkxPublicStats(
                   statObj.curCopyTraderPnl ?? statObj.copyTraderPnl
                 );
                 const rawEquity = parseNullableNumeric(statObj.investAmt);
+                const explicitTrades = parseNullableNumeric(
+                  statObj.tradeNum ?? statObj.totalTrades ?? statObj.orderNum
+                );
+                const profitDaysNum = Math.max(0, Math.floor(parseNumeric(statObj.profitDays, 0)));
+                const lossDaysNum = Math.max(0, Math.floor(parseNumeric(statObj.lossDays, 0)));
+                const winLossSum = profitDaysNum + lossDaysNum;
+                const tradeCount =
+                  explicitTrades !== null && explicitTrades > 0
+                    ? Math.floor(explicitTrades)
+                    : winLossSum > 0
+                      ? winLossSum
+                      : null;
                 const entry: OkxStatsCacheEntry = {
                   copyTraderPnl: rawPnl !== null ? round2(rawPnl) : null,
                   leadTraderEquity: rawEquity !== null && rawEquity > 0 ? round2(rawEquity) : null,
+                  tradeCount,
                   expiresAt: Date.now() + DETAIL_CACHE_TTL_MS,
                 };
                 result.set(id, entry);
@@ -1101,7 +1162,8 @@ async function fetchOkxLeadTraders(params: LeadTraderSearchParams): Promise<{
   if (parsedQuery.queryType === 'KEYWORD' && parsedQuery.searchTerm) {
     const kw = parsedQuery.searchTerm;
     const kwLower = kw.toLowerCase();
-    const fullCacheKey = `OKX_POOL:${dataRange}:overview`;
+    // ⚠️ 缓存 Key 必须包含关键词 kwLower，避免一次关键词搜索返回的局部子集污染后续其他关键词的检索缓存
+    const fullCacheKey = `OKX_POOL:${dataRange}:overview:${kwLower}`;
     const cachedPool = okxFullRawCache.get(fullCacheKey);
 
     let allRawItems: any[] = [];
@@ -1352,6 +1414,33 @@ function mapBinanceItem(
     ? '币安项目类型为私域带单 (PRIVATE)，仅限受邀跟单查看'
     : undefined;
 
+  const rawBnMaxLever =
+    parseNullableNumeric(item.maxLeverage ?? item.leverage) ?? detail?.maxLeverage ?? null;
+  const maxLeverage =
+    rawBnMaxLever !== null && rawBnMaxLever > 0 ? round2(rawBnMaxLever) : null;
+  const rawBnTradeCount =
+    parseNullableNumeric(
+      item.totalTradeCount ?? item.tradeCount ?? item.orderCount ?? item.closeOrderCount
+    ) ??
+    detail?.tradeCount ??
+    null;
+  const tradeCount =
+    rawBnTradeCount !== null && rawBnTradeCount > 0 ? Math.floor(rawBnTradeCount) : null;
+  const rawBnProfitShare =
+    parseNullableNumeric(item.profitSharingRate ?? item.profitShareRatio) ??
+    detail?.profitSharePct ??
+    null;
+  const profitSharePct =
+    rawBnProfitShare !== null && rawBnProfitShare >= 0
+      ? round2(rawBnProfitShare <= 1 ? rawBnProfitShare * 100 : rawBnProfitShare)
+      : null;
+  const rawBnMinCopy =
+    parseNullableNumeric(item.minCopyAmount ?? item.fixedAmountMin ?? item.minCopyAmt) ??
+    detail?.minCopyAmountUsd ??
+    null;
+  const minCopyAmountUsd =
+    rawBnMinCopy !== null && rawBnMinCopy > 0 ? round2(rawBnMinCopy) : null;
+
   return {
     exchange: 'BINANCE',
     traderId,
@@ -1377,6 +1466,10 @@ function mapBinanceItem(
     aiTags,
     aiSummary,
     ...(isPrivatePortfolio ? { isPrivate: true, privateDetectReason } : {}),
+    ...(maxLeverage !== null ? { maxLeverage } : {}),
+    ...(tradeCount !== null ? { tradeCount } : {}),
+    ...(profitSharePct !== null ? { profitSharePct } : {}),
+    ...(minCopyAmountUsd !== null ? { minCopyAmountUsd } : {}),
   };
 }
 
@@ -1396,7 +1489,8 @@ const BINANCE_PUBLIC_HEADERS: Record<string, string> = {
 
 async function enrichBinanceDetails(
   rawList: any[],
-  forceRefresh = false
+  forceRefresh = false,
+  isPrioritySearch = false
 ): Promise<Map<string, BinanceDetailCacheEntry>> {
   pruneMapByExpiry(binanceDetailCache, 320);
   const detailMap = new Map<string, BinanceDetailCacheEntry>();
@@ -1416,10 +1510,16 @@ async function enrichBinanceDetails(
     }
   }
 
-  // 严格串行通过全局 3.0s 节流器补全详情（取消 5 路并发），遇到冷却期立即停止
-  const toFetch = pendingIds.slice(0, MAX_BINANCE_DETAIL_ENRICH_PER_CALL);
+  // 严格串行通过全局 3.0s 节流器补全详情；后台默认榜单补全遇到用户主动搜索立即让路，避免排队阻塞搜索与撞击限流
+  const maxEnrich = isPrioritySearch
+    ? MAX_BINANCE_KEYWORD_DETAIL_ENRICH
+    : MAX_BINANCE_DETAIL_ENRICH_PER_CALL;
+  const toFetch = pendingIds.slice(0, maxEnrich);
   for (const id of toFetch) {
     if (getBinanceRateLimitState().active) {
+      break;
+    }
+    if (!isPrioritySearch && activePriorityBinanceSearchCount > 0) {
       break;
     }
     try {
@@ -1446,7 +1546,13 @@ async function enrichBinanceDetails(
           startTime: parseNullableNumeric(d.startTime ?? d.createTime),
           currentCopyCount: Math.max(0, Math.floor(parseNumeric(d.currentCopyCount ?? d.copyCount, 0))),
           maxCopyCount: Math.max(0, Math.floor(parseNumeric(d.maxCopyCount, 0))),
-          positionShow: Boolean(d.positionShow),
+          positionShow:
+            d.positionShow !== undefined && d.positionShow !== null
+              ? d.positionShow === true ||
+                d.positionShow === 1 ||
+                d.positionShow === 'true' ||
+                d.positionShow === '1'
+              : undefined,
           portfolioType:
             typeof d.portfolioType === 'string' && d.portfolioType.trim()
               ? d.portfolioType.trim().toUpperCase()
@@ -1458,6 +1564,24 @@ async function enrichBinanceDetails(
           leadTraderEquity: parseNullableNumeric(d.marginBalance),
           copierPnl: parseNullableNumeric(d.copierPnl),
           sharpRatio: parseNullableNumeric(d.sharpRatio ?? d.sharpeRatio),
+          maxLeverage: (() => {
+            const lv = parseNullableNumeric(d.maxLeverage ?? d.leverage);
+            return lv !== null && lv > 0 ? round2(lv) : null;
+          })(),
+          tradeCount: (() => {
+            const tc = parseNullableNumeric(
+              d.totalTradeCount ?? d.tradeCount ?? d.orderCount ?? d.closeOrderCount
+            );
+            return tc !== null && tc > 0 ? Math.floor(tc) : null;
+          })(),
+          profitSharePct: (() => {
+            const ps = parseNullableNumeric(d.profitSharingRate ?? d.profitShareRatio);
+            return ps !== null && ps >= 0 ? round2(ps <= 1 ? ps * 100 : ps) : null;
+          })(),
+          minCopyAmountUsd: (() => {
+            const mc = parseNullableNumeric(d.minCopyAmount ?? d.fixedAmountMin ?? d.minCopyAmt);
+            return mc !== null && mc > 0 ? round2(mc) : null;
+          })(),
           fetchedAt: Date.now(),
           expiresAt: Date.now() + DETAIL_CACHE_TTL_MS,
         };
@@ -1478,7 +1602,8 @@ async function enrichBinanceDetails(
 async function fetchBinanceWithRetry(
   bodyPayload: Record<string, any>,
   requestedPeriod: SearchPeriod,
-  forceRefresh = false
+  forceRefresh = false,
+  isPrioritySearch = false
 ): Promise<StandardizedLeadTrader[]> {
   const endpoint =
     'https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/home-page/query-list';
@@ -1555,7 +1680,7 @@ async function fetchBinanceWithRetry(
         return [];
       }
 
-      const detailMap = await enrichBinanceDetails(rawList, forceRefresh);
+      const detailMap = await enrichBinanceDetails(rawList, forceRefresh, isPrioritySearch);
 
       return rawList
         .map((item) => {
@@ -1651,21 +1776,62 @@ async function fetchBinanceLeadTraders(params: LeadTraderSearchParams): Promise<
 
   let inflight = params.forceRefresh ? undefined : binanceInflight.get(cacheKey);
   if (!inflight) {
-    const bodyPayload: Record<string, any> = {
-      pageNumber: 1,
-      pageSize: 30,
-      timeRange: effectiveTimeRange,
-      dataType,
-      favoriteOnly: false,
-      hideFull,
-      portfolioType: 'ALL',
-      ...(isKeywordSearch ? { nickname: searchTerm } : {}),
+    const runBinanceQuery = async (): Promise<StandardizedLeadTrader[]> => {
+      if (isKeywordSearch) {
+        activePriorityBinanceSearchCount += 1;
+      }
+      try {
+        const basePayload: Record<string, any> = {
+          pageNumber: 1,
+          pageSize: 30,
+          timeRange: effectiveTimeRange,
+          dataType,
+          favoriteOnly: false,
+          hideFull,
+          portfolioType: 'ALL',
+          ...(isKeywordSearch ? { nickname: searchTerm } : {}),
+        };
+        const page1Traders = await fetchBinanceWithRetry(
+          basePayload,
+          isKeywordSearch ? effectiveTimeRange : period,
+          Boolean(params.forceRefresh),
+          isKeywordSearch
+        );
+        if (!isKeywordSearch || page1Traders.length < 30) {
+          return page1Traders;
+        }
+        const searchLower = searchTerm.toLowerCase();
+        const hasExactHit = page1Traders.some(
+          (t) =>
+            t.nickname.toLowerCase() === searchLower ||
+            t.traderId.toLowerCase() === searchLower
+        );
+        if (hasExactHit || getBinanceRateLimitState().active) {
+          return page1Traders;
+        }
+        // 关键词模糊匹配超过 30 条时补充拉取第 2 页并去重，降低第 31 名以后带单员漏检概率
+        try {
+          const page2Traders = await fetchBinanceWithRetry(
+            { ...basePayload, pageNumber: 2 },
+            effectiveTimeRange,
+            Boolean(params.forceRefresh),
+            isKeywordSearch
+          );
+          const dedup = new Map<string, StandardizedLeadTrader>();
+          for (const t of [...page1Traders, ...page2Traders]) {
+            if (!dedup.has(t.traderId)) dedup.set(t.traderId, t);
+          }
+          return Array.from(dedup.values());
+        } catch {
+          return page1Traders;
+        }
+      } finally {
+        if (isKeywordSearch) {
+          activePriorityBinanceSearchCount = Math.max(0, activePriorityBinanceSearchCount - 1);
+        }
+      }
     };
-    inflight = fetchBinanceWithRetry(
-      bodyPayload,
-      isKeywordSearch ? effectiveTimeRange : period,
-      Boolean(params.forceRefresh)
-    );
+    inflight = runBinanceQuery();
     binanceInflight.set(cacheKey, inflight);
   }
 
@@ -1715,10 +1881,22 @@ export interface ParsedLeadTraderQuery {
   isNumericId: boolean;
   isHexId: boolean;
   isDirectId: boolean;
+  isAlphanumericCodeCandidate?: boolean;
+  looksLikeAccountUid?: boolean;
 }
 
 export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQuery {
-  const raw = String(rawInput || '').trim();
+  // 清洗零宽字符/BOM 与常见复制前缀（如 "带单ID: 4123..."、"uniqueCode: ..."）
+  const cleanedRaw = String(rawInput || '')
+    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, '')
+    .trim();
+  const raw = cleanedRaw
+    .replace(
+      /^(?:带单(?:员)?(?:ID|编号|号)|项目(?:ID|编号)|UID|ID|portfolioId|leadPortfolioId|uniqueCode|uniqueName)\s*[:：=]\s*/i,
+      ''
+    )
+    .trim();
+
   if (!raw) {
     return {
       raw: '',
@@ -1730,10 +1908,10 @@ export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQu
     };
   }
 
-  // 1. 尝试识别币安 / 欧易带单员分享链接
+  // 1. 尝试识别币安 / 欧易带单员分享链接（含私域/邀请链接）
   const looksLikeUrl =
     /^https?:\/\//i.test(raw) ||
-    /(?:binance\.com|okx\.com|lead-details|copy-trading\/account|portfolioId=|uniqueCode=)/i.test(
+    /(?:binance\.com|okx\.com|lead-details|copy-trading\/account|copy-trading\/private|portfolioId=|leadPortfolioId=|uniqueCode=)/i.test(
       raw
     );
 
@@ -1755,13 +1933,14 @@ export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQu
       '';
     const bnPathMatch =
       fullStr.match(/\/lead-details\/(\d{6,24})/i) ||
+      fullStr.match(/\/copy-trading\/private\/(\d{6,24})/i) ||
       fullStr.match(/[?&](?:leadPortfolioId|portfolioId)=(\d{6,24})/i) ||
       (host.includes('binance') ? fullStr.match(/\b(\d{12,24})\b/) : null);
     const bnId = /^\d{6,24}$/.test(bnParamId)
       ? bnParamId
       : bnPathMatch?.[1] || '';
 
-    if (bnId && (host.includes('binance') || /lead-details|portfolioId/i.test(fullStr))) {
+    if (bnId && (host.includes('binance') || /lead-details|portfolioId|copy-trading\/private/i.test(fullStr))) {
       return {
         raw,
         queryType: 'URL',
@@ -1776,16 +1955,16 @@ export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQu
     // 欧易 URL 提取 uniqueCode
     const okxParamCode = parsedUrl?.searchParams.get('uniqueCode') || '';
     const okxPathMatch =
-      fullStr.match(/\/copy-trading\/account\/([0-9a-zA-Z_-]{8,32})/i) ||
-      fullStr.match(/[?&]uniqueCode=([0-9a-zA-Z_-]{8,32})/i) ||
+      fullStr.match(/\/copy-trading\/(?:account|private|trader)\/([0-9a-zA-Z_-]{6,64})/i) ||
+      fullStr.match(/[?&]uniqueCode=([0-9a-zA-Z_-]{6,64})/i) ||
       (host.includes('okx')
         ? fullStr.match(/\b([0-9a-fA-F]{12,24})\b/) || fullStr.match(/\b(\d{12,24})\b/)
         : null);
-    const okxCode = /^[0-9a-zA-Z_-]{8,32}$/.test(okxParamCode)
+    const okxCode = /^[0-9a-zA-Z_-]{6,64}$/.test(okxParamCode)
       ? okxParamCode
       : okxPathMatch?.[1] || '';
 
-    if (okxCode && (host.includes('okx') || /\/account\/|uniqueCode/i.test(fullStr))) {
+    if (okxCode && (host.includes('okx') || /\/account\/|\/private\/|\/trader\/|uniqueCode/i.test(fullStr))) {
       const isNum = /^\d+$/.test(okxCode);
       const isHex = !isNum && /^[0-9a-fA-F]{8,32}$/.test(okxCode);
       return {
@@ -1800,7 +1979,42 @@ export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQu
     }
   }
 
-  // 2. 纯 ID 识别
+  // 2. 纯 ID 识别（兼顾从带单分享文案中提取嵌入的长数字 ID 或 16 位 Hex uniqueCode，如 "带单号：5150593587398540544，"）
+  const embeddedLongNumericId =
+    !/^\d+$/.test(raw) && raw.match(/(?:^|[^\dA-Za-z])(\d{15,24})(?:$|[^\dA-Za-z])/)?.[1];
+  if (embeddedLongNumericId) {
+    const hintsBinance = /binance|币安|portfolioId|leadPortfolioId/i.test(raw);
+    const hintsOkx = /okx|欧易|uniqueCode/i.test(raw);
+    return {
+      raw,
+      queryType: 'ID',
+      searchTerm: embeddedLongNumericId,
+      ...(hintsBinance && !hintsOkx
+        ? { resolvedExchange: 'BINANCE' as const }
+        : hintsOkx && !hintsBinance
+          ? { resolvedExchange: 'OKX' as const }
+          : {}),
+      isNumericId: true,
+      isHexId: false,
+      isDirectId: true,
+    };
+  }
+
+  const embeddedHexId =
+    !/^[0-9a-fA-F]{12,24}$/.test(raw) &&
+    raw.match(/(?:^|[^0-9a-fA-F])([0-9a-fA-F]{16})(?:$|[^0-9a-fA-F])/)?.[1];
+  if (embeddedHexId && /[a-fA-F]/.test(embeddedHexId) && /\d/.test(embeddedHexId)) {
+    return {
+      raw,
+      queryType: 'ID',
+      searchTerm: embeddedHexId,
+      resolvedExchange: 'OKX',
+      isNumericId: false,
+      isHexId: true,
+      isDirectId: true,
+    };
+  }
+
   const isNumericId = /^\d{6,24}$/.test(raw);
   const isHexId = !isNumericId && /^[0-9a-fA-F]{12,24}$/.test(raw);
   if (isNumericId || isHexId) {
@@ -1812,17 +2026,25 @@ export function parseLeadTraderSearchInput(rawInput: string): ParsedLeadTraderQu
       isNumericId,
       isHexId,
       isDirectId: true,
+      looksLikeAccountUid: isNumericId && /^\d{7,11}$/.test(raw),
     };
   }
 
-  // 3. 普通中英文昵称关键词
+  // 3. 普通中英文昵称关键词（同步标记非纯 Hex 的欧易 uniqueCode 候选以便关键词未命中时兜底直查）
+  const normalizedTerm = raw.startsWith('@') && raw.length > 1 ? raw.slice(1).trim() : raw;
+  const isAlphanumericCodeCandidate =
+    /^[A-Za-z0-9_-]{8,32}$/.test(normalizedTerm) &&
+    /[A-Za-z]/.test(normalizedTerm) &&
+    /\d/.test(normalizedTerm);
+
   return {
     raw,
     queryType: 'KEYWORD',
-    searchTerm: raw,
+    searchTerm: normalizedTerm || raw,
     isNumericId: false,
     isHexId: false,
     isDirectId: false,
+    ...(isAlphanumericCodeCandidate ? { isAlphanumericCodeCandidate: true } : {}),
   };
 }
 
@@ -1849,22 +2071,24 @@ async function fetchBinanceTraderById(
   }
 
   const runDirectFetch = async (): Promise<StandardizedLeadTrader | null> => {
-    const detail = await fetchBinanceLeadPortfolioDetailDirect(cleanId, {
-      timeoutMs: 7000,
-      forceRefresh,
-    });
-  if (!detail.success) {
-    if (detail.rateLimited) {
-      throw new BinanceRateLimitError(
-        detail.error || BINANCE_RATE_LIMIT_FRIENDLY_MSG,
-        detail.cooldownRemainingMs || 30_000
-      );
-    }
-    if (detail.status === 200 || detail.status === 404 || detail.status === 400) {
-      directTraderIdCache.set(cacheKey, { trader: null, expiresAt: Date.now() + 30_000 });
-    }
-    return null;
-  }
+    activePriorityBinanceSearchCount += 1;
+    try {
+      const detail = await fetchBinanceLeadPortfolioDetailDirect(cleanId, {
+        timeoutMs: 7000,
+        forceRefresh,
+      });
+      if (!detail.success) {
+        if (detail.rateLimited) {
+          throw new BinanceRateLimitError(
+            detail.error || BINANCE_RATE_LIMIT_FRIENDLY_MSG,
+            detail.cooldownRemainingMs || 30_000
+          );
+        }
+        if (detail.status === 404) {
+          directTraderIdCache.set(cacheKey, { trader: null, expiresAt: Date.now() + 8_000 });
+        }
+        return null;
+      }
 
   let perfData: any = null;
   if (!getBinanceRateLimitState().active) {
@@ -1909,7 +2133,7 @@ async function fetchBinanceTraderById(
     startTime: detail.startTime ?? null,
     currentCopyCount: detail.currentCopyCount ?? 0,
     maxCopyCount: detail.maxCopyCount ?? 0,
-    positionShow: Boolean(detail.positionShow),
+    positionShow: detail.positionShow,
     portfolioType: detail.portfolioType,
     publicLeadPortfolioId: detail.publicLeadPortfolioId ?? null,
     leadTraderEquity: detail.leadTraderEquity ?? null,
@@ -1945,6 +2169,9 @@ async function fetchBinanceTraderById(
       });
     }
     return mapped;
+    } finally {
+      activePriorityBinanceSearchCount = Math.max(0, activePriorityBinanceSearchCount - 1);
+    }
   };
 
   const inflightPromise = runDirectFetch();
@@ -2022,23 +2249,25 @@ async function fetchOkxTraderById(
     throw new Error('OKX 公开接口触发限流 (50011)，请稍后再试');
   }
 
-  const statsOk =
-    Boolean(statsRes?.ok) &&
-    (statsRes?.data?.code === '0' || statsRes?.data?.code === 0) &&
-    Array.isArray(statsRes?.data?.data) &&
-    statsRes.data.data.length > 0;
-  const pnlOk =
-    Boolean(pnlRes?.ok) &&
-    (pnlRes?.data?.code === '0' || pnlRes?.data?.code === 0) &&
-    Array.isArray(pnlRes?.data?.data) &&
-    pnlRes.data.data.length > 0;
+  const statsApiOk =
+    Boolean(statsRes?.ok) && (statsRes?.data?.code === '0' || statsRes?.data?.code === 0);
+  const pnlApiOk =
+    Boolean(pnlRes?.ok) && (pnlRes?.data?.code === '0' || pnlRes?.data?.code === 0);
+  const posApiOk =
+    Boolean(posRes?.ok) && (posRes?.data?.code === '0' || posRes?.data?.code === 0);
 
-  if (!statsOk && !pnlOk) {
+  const statsOk =
+    statsApiOk && Array.isArray(statsRes?.data?.data) && statsRes.data.data.length > 0;
+  const pnlOk =
+    pnlApiOk && Array.isArray(pnlRes?.data?.data) && pnlRes.data.data.length > 0;
+
+  // 允许刚开通尚未产生曲线点或平仓记录的合法 uniqueCode（接口返回 code='0' 即视为有效带单号）
+  if (!statsOk && !pnlOk && !(posApiOk && (statsApiOk || pnlApiOk))) {
     if (
       String(statsRes?.data?.code || '') === '51000' ||
       String(pnlRes?.data?.code || '') === '51000'
     ) {
-      directTraderIdCache.set(cacheKey, { trader: null, expiresAt: Date.now() + 30_000 });
+      directTraderIdCache.set(cacheKey, { trader: null, expiresAt: Date.now() + 10_000 });
     }
     return null;
   }
@@ -2048,9 +2277,27 @@ async function fetchOkxTraderById(
 
   const posCode = String(posRes?.data?.code || '');
   const posMsg = String(posRes?.data?.msg || posRes?.data?.message || '');
+  const posHttpStatus = Number(posRes?.status || 0);
+  const copyModeLower = String(statObj?.copyMode || statObj?.leadMode || '').toLowerCase();
+  const isPrivateOkx = Boolean(
+    statObj?.isPrivate === true ||
+      statObj?.inviteOnly === true ||
+      copyModeLower === 'private' ||
+      posCode === '51008' ||
+      /private|invite/i.test(posMsg)
+  );
   const isPosHidden =
-    posCode === '51008' || /private|hidden|not public|未公开|隐藏/i.test(posMsg);
+    isPrivateOkx ||
+    posCode === '51008' ||
+    posHttpStatus === 401 ||
+    posHttpStatus === 403 ||
+    /private|hidden|not public|permission|forbidden|unauthorized|未公开|隐藏|权限/i.test(posMsg);
   const isPositionPublic = !isPosHidden;
+  const privateDetectReason = isPrivateOkx
+    ? copyModeLower === 'private' || statObj?.isPrivate === true || statObj?.inviteOnly === true
+      ? '欧易带单项目类型为私域带单 (private)，需邀请码并在欧易 App/Web 用小号受邀加入'
+      : `欧易公开持仓接口受限 (${posCode || posMsg || '51008'})，若为私域带单请填写邀请码并在欧易 App 受邀加入`
+    : undefined;
 
   const sortedPoints = pnlCurve
     .map((p: any) => ({
@@ -2115,11 +2362,26 @@ async function fetchOkxTraderById(
     calmarRatio,
   });
 
+  let knownNickname = String(statObj?.nickName || statObj?.nickname || '').trim() || `OKX_${cleanCode.slice(0, 8)}`;
+  let knownAvatar = '';
+  let cachedIsPrivate = false;
+  const codeLower = cleanCode.toLowerCase();
+  for (const entry of okxCache.values()) {
+    const matched = entry.data.find((item) => item.traderId.toLowerCase() === codeLower);
+    if (matched) {
+      if (matched.nickname) knownNickname = matched.nickname;
+      if (matched.avatar) knownAvatar = matched.avatar;
+      if (matched.isPrivate) cachedIsPrivate = true;
+      break;
+    }
+  }
+
+  const finalIsPrivate = isPrivateOkx || cachedIsPrivate;
   const trader: StandardizedLeadTrader = {
     exchange: 'OKX',
     traderId: cleanCode,
-    nickname: `OKX_${cleanCode.slice(0, 8)}`,
-    avatar: '',
+    nickname: knownNickname,
+    avatar: knownAvatar,
     period,
     periodRoi,
     ...(curveStats.roi7d !== undefined ? { roi7d: curveStats.roi7d } : {}),
@@ -2138,6 +2400,14 @@ async function fetchOkxTraderById(
       leadTraderEquity !== null && leadTraderEquity > 0 ? round2(leadTraderEquity) : null,
     aiTags,
     aiSummary,
+    ...(finalIsPrivate
+      ? {
+          isPrivate: true,
+          privateDetectReason:
+            privateDetectReason ||
+            '欧易带单项目类型为私域带单 (private)，需邀请码并在欧易 App/Web 用小号受邀加入',
+        }
+      : {}),
   };
 
   directTraderIdCache.set(cacheKey, {
@@ -2458,9 +2728,10 @@ async function executeSearchLeadTraders(
   const searchTermLower = searchTerm.toLowerCase();
   const isActiveSearch = parsedQuery.queryType !== 'NONE';
 
-  // 若 URL 明确指明了交易所（如粘贴了币安或欧易主页链接），自动路由到目标交易所
+  // 若 URL 或典型 16 位 Hex ID 明确指明了交易所，自动路由到目标交易所防止跨平台空转
   const exchangeFilter: SearchExchangeFilter =
-    parsedQuery.queryType === 'URL' && parsedQuery.resolvedExchange
+    (parsedQuery.queryType === 'URL' || (parsedQuery.queryType === 'ID' && parsedQuery.isHexId)) &&
+    parsedQuery.resolvedExchange
       ? parsedQuery.resolvedExchange
       : requestedExchangeFilter;
 
@@ -2597,6 +2868,7 @@ async function executeSearchLeadTraders(
             rawQuery: rawKeyword,
             ...(parsedQuery.isDirectId ? { resolvedId: parsedQuery.searchTerm } : {}),
             ...(parsedQuery.resolvedExchange ? { resolvedExchange: parsedQuery.resolvedExchange } : {}),
+            ...(parsedQuery.looksLikeAccountUid ? { looksLikeAccountUid: true } : {}),
             bypassedFilters: isActiveSearch,
           },
         };
@@ -2680,8 +2952,10 @@ async function executeSearchLeadTraders(
     }
   }
 
-  // 🔎 链接 / 任意 ID 精准直查：若用户输入了链接或纯数字/16进制 ID 且列表未命中，自动直连单人详情接口补全卡片
-  if (parsedQuery.isDirectId) {
+  // 🔎 链接 / 任意 ID（含非纯 Hex 字母数字组合码）精准直查：若列表未命中，自动直连单人详情接口补全卡片
+  const shouldTryDirectLookup =
+    parsedQuery.isDirectId || Boolean(parsedQuery.isAlphanumericCodeCandidate);
+  if (shouldTryDirectLookup) {
     const hasExactInMerged = merged.some(
       (t) =>
         t.traderId.toLowerCase() === searchTermLower &&
@@ -2691,10 +2965,12 @@ async function executeSearchLeadTraders(
       const directTasks: Array<Promise<void>> = [];
 
       const shouldQueryBinance =
+        parsedQuery.isDirectId &&
         (exchangeFilter === 'ALL' || exchangeFilter === 'BINANCE') &&
         parsedQuery.isNumericId &&
         (!parsedQuery.resolvedExchange || parsedQuery.resolvedExchange === 'BINANCE');
       const shouldQueryOkx =
+        (parsedQuery.isDirectId || Boolean(parsedQuery.isAlphanumericCodeCandidate)) &&
         (exchangeFilter === 'ALL' || exchangeFilter === 'OKX') &&
         (!parsedQuery.resolvedExchange || parsedQuery.resolvedExchange === 'OKX');
 
@@ -2727,7 +3003,7 @@ async function executeSearchLeadTraders(
               }
             })
             .catch((err: any) => {
-              if (!exchangeErrors.OKX) {
+              if (parsedQuery.isDirectId && !exchangeErrors.OKX) {
                 exchangeErrors.OKX = err?.message || 'OKX 单人详情直查失败';
               }
             })
@@ -2867,6 +3143,7 @@ async function executeSearchLeadTraders(
       rawQuery: rawKeyword,
       ...(parsedQuery.isDirectId ? { resolvedId: parsedQuery.searchTerm } : {}),
       ...(parsedQuery.resolvedExchange ? { resolvedExchange: parsedQuery.resolvedExchange } : {}),
+      ...(parsedQuery.looksLikeAccountUid ? { looksLikeAccountUid: true } : {}),
       bypassedFilters: isActiveSearch,
     },
   };
@@ -2976,6 +3253,7 @@ async function fetchOkxPublicPositions(
         positions: [],
         fromCache: false,
         fetchedAt,
+        rateLimited: true,
         errorMessage: msg,
         error: msg,
       };
@@ -3006,6 +3284,7 @@ async function fetchOkxPublicPositions(
           positions: [],
           fromCache: false,
           fetchedAt,
+          rateLimited: true,
           errorMessage: msg,
           error: msg,
         };
@@ -3020,11 +3299,16 @@ async function fetchOkxPublicPositions(
 
     if (!usedPayload) {
       const msg = res?.data?.msg || res?.data?.message || `HTTP ${res?.status || 'ERR'}`;
+      const httpStatus = Number(res?.status || 0);
       const isHidden =
         String(res?.data?.code || '') === '51008' ||
-        /private|hidden|not public|未公开|隐藏/i.test(String(msg));
+        httpStatus === 401 ||
+        httpStatus === 403 ||
+        /private|hidden|not public|permission|forbidden|unauthorized|未公开|隐藏|权限/i.test(
+          String(msg)
+        );
       const formatted = isHidden
-        ? `该带单员未公开实时持仓（${msg}）`
+        ? `带单员已隐藏持仓/权限受限（${msg}）`
         : `欧易公开持仓查询失败：${msg}`;
       return {
         success: false,
@@ -3366,7 +3650,8 @@ export async function fetchBinanceLeadPortfolioDetailDirect(
       dObj && dObj.positionShow !== undefined && dObj.positionShow !== null
         ? dObj.positionShow === true ||
           dObj.positionShow === 1 ||
-          dObj.positionShow === 'true'
+          dObj.positionShow === 'true' ||
+          dObj.positionShow === '1'
         : undefined;
     const portfolioType =
       dObj && typeof dObj.portfolioType === 'string' && dObj.portfolioType.trim()
@@ -3385,7 +3670,7 @@ export async function fetchBinanceLeadPortfolioDetailDirect(
         startTime,
         currentCopyCount,
         maxCopyCount,
-        positionShow: Boolean(positionShow),
+        positionShow,
         portfolioType,
         publicLeadPortfolioId,
         leadTraderEquity,

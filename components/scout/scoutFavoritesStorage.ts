@@ -31,6 +31,9 @@ export interface FavoriteLeadTraderItem {
   leadTraderEquity?: number | null;
   aiTags?: string[];
   aiSummary?: string;
+  isPrivate?: boolean;
+  inviteCode?: string;
+  privateDetectReason?: string;
   note: string;
   favoritedAt: number;
   lastUpdatedAt: number;
@@ -154,6 +157,9 @@ export function buildFavoriteFromTrader(
         : existing?.leadTraderEquity ?? null,
     aiTags: Array.isArray(trader.aiTags) ? trader.aiTags : existing?.aiTags,
     aiSummary: trader.aiSummary || existing?.aiSummary,
+    isPrivate: trader.isPrivate ?? existing?.isPrivate,
+    inviteCode: trader.inviteCode?.trim() || existing?.inviteCode,
+    privateDetectReason: trader.privateDetectReason || existing?.privateDetectReason,
     note: existing?.note ?? '',
     favoritedAt: existing?.favoritedAt ?? now,
     lastUpdatedAt: now,
@@ -187,6 +193,9 @@ export function favoriteToStandardizedTrader(
     leadTraderEquity: fav.leadTraderEquity ?? null,
     aiTags: fav.aiTags,
     aiSummary: fav.aiSummary,
+    ...(fav.isPrivate ? { isPrivate: true } : {}),
+    ...(fav.inviteCode ? { inviteCode: fav.inviteCode } : {}),
+    ...(fav.privateDetectReason ? { privateDetectReason: fav.privateDetectReason } : {}),
   };
 }
 

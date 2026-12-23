@@ -70,22 +70,86 @@ export function formatFetchErrorMessage(
   return msg || fallback;
 }
 
+export function parseRetryAfterMs(resp: Response, maxMs = 60000): number | null {
+  try {
+    const raw = resp.headers?.get?.('Retry-After');
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(maxMs, Math.ceil(seconds * 1000));
+    }
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+      const delta = dateMs - Date.now();
+      if (delta > 0) return Math.min(maxMs, delta);
+    }
+  } catch {}
+  return null;
+}
+
+const HEALTH_PROBE_MIN_INTERVAL_MS = 3000;
+const HEALTH_429_BASE_COOLDOWN_MS = 10000;
+const HEALTH_429_MAX_COOLDOWN_MS = 60000;
+
+let healthProbeInFlight: Promise<boolean> | null = null;
+let lastHealthProbeAt = 0;
+let lastHealthProbeResult = true;
+let healthCooldownUntil = 0;
+let healthConsecutive429 = 0;
+
 async function probeLocalBackendHealth(): Promise<boolean> {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') return false;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? window.setTimeout(() => controller.abort(), 2000) : null;
-  try {
-    const resp = await fetch(resolveApiUrl('/api/health'), {
-      method: 'GET',
-      cache: 'no-store',
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    return resp.ok;
-  } catch {
-    return false;
-  } finally {
-    if (timer !== null) window.clearTimeout(timer);
+  const now = Date.now();
+  if (now < healthCooldownUntil) {
+    // 429 冷却期内说明网关/服务可达但限流中，不继续发探针刺激 429
+    return true;
   }
+  if (healthProbeInFlight) {
+    return healthProbeInFlight;
+  }
+  if (now - lastHealthProbeAt < HEALTH_PROBE_MIN_INTERVAL_MS) {
+    return lastHealthProbeResult;
+  }
+
+  lastHealthProbeAt = now;
+  const task = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 2500) : null;
+    try {
+      const resp = await fetch(resolveApiUrl('/api/health'), {
+        method: 'GET',
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (resp.status === 429) {
+        healthConsecutive429 += 1;
+        const retryAfter = parseRetryAfterMs(resp, HEALTH_429_MAX_COOLDOWN_MS) ?? 0;
+        const expWait = Math.min(
+          HEALTH_429_MAX_COOLDOWN_MS,
+          HEALTH_429_BASE_COOLDOWN_MS * Math.pow(2, Math.max(0, healthConsecutive429 - 1))
+        );
+        healthCooldownUntil = Date.now() + Math.max(expWait, retryAfter);
+        lastHealthProbeResult = true;
+        return true;
+      }
+      if (resp.ok) {
+        healthConsecutive429 = 0;
+        healthCooldownUntil = 0;
+      }
+      lastHealthProbeResult = resp.ok;
+      return resp.ok;
+    } catch {
+      lastHealthProbeResult = false;
+      return false;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+      healthProbeInFlight = null;
+    }
+  })();
+
+  healthProbeInFlight = task;
+  return task;
 }
 
 export async function resilientFetch(

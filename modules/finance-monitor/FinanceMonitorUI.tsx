@@ -6,7 +6,7 @@ import { GlobalActionsPanel } from './components/GlobalActionsPanel';
 import { useFinanceMonitorLogic } from './useFinanceMonitorLogic';
 
 export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({ 
-    account, positions, realPrices, isSimulating, 
+    account, positions, tradeLogs, realPrices, isSimulating, 
     onToggleSimulation, onBatchClose, onOpenTradeModal, onResetBalance, networkStatus, isOnline,
     settings, onOpenScanner, onUpdateSettings
 }) => {
@@ -50,6 +50,9 @@ export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({
                     settings={settings}
                     onOpenScanner={onOpenScanner}
                     onUpdateSettings={onUpdateSettings}
+                    positions={positions}
+                    tradeLogs={tradeLogs}
+                    realPrices={realPrices}
                 />
             </div>
         </div>

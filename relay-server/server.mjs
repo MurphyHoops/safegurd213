@@ -208,16 +208,27 @@ function buildAiProfile({ periodRoi, winRate, maxDrawdown, leadDays, copyTraderP
 }
 
 function parseSearchInput(rawInput) {
-  const raw = String(rawInput || '').trim();
+  const cleanedRaw = String(rawInput || '')
+    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, '')
+    .trim();
+  const raw = cleanedRaw
+    .replace(
+      /^(?:带单(?:员)?(?:ID|编号|号)|项目(?:ID|编号)|UID|ID|portfolioId|leadPortfolioId|uniqueCode|uniqueName)\s*[:：=]\s*/i,
+      ''
+    )
+    .trim();
   if (!raw) {
     return { raw: '', queryType: 'NONE', searchTerm: '', isDirectId: false, isNumericId: false };
   }
   const looksLikeUrl =
     /^https?:\/\//i.test(raw) ||
-    /(?:binance\.com|okx\.com|lead-details|copy-trading\/account|portfolioId=|uniqueCode=)/i.test(raw);
+    /(?:binance\.com|okx\.com|lead-details|copy-trading\/account|copy-trading\/private|portfolioId=|leadPortfolioId=|uniqueCode=)/i.test(
+      raw
+    );
   if (looksLikeUrl) {
     const bnMatch =
       raw.match(/\/lead-details\/(\d{6,24})/i) ||
+      raw.match(/\/copy-trading\/private\/(\d{6,24})/i) ||
       raw.match(/[?&](?:leadPortfolioId|portfolioId)=(\d{6,24})/i);
     if (bnMatch?.[1]) {
       return {
@@ -230,7 +241,7 @@ function parseSearchInput(rawInput) {
       };
     }
     const okxMatch =
-      raw.match(/\/copy-trading\/account\/([0-9a-zA-Z_-]{8,32})/i) ||
+      raw.match(/\/copy-trading\/(?:account|private)\/([0-9a-zA-Z_-]{8,32})/i) ||
       raw.match(/[?&]uniqueCode=([0-9a-zA-Z_-]{8,32})/i);
     if (okxMatch?.[1]) {
       return {
@@ -242,6 +253,37 @@ function parseSearchInput(rawInput) {
         isNumericId: /^\d+$/.test(okxMatch[1]),
       };
     }
+  }
+  const embeddedLongNumericId =
+    !/^\d+$/.test(raw) && raw.match(/(?:^|[^\dA-Za-z])(\d{15,24})(?:$|[^\dA-Za-z])/)?.[1];
+  if (embeddedLongNumericId) {
+    const hintsBinance = /binance|币安|portfolioId|leadPortfolioId/i.test(raw);
+    const hintsOkx = /okx|欧易|uniqueCode/i.test(raw);
+    return {
+      raw,
+      queryType: 'ID',
+      searchTerm: embeddedLongNumericId,
+      ...(hintsBinance && !hintsOkx
+        ? { resolvedExchange: 'BINANCE' }
+        : hintsOkx && !hintsBinance
+          ? { resolvedExchange: 'OKX' }
+          : {}),
+      isDirectId: true,
+      isNumericId: true,
+    };
+  }
+  const embeddedHexId =
+    !/^[0-9a-fA-F]{12,24}$/.test(raw) &&
+    raw.match(/(?:^|[^0-9a-fA-F])([0-9a-fA-F]{16})(?:$|[^0-9a-fA-F])/)?.[1];
+  if (embeddedHexId && /[a-fA-F]/.test(embeddedHexId) && /\d/.test(embeddedHexId)) {
+    return {
+      raw,
+      queryType: 'ID',
+      searchTerm: embeddedHexId,
+      resolvedExchange: 'OKX',
+      isDirectId: true,
+      isNumericId: false,
+    };
   }
   const isNumericId = /^\d{6,24}$/.test(raw);
   const isHexId = !isNumericId && /^[0-9a-fA-F]{12,24}$/.test(raw);
@@ -255,7 +297,8 @@ function parseSearchInput(rawInput) {
       isNumericId,
     };
   }
-  return { raw, queryType: 'KEYWORD', searchTerm: raw, isDirectId: false, isNumericId: false };
+  const normalizedTerm = raw.startsWith('@') && raw.length > 1 ? raw.slice(1).trim() : raw;
+  return { raw, queryType: 'KEYWORD', searchTerm: normalizedTerm || raw, isDirectId: false, isNumericId: false };
 }
 
 // ============================================================================
@@ -1068,7 +1111,18 @@ const server = http.createServer(async (req, res) => {
       const fromCache = { OKX: memoryHits.length > 0, BINANCE: memoryHits.length > 0 };
       const exchangeErrors = {};
 
-      if (mergedMap.size === 0 || forceRefresh) {
+      const hasExactMemoryMatch = Array.from(mergedMap.values()).some(
+        (t) =>
+          t.traderId.toLowerCase() === termLower ||
+          t.nickname.toLowerCase() === termLower
+      );
+      const needsRemoteQuery =
+        forceRefresh ||
+        mergedMap.size === 0 ||
+        (parsed.isDirectId && !hasExactMemoryMatch) ||
+        (!parsed.isDirectId && !hasExactMemoryMatch);
+
+      if (needsRemoteQuery) {
         const tasks = [];
         if (parsed.isDirectId) {
           if (

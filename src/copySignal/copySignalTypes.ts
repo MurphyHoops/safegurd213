@@ -23,6 +23,35 @@ export type ScoutCooperationMode =
   | 'SINGLE_TRADER_MULTI_SCOUT'
   | 'MULTI_TRADER_SINGLE_SCOUT';
 export type FollowTargetStatus = 'ACTIVE' | 'PAUSED' | 'DRAINING_CLOSE_ONLY';
+export type PrivateFollowVerifyStatus =
+  | 'UNVERIFIED'
+  | 'NEEDS_INVITE_CODE'
+  | 'VERIFYING'
+  | 'VERIFIED_FOLLOWING'
+  | 'NOT_EFFECTIVE'
+  | 'CANNOT_AUTO_VERIFY';
+
+export interface PrivateFollowVerifyResult {
+  status: Exclude<PrivateFollowVerifyStatus, 'UNVERIFIED' | 'VERIFYING'>;
+  headline: string;
+  message: string;
+  checkedAt: number;
+  details?: {
+    exchange: LockedScoutExchange;
+    traderId: string;
+    hasInviteCode: boolean;
+    portfolioType?: string;
+    positionShow?: boolean;
+    copyWalletUsdt?: number | null;
+    fapiAvailUsdt?: number | null;
+    matchedBy?: string;
+    activePositionCount?: number;
+    followedLeadsCount?: number;
+    okxSeenIp?: string | null;
+    expectedEgressIp?: string | null;
+  };
+}
+
 export type ScoutSizingMode = 'FIXED_NOTIONAL' | 'MIRROR_1_TO_1' | 'PROPORTIONAL';
 export type ScoutMinNotionalPolicy = 'SKIP' | 'PAD_TO_MIN';
 
@@ -47,6 +76,10 @@ export interface FollowTargetConfig {
   isPrivate?: boolean;
   inviteCode?: string;
   privateDetectReason?: string;
+  privateVerifyStatus?: PrivateFollowVerifyStatus;
+  privateVerifyMessage?: string;
+  privateVerifiedAt?: number;
+  privateVerifyMatchedBy?: string;
 }
 
 export interface ArchivedFollowTargetRecord {
@@ -591,7 +624,7 @@ export function parseLeadInviteInput(raw: string): ParsedLeadInviteInput {
   let extractedExchange: LockedScoutExchange | undefined;
   if (host.includes('binance') || /lead-details|portfolioId/i.test(rawInput)) {
     extractedExchange = 'BINANCE';
-  } else if (host.includes('okx') || /copy-trading\/account|uniqueCode/i.test(rawInput)) {
+  } else if (host.includes('okx') || /copy-trading\/(?:account|private|trader)|uniqueCode/i.test(rawInput)) {
     extractedExchange = 'OKX';
   }
 
@@ -608,9 +641,9 @@ export function parseLeadInviteInput(raw: string): ParsedLeadInviteInput {
 
     const okxParam = parsedUrl?.searchParams.get('uniqueCode') || '';
     const okxMatch =
-      rawInput.match(/\/copy-trading\/account\/([0-9a-zA-Z_-]{8,32})/i) ||
-      rawInput.match(/[?&]uniqueCode=([0-9a-zA-Z_-]{8,32})/i);
-    const okxId = /^[0-9a-zA-Z_-]{8,32}$/.test(okxParam) ? okxParam : okxMatch?.[1] || '';
+      rawInput.match(/\/copy-trading\/(?:account|private|trader)\/([0-9a-zA-Z_-]{6,64})/i) ||
+      rawInput.match(/[?&]uniqueCode=([0-9a-zA-Z_-]{6,64})/i);
+    const okxId = /^[0-9a-zA-Z_-]{6,64}$/.test(okxParam) ? okxParam : okxMatch?.[1] || '';
 
     if (bnId && (!okxId || extractedExchange === 'BINANCE')) {
       extractedTraderId = bnId;

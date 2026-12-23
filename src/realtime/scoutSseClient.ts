@@ -8,7 +8,14 @@
 
 import { resolveApiUrl } from '../utils/apiFetch';
 
-export type ScoutSseEventKind = 'connected' | 'monitor' | 'live' | 'sim' | 'main_binance' | 'main_okx';
+export type ScoutSseEventKind =
+  | 'connected'
+  | 'monitor'
+  | 'live'
+  | 'sim'
+  | 'scout_records'
+  | 'main_binance'
+  | 'main_okx';
 
 export interface ScoutSseMessage {
   kind: ScoutSseEventKind;

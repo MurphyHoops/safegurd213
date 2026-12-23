@@ -32,6 +32,17 @@ interface Props {
     scanningSymbols?: Record<string, string>;
     diagnostics?: Record<string, TimeframeDiagnosticRecord>;
     totalScanCount?: number;
+    scanStats?: {
+        ok: number;
+        failed: number;
+        retried: number;
+        perTfOk?: Record<string, number>;
+        perTfFailed?: Record<string, number>;
+        lastError?: string;
+        lastErrorTf?: string;
+        lastErrorSymbol?: string;
+        lastErrorAt?: number;
+    };
     onRemoveItem: (symbol: string) => void;
     onClearItems: () => void;
     activePositions?: any[];
@@ -46,7 +57,7 @@ const getTfWeight = (tf: string) => {
     return idx !== -1 ? idx : 99;
 };
 
-const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, onRemoveItem, onClearItems, activePositions, onDiagnoseSingleSymbol, executeTradeSafe, strategyId }) => {
+const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', config, setConfig, scanConfig, setScanConfig, countdowns, tfCounts, activeFilterTf, isLocked, onTfInteraction, filteredList2, allList2, setChartData, pollingStatus, activeScanTfs, scanningSymbols, diagnostics, totalScanCount = 0, scanStats, onRemoveItem, onClearItems, activePositions, onDiagnoseSingleSymbol, executeTradeSafe, strategyId }) => {
     
     // Auto History Logger for List 2 (Grand Crossing) - track all active signals across all timeframes
     useAutoHistoryLogger('LIST2', allList2 || filteredList2 || []);
@@ -155,12 +166,13 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                 item.groupedResults.forEach(r => {
                     if (r.direction && isResultEligibleForPopup(r, mode)) {
                         const tf = r.tf || item.tf || '15m';
-                        seenSignalKeysRef.current.add(`${norm}-${tf}-${r.direction}:${mode}`);
+                        const sigT = r.signalTime || r.triggerBarTime || (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+                        seenSignalKeysRef.current.add(`${norm}-${tf}-${r.direction}-${sigT}:${mode}`);
                     }
                 });
             } else if (item.direction && isLegacyItemEligibleForPopup(item, mode)) {
                 const tf = item.tf || '15m';
-                seenSignalKeysRef.current.add(`${norm}-${tf}-${item.direction}:${mode}`);
+                seenSignalKeysRef.current.add(`${norm}-${tf}-${item.direction}-0:${mode}`);
             } else if (isLegacyItemEligibleForPopup(item, mode)) {
                 seenSignalKeysRef.current.add(`${norm}:${mode}`);
             }
@@ -220,7 +232,8 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
 
                     const dir = r.direction || 'LONG';
                     const tf = r.tf || item.tf || '15m';
-                    const signalKey = `${norm}-${tf}-${dir}:${autoPopupMode}`;
+                    const sigT = r.signalTime || r.triggerBarTime || (r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : 0);
+                    const signalKey = `${norm}-${tf}-${dir}-${sigT}:${autoPopupMode}`;
 
                     if (!seenSignalKeysRef.current.has(signalKey)) {
                         seenSignalKeysRef.current.add(signalKey);
@@ -253,7 +266,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
             } else if (isLegacyItemEligibleForPopup(item, autoPopupMode)) {
                 const dir = item.direction || 'LONG';
                 const tf = item.tf || '15m';
-                const signalKey = `${norm}-${tf}-${dir}:${autoPopupMode}`;
+                const signalKey = `${norm}-${tf}-${dir}-0:${autoPopupMode}`;
                 if (!seenSignalKeysRef.current.has(signalKey)) {
                     seenSignalKeysRef.current.add(signalKey);
                     const isDirectionMatch = viewMode === 'ALL' || viewMode === dir;
@@ -452,10 +465,36 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
             
             {/* Polling Status Bar */}
             {pollingStatus && (
-                <div className="bg-indigo-900/20 border-b border-indigo-500/20 px-2 py-1 text-[9px] text-indigo-300 flex items-center justify-center gap-1.5 animate-in fade-in">
-                    {pollingStatus.includes('最后扫描') ? null : <Loader2 size={8} className="animate-spin"/>}
-                    <span className="font-bold">{pollingStatus.includes('最后扫描') ? '轮询待机中:' : '基于时间切片轮询中:'}</span>
-                    <span className="opacity-80 truncate max-w-[120px]">{pollingStatus}</span>
+                <div className="bg-indigo-900/20 border-b border-indigo-500/20 px-2 py-1 text-[9px] text-indigo-300 flex items-center justify-between gap-1.5 flex-wrap animate-in fade-in">
+                    <div className="flex items-center gap-1 min-w-0">
+                        {pollingStatus.includes('最后扫描') ? null : <Loader2 size={8} className="animate-spin shrink-0"/>}
+                        <span className="font-bold shrink-0">{pollingStatus.includes('最后扫描') ? '轮询待机中:' : '基于时间切片轮询中:'}</span>
+                        <span className="opacity-80 truncate max-w-[120px]">{pollingStatus}</span>
+                    </div>
+                    {scanStats && (scanStats.ok > 0 || scanStats.failed > 0 || scanStats.retried > 0) && (() => {
+                        const tfSummary = TF_ORDER
+                            .filter(tf => (scanStats.perTfOk?.[tf] || 0) > 0 || (scanStats.perTfFailed?.[tf] || 0) > 0)
+                            .map(tf => `${tf}:✓${scanStats.perTfOk?.[tf] || 0}${(scanStats.perTfFailed?.[tf] || 0) > 0 ? `/✗${scanStats.perTfFailed?.[tf]}` : ''}`)
+                            .join('  ');
+                        const errTip = scanStats.lastError
+                            ? `最近异常 (${scanStats.lastErrorSymbol || ''} ${scanStats.lastErrorTf || ''}): ${scanStats.lastError}`
+                            : '多周期扫描运行正常';
+                        const fullTip = tfSummary ? `${errTip}\n各周期覆盖: ${tfSummary}` : errTip;
+                        return (
+                            <div
+                                className="flex items-center gap-1.5 font-mono text-[8.5px] shrink-0"
+                                title={fullTip}
+                            >
+                                <span className="text-emerald-300/90">已扫:{scanStats.ok}</span>
+                                {scanStats.retried > 0 && (
+                                    <span className="text-amber-300/90">重试:{scanStats.retried}</span>
+                                )}
+                                {scanStats.failed > 0 && (
+                                    <span className="text-rose-300 font-bold">异常:{scanStats.failed}</span>
+                                )}
+                            </div>
+                        );
+                    })()}
                 </div>
             )}
 

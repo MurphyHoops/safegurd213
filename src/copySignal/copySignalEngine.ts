@@ -22,6 +22,10 @@ import type {
 } from '../realtime/dualExchangeWsClient';
 import type { UnifiedRealtimeEvent } from '../realtime/realtimeWsTypes';
 import { scoutRealtimeEventBus } from '../realtime/scoutRealtimeEventBus';
+import {
+  isMainScoutSignalSourceAllowed,
+  isMainTargetScoutAllowed,
+} from '../../components/scout/scoutOpenParamsStorage';
 
 /**
  * 宿主系统适配器接口：请将现有主账号下单、价格缓存与防爆仓队列函数注入此处
@@ -37,6 +41,8 @@ export interface MainAccountBridgeAdapter {
   getMainAccountActualQty: (symbol: string, side: 'LONG' | 'SHORT', targetExchange?: 'BINANCE' | 'OKX') => number;
   /** 获取主账号持仓模式是否为双向持仓 */
   isMainAccountHedgeMode: () => Promise<boolean>;
+  /** 获取主账号当前是否处于实盘模式（true=主账号实盘，false=主账号模拟） */
+  isMainAccountLive?: () => boolean;
   /** 按交易所 stepSize 向下取整张数并校验 minNotional */
   formatOrderQty: (symbol: string, rawQty: number, price: number) => number;
   /** 主账号执行真实开仓（仅 LIVE 模式或 OKX 模拟盘模式调用） */
@@ -51,6 +57,8 @@ export interface MainAccountBridgeAdapter {
     marginMode?: 'CROSS' | 'ISOLATED';
     positionMode?: 'HEDGE';
     tagId?: string;
+    signalChannel?: 'SIMULATION' | 'LIVE';
+    scoutId?: string;
   }) => Promise<{ filledQty: number; avgPrice: number; targetExchange?: 'BINANCE' | 'OKX' }>;
   /** 主账号执行真实只减仓平仓（仅 LIVE 模式或 OKX 模拟盘模式调用） */
   executeMainCloseOrder: (params: {
@@ -60,6 +68,8 @@ export interface MainAccountBridgeAdapter {
     targetExchange?: 'BINANCE' | 'OKX';
     reduceOnly?: boolean;
     tagId?: string;
+    signalChannel?: 'SIMULATION' | 'LIVE';
+    scoutId?: string;
   }) => Promise<boolean>;
   /** 将深度亏损的虚拟槽位单向移交至现有防爆仓/动态补仓队列 */
   handoffToAntiLiquidationEngine: (slot: VirtualPositionSlot) => void;
@@ -944,12 +954,31 @@ class CopySignalEngine {
       return;
     }
 
-    // 6. 分模式执行（模拟演练 vs 实盘下单）
+    // 6. 分模式执行（并受主账号「侦察兵信号源」二选一互斥门禁 + 「指定单带单侦察兵」白名单严格过滤）
     let finalQty = exactQty;
     let finalPrice = currentPrice;
     let resolvedSlotExchange: 'BINANCE' | 'OKX' | undefined = explicitTargetExchange;
+    const autoSignalChannel: 'SIMULATION' | 'LIVE' =
+      globalConfig.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
+    const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+      ? 'LIVE'
+      : 'SIMULATION';
+    if (!isMainTargetScoutAllowed(mainModeForScoutFilter, scout.id)) {
+      copySignalStore.appendLog({
+        scoutId: scout.id,
+        scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
+        symbol,
+        side,
+        action: '指定侦察兵过滤忽略',
+        detail: `主账号${mainModeForScoutFilter === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，已跳过「${formatScoutDisplayLabel(scout)}」（未暂停该侦察兵）`,
+        level: 'INFO',
+      });
+      return;
+    }
+    const autoSignalAllowed = isMainScoutSignalSourceAllowed(autoSignalChannel);
 
-    if (globalConfig.runMode === 'LIVE') {
+    if (autoSignalAllowed) {
       try {
         const res = await this.adapter.executeMainOpenOrder({
           symbol,
@@ -958,6 +987,8 @@ class CopySignalEngine {
           targetNotionalUsdt: sizingResult.targetNotionalUsdt,
           sourceTag: 'COPY_SIGNAL',
           targetExchange: explicitTargetExchange,
+          signalChannel: autoSignalChannel,
+          scoutId: scout.id,
         });
         finalQty = res.filledQty;
         finalPrice = res.avgPrice;
@@ -971,12 +1002,24 @@ class CopySignalEngine {
           scoutRemark: normalizeScoutRemark(scout.remark),
           symbol,
           side,
-          action: '实盘映射开仓失败',
+          action: autoSignalChannel === 'LIVE' ? '实盘映射开仓失败' : '模拟信号映射开仓失败',
           detail: openErr?.message || '主账号开仓失败或被风控拦截，已取消建立虚拟槽位',
           level: 'ERROR',
         });
         return;
       }
+    } else if (autoSignalChannel === 'LIVE') {
+      copySignalStore.appendLog({
+        scoutId: scout.id,
+        scoutName: scout.name,
+        scoutRemark: normalizeScoutRemark(scout.remark),
+        symbol,
+        side,
+        action: '信号源互斥忽略',
+        detail: '主账号信号源已锁定为「仅侦察兵模拟数据」，已忽略实盘通道开仓信号',
+        level: 'INFO',
+      });
+      return;
     }
 
     const initialOwner =
@@ -1004,6 +1047,7 @@ class CopySignalEngine {
       rescueAddCount: 0,
       openedAt: Date.now(),
       targetExchange: resolvedSlotExchange,
+      runMode: autoSignalChannel,
     };
 
     copySignalStore.addSlot(newSlot);
@@ -1150,7 +1194,18 @@ class CopySignalEngine {
     let finalPrice = currentPrice;
     let resolvedSlotExchange: 'BINANCE' | 'OKX' | undefined = explicitTargetExchange;
 
-    if (effectiveRunMode === 'LIVE') {
+    const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+      ? 'LIVE'
+      : 'SIMULATION';
+    if (!isMainTargetScoutAllowed(mainModeForScoutFilter, scout.id)) {
+      return {
+        ok: false,
+        message: `主账号${mainModeForScoutFilter === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，请先在 ③ 区勾选「${formatScoutDisplayLabel(scout)}」后再补开`,
+        runMode: effectiveRunMode,
+      };
+    }
+
+    if (isMainScoutSignalSourceAllowed(effectiveRunMode)) {
       try {
         const res = await this.adapter.executeMainOpenOrder({
           symbol: params.symbol,
@@ -1159,6 +1214,8 @@ class CopySignalEngine {
           targetNotionalUsdt,
           sourceTag: 'COPY_SIGNAL',
           targetExchange: explicitTargetExchange,
+          signalChannel: effectiveRunMode,
+          scoutId: scout.id,
         });
         finalQty = res.filledQty;
         finalPrice = res.avgPrice;
@@ -1166,7 +1223,7 @@ class CopySignalEngine {
           resolvedSlotExchange = res.targetExchange;
         }
       } catch (openErr: any) {
-        const errText = openErr?.message || '主账号实盘下单失败或被风控拦截';
+        const errText = openErr?.message || '主账号下单失败或被风控拦截';
         copySignalStore.appendLog({
           scoutId: scout.id,
           scoutName: scout.name,
@@ -1175,12 +1232,18 @@ class CopySignalEngine {
           traderNickname: params.traderNickname,
           symbol: params.symbol,
           side: params.positionSide,
-          action: '手动补开实盘失败',
+          action: effectiveRunMode === 'LIVE' ? '手动补开实盘失败' : '手动补开模拟信号失败',
           detail: errText,
           level: 'ERROR',
         });
         return { ok: false, message: errText, runMode: effectiveRunMode };
       }
+    } else if (effectiveRunMode === 'LIVE') {
+      return {
+        ok: false,
+        message: '主账号信号源已锁定为「仅侦察兵模拟数据」，已忽略实盘跟单补开信号',
+        runMode: effectiveRunMode,
+      };
     }
 
     const traderId = params.traderId || scout.leadTraderId || scout.leadPortfolioId || 'DEFAULT';
@@ -1549,8 +1612,16 @@ class CopySignalEngine {
             ? scout.targetExchange
             : undefined);
         const slotIsLive = (slot.runMode || globalConfig.runMode) === 'LIVE';
+        const slotSignalChannel: 'SIMULATION' | 'LIVE' = slotIsLive ? 'LIVE' : 'SIMULATION';
 
-        if (slotIsLive) {
+        const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+          ? 'LIVE'
+          : 'SIMULATION';
+
+        if (
+          isMainScoutSignalSourceAllowed(slotSignalChannel) &&
+          isMainTargetScoutAllowed(mainModeForScoutFilter, slot.scoutId)
+        ) {
           const actualMainQty = this.adapter.getMainAccountActualQty(
             slot.symbol,
             slot.positionSide,
@@ -1567,6 +1638,8 @@ class CopySignalEngine {
             side: slot.positionSide,
             qty: safeReduceQty,
             targetExchange: resolvedCloseExchange,
+            signalChannel: slotSignalChannel,
+            scoutId: slot.scoutId,
           });
           actualReducedQty = safeReduceQty;
         }
@@ -1627,8 +1700,16 @@ class CopySignalEngine {
           ? ownerScout.targetExchange
           : undefined);
       const slotIsLive = (slot.runMode || globalConfig.runMode) === 'LIVE';
+      const slotSignalChannel: 'SIMULATION' | 'LIVE' = slotIsLive ? 'LIVE' : 'SIMULATION';
 
-      if (slotIsLive) {
+      const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+        ? 'LIVE'
+        : 'SIMULATION';
+
+      if (
+        isMainScoutSignalSourceAllowed(slotSignalChannel) &&
+        isMainTargetScoutAllowed(mainModeForScoutFilter, slot.scoutId)
+      ) {
         const actualMainQty = this.adapter.getMainAccountActualQty(
           slot.symbol,
           slot.positionSide,
@@ -1646,6 +1727,8 @@ class CopySignalEngine {
             side: slot.positionSide,
             qty: safeCloseQty,
             targetExchange: resolvedCloseExchange,
+            signalChannel: slotSignalChannel,
+            scoutId: slot.scoutId,
           });
         }
       }

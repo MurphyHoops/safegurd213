@@ -27,6 +27,7 @@ import {
   CopySignalPersistedState,
   formatScoutDisplayLabel,
   normalizeScoutRemark,
+  parseScoutTargetKey,
   ScoutAccountConfig,
 } from '../../src/copySignal/copySignalTypes';
 import { SystemSettings } from '../../types';
@@ -48,6 +49,10 @@ import {
   saveCommercialRelayConfig,
 } from './scoutInfraStorage';
 import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
+import {
+  LeadTraderProfileLink,
+  resolveScoutBoundTraderProfileUrl,
+} from './LeadTraderProfileLink';
 import {
   DualExchangeWsDiagnosticsBar,
   MainAccountWsMiniBadge,
@@ -71,6 +76,8 @@ interface ScoutApiTestState {
   totalBalance?: number | null;
   fundingUsdt?: number | null;
   usedMargin?: number | null;
+  copyWalletUsdt?: number | null;
+  copyWalletError?: string;
   balanceError?: string;
   okxProbeTrace?: string[];
   lastProbeAt?: number;
@@ -325,8 +332,6 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     });
   }, [storeState.scouts, proExtrasMap]);
 
-  const activeMainExchange: 'BINANCE' | 'OKX' =
-    systemSettings?.activeExchange === 'OKX' ? 'OKX' : 'BINANCE';
 
   const hasBinanceMain = Boolean(
     systemSettings?.binanceApiKey?.trim() && systemSettings?.binanceApiSecret?.trim()
@@ -466,7 +471,13 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     try {
       const endpoint =
         draft.exchange === 'OKX' ? '/api/okx/copy-positions' : '/api/binance/copy-positions';
-      const boundLeadId = String(scout.leadPortfolioId || scout.leadTraderId || '').trim();
+      const boundDisplay = getBoundLeadTraderDisplay(scout, proExtrasMap[scout.id]);
+      const boundLeadId = (
+        boundDisplay.leadTraderId ||
+        scout.leadPortfolioId ||
+        scout.leadTraderId ||
+        ''
+      ).trim();
       const payload =
         draft.exchange === 'OKX'
           ? {
@@ -499,18 +510,43 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
         let posCount = rawPosList.length;
         let extraNote = '';
 
+        let copyWalletUsdt: number | null = null;
+        let copyWalletError = '';
+
         if (draft.exchange === 'BINANCE') {
           const wallets: any[] = Array.isArray(data.walletBalances) ? data.walletBalances : [];
-          const copyWallet = wallets.find((w) => /copy/i.test(String(w?.walletName || '')));
-          const copyBal = copyWallet ? parseFloat(String(copyWallet.balance ?? '')) : NaN;
-          if (Number.isFinite(copyBal) && copyBal > 0 && (!Number.isFinite(Number(availRaw)) || Number(availRaw) <= 0)) {
-            availRaw = copyBal;
+          const copyWallet = wallets.find((w) => /copy/i.test(String(w?.walletName || w?.wallet || '')));
+          const copyBal =
+            typeof data.copyWalletUsdt === 'number' && Number.isFinite(data.copyWalletUsdt)
+              ? data.copyWalletUsdt
+              : copyWallet
+                ? parseFloat(String(copyWallet.balance ?? copyWallet.amount ?? ''))
+                : NaN;
+          copyWalletUsdt = Number.isFinite(copyBal) ? copyBal : null;
+          const rawWalletErr = data.walletBalanceError || data.binanceCopyDiagnostics?.walletBalanceError;
+          if (rawWalletErr) {
+            copyWalletError =
+              typeof rawWalletErr === 'string'
+                ? rawWalletErr
+                : `${rawWalletErr.code !== undefined ? `${rawWalletErr.code}: ` : ''}${String(rawWalletErr.msg || '受限')}`;
+          }
+          const sapiUserDiag = data.binanceCopyDiagnostics?.sapiUserStatus;
+          const sapiShort =
+            typeof sapiUserDiag?.errorCode === 'number'
+              ? `；userStatus 返回 ${sapiUserDiag.errorCode}`
+              : typeof sapiUserDiag?.isLeadTrader === 'boolean'
+                ? `；userStatus 仅返回 isLeadTrader=${sapiUserDiag.isLeadTrader}`
+                : '';
+          if (copyWalletUsdt !== null && copyWalletUsdt > 0 && (!Number.isFinite(Number(availRaw)) || Number(availRaw) <= 0)) {
+            availRaw = copyWalletUsdt;
           }
           if (posCount === 0) {
             const copyBalDesc =
-              Number.isFinite(copyBal) && copyBal > 0
-                ? `跟单钱包余额 ${copyBal.toFixed(2)}U，`
-                : '';
+              copyWalletUsdt !== null && copyWalletUsdt > 0
+                ? `跟单子钱包余额 ${copyWalletUsdt.toFixed(2)}U，`
+                : copyWalletError
+                  ? `跟单子钱包查询受限（${copyWalletError}），`
+                  : '';
             if (boundLeadId) {
               const leadResp = await resilientFetch('/api/binance/lead-positions', {
                 method: 'POST',
@@ -526,12 +562,12 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 posCount = leadCount;
                 extraNote = ` · ${copyBalDesc}普通合约无仓，已穿透带单公开接口识别 ${leadCount} 仓`;
               } else {
-                extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方未向跟随者开放跟单子钱包持仓接口${
+                extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方只读 API 不向跟随者开放跟单子钱包持仓明细${sapiShort}${
                   leadJson?.positionShow === false ? '，且绑定带单员已关闭公开持仓' : ''
                 }）`;
               }
             } else if (copyBalDesc) {
-              extraNote = `（${copyBalDesc}普通合约 fapi 无持仓，且币安官方不通过 fapi 返回跟单子钱包持仓）`;
+              extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方不通过 fapi/userStatus 返回跟单子钱包持仓${sapiShort}）`;
             }
           }
         }
@@ -620,6 +656,8 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
             totalBalance: total,
             fundingUsdt: funding,
             usedMargin: used,
+            copyWalletUsdt,
+            copyWalletError: copyWalletError || undefined,
             balanceError: balanceError || undefined,
             okxProbeTrace: probeTrace,
             lastProbeAt: respTs,
@@ -765,32 +803,6 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {/* 默认主平台切换 */}
-            <div className="inline-flex items-center p-1 rounded-xl bg-slate-900 border border-slate-700/80 gap-1">
-              <button
-                type="button"
-                onClick={() => onUpdateSystemSetting?.('activeExchange', 'BINANCE')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  activeMainExchange === 'BINANCE'
-                    ? 'bg-amber-500/20 border border-amber-400/70 text-amber-200'
-                    : 'border border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                🟡 主平台：币安 Binance
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateSystemSetting?.('activeExchange', 'OKX')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  activeMainExchange === 'OKX'
-                    ? 'bg-sky-500/20 border border-sky-400/70 text-sky-200'
-                    : 'border border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                ⚫ 主平台：欧易 OKX
-              </button>
-            </div>
-
             {/* 运行身份模式分段切换：自营交易 vs 带单员模式 */}
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-900 border border-slate-700/80 gap-1">
               <button
@@ -1130,7 +1142,14 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               apiSecret: scout.apiSecret || '',
               passphrase: scout.passphrase || '',
             };
-            const scoutTask = monitorSnapshot?.tasks.find((t) => t.scoutId === scout.id);
+            const scoutTasks = (monitorSnapshot?.tasks || []).filter(
+              (t) =>
+                t.scoutId === scout.id ||
+                t.parentScoutId === scout.id ||
+                parseScoutTargetKey(t.scoutId).parentScoutId === scout.id
+            );
+            const scoutTask =
+              scoutTasks.find((t) => t.status === 'RUNNING' || t.wsConnected) || scoutTasks[0];
             const chDisplay = isHiddenApi
               ? resolveHiddenApiChannelDisplay(scoutTask, scout.enabled)
               : null;
@@ -1180,14 +1199,28 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 };
               }
               if (chDisplay?.tone === 'FALLBACK') {
-                const isCopyWalletMode = Boolean(scoutTask?.exchange === 'BINANCE' && scoutTask?.binanceCopyWalletOnly);
+                const copyWalletU =
+                  scoutTask?.exchange === 'BINANCE' &&
+                  typeof scoutTask?.binanceCopyWalletUsdt === 'number' &&
+                  scoutTask.binanceCopyWalletUsdt > 0
+                    ? scoutTask.binanceCopyWalletUsdt
+                    : null;
+                const isCopyWalletMode = Boolean(
+                  scoutTask?.exchange === 'BINANCE' &&
+                    (scoutTask?.binanceCopyWalletOnly || copyWalletU !== null)
+                );
+                const isCopyWalletRestricted = Boolean(
+                  isCopyWalletMode && copyWalletU !== null && (scoutTask?.activeTrackedCount ?? 0) === 0
+                );
                 const isFallbackCooldown = Boolean(scoutTask?.exchange === 'BINANCE' && scoutTask?.fallbackRateLimited);
                 return {
                   verifiedOk: true,
                   label: isCopyWalletMode
                     ? isFallbackCooldown
                       ? '🟡 带单兜底冷却 · WS在线'
-                      : '🟡 跟单子钱包补充对账'
+                      : isCopyWalletRestricted
+                        ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U · 只读受限`
+                        : '🟡 跟单子钱包补充对账'
                     : '🟡 WS重连中',
                   cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
                   detail: chDisplay.timestampText || 'WS 重连与补充对账中',
@@ -1198,10 +1231,29 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 localTest?.status === 'OK' ||
                 (hasSavedKeys && !draft.dirty && scout.accountBalance !== undefined)
               ) {
+                const testedCopyBal =
+                  draft.exchange === 'BINANCE' &&
+                  typeof localTest?.copyWalletUsdt === 'number' &&
+                  localTest.copyWalletUsdt > 0 &&
+                  (localTest.positionsCount ?? 0) === 0
+                    ? localTest.copyWalletUsdt
+                    : null;
+                const testedCopyErr =
+                  draft.exchange === 'BINANCE' &&
+                  !testedCopyBal &&
+                  (localTest?.positionsCount ?? 0) === 0
+                    ? (localTest?.copyWalletError || '').trim()
+                    : '';
                 return {
                   verifiedOk: true,
-                  label: '🟢 API 已连通',
-                  cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+                  label: testedCopyBal !== null
+                    ? `💼 跟单钱包 ${testedCopyBal.toFixed(2)}U · API已连通`
+                    : testedCopyErr
+                      ? '🟡 钱包读取受限 · fapi已连通'
+                      : '🟢 API 已连通',
+                  cls: testedCopyBal !== null || testedCopyErr
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
                   detail: localTest?.message || '只读 API 已连通（开启侦察兵后自动进入私有 WS 实时广播）',
                   shortReason: '',
                 };
@@ -1416,7 +1468,12 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                       <span className="text-slate-400">当前目标：</span>
                       {isBound ? (
                         <>
-                          <span className="font-bold text-cyan-300">{targetDisplayName}</span>
+                          <LeadTraderProfileLink
+                            label={targetDisplayName}
+                            url={resolveScoutBoundTraderProfileUrl(scout, extra)}
+                            className="font-bold text-cyan-300 max-w-[180px]"
+                            iconSize={11}
+                          />
                           {extra.boundTrader && (
                             <span
                               className={`text-[10px] px-1.5 py-0.2 rounded font-bold ${
@@ -1709,7 +1766,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                         <TraderLivePositionsDrawer
                           scoutId={scout.id}
                           exchange={draft.exchange}
-                          traderId={(scout.leadPortfolioId || scout.leadTraderId || '').trim()}
+                          traderId={leadTraderId}
                           isPositionPublic={false}
                           connectionMode="HIDDEN_API"
                           hiddenApiCredentials={{
@@ -1748,6 +1805,9 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                                       : null,
                                   lastError: scoutTask?.lastError,
                                   channelErrorDetail: scoutTask?.channelErrorDetail,
+                                  binanceCopyWalletOnly: scoutTask?.binanceCopyWalletOnly,
+                                  binanceCopyWalletUsdt: scoutTask?.binanceCopyWalletUsdt,
+                                  binanceSapiStatusNote: scoutTask?.binanceSapiStatusNote,
                                   positions:
                                     scoutTask && Array.isArray(scoutTask.detectedPositions)
                                       ? scoutTask.detectedPositions

@@ -542,27 +542,51 @@ function isMainCrashThrottled(key) {
 
 let nonRecoverableMainErrors = [];
 
+function stopBackendServerGracefully(done, maxWaitMs = 1500) {
+  const proc = serverProcess;
+  serverProcess = null;
+  if (!proc || proc.killed) {
+    done();
+    return;
+  }
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (forceTimer) clearTimeout(forceTimer);
+    done();
+  };
+  let forceTimer = setTimeout(() => {
+    try { proc.kill('SIGKILL'); } catch (_) {}
+    setTimeout(finish, 150);
+  }, maxWaitMs);
+  proc.once('exit', finish);
+  try {
+    proc.kill('SIGTERM');
+  } catch (_) {
+    finish();
+  }
+}
+
 function performRaceFreeRelaunch(reasonTag) {
   try {
     recordPhysicalExit('WATCHDOG_SAFE_RELAUNCH', { reasonTag });
     releasePowerSaveBlocker();
     if (_daemonKeepAliveTimer) clearInterval(_daemonKeepAliveTimer);
     if (_clockJumpGuardTimer) clearInterval(_clockJumpGuardTimer);
-    if (serverProcess) {
-      try { serverProcess.kill(); } catch (_) {}
-      serverProcess = null;
-    }
-    try {
-      if (typeof app.releaseSingleInstanceLock === 'function') {
-        app.releaseSingleInstanceLock();
-      }
-    } catch (_) {}
-    const cleanArgs = process.argv
-      .slice(1)
-      .filter((a) => a !== '--relaunched')
-      .concat(['--relaunched']);
-    app.relaunch({ args: cleanArgs });
-    app.exit(0);
+    stopBackendServerGracefully(() => {
+      try {
+        if (typeof app.releaseSingleInstanceLock === 'function') {
+          app.releaseSingleInstanceLock();
+        }
+      } catch (_) {}
+      const cleanArgs = process.argv
+        .slice(1)
+        .filter((a) => a !== '--relaunched')
+        .concat(['--relaunched']);
+      app.relaunch({ args: cleanArgs });
+      app.exit(0);
+    }, 1500);
   } catch (e) {
     console.error('❌ safe relaunch failed:', e);
   }
@@ -878,26 +902,50 @@ function createWindow() {
   let checkAndLoadTimer = null;
   let loadFailCount = 0;
   let healthProbeAttempts = 0;
+  let consecutive429Probes = 0;
+
+  const parseRetryAfterHeaderMs = (headers) => {
+    try {
+      const raw = headers && headers['retry-after'];
+      if (!raw) return 0;
+      const trimmed = String(raw).trim();
+      const sec = Number(trimmed);
+      if (Number.isFinite(sec) && sec > 0) return Math.min(20000, Math.ceil(sec * 1000));
+      const dateMs = Date.parse(trimmed);
+      if (Number.isFinite(dateMs)) {
+        const delta = dateMs - Date.now();
+        if (delta > 0) return Math.min(20000, delta);
+      }
+    } catch (_) {}
+    return 0;
+  };
 
   const probeLocalServerReady = (cb) => {
     try {
-      const req = http.get(healthUrl, { timeout: 800 }, (res) => {
+      const req = http.get(healthUrl, { timeout: 2000 }, (res) => {
         res.resume();
-        cb(res.statusCode === 200);
+        if (res.statusCode === 200) {
+          cb({ state: 'ready', retryAfterMs: 0 });
+        } else if (res.statusCode === 429) {
+          cb({ state: 'rate_limited', retryAfterMs: parseRetryAfterHeaderMs(res.headers) });
+        } else {
+          cb({ state: 'not_ready', retryAfterMs: 0 });
+        }
       });
       req.on('timeout', () => {
         try { req.destroy(); } catch (_) {}
-        cb(false);
+        cb({ state: 'not_ready', retryAfterMs: 0 });
       });
-      req.on('error', () => cb(false));
+      req.on('error', () => cb({ state: 'not_ready', retryAfterMs: 0 }));
     } catch (_) {
-      cb(false);
+      cb({ state: 'not_ready', retryAfterMs: 0 });
     }
   };
 
   mainWindow.webContents.on('did-finish-load', () => {
     loadFailCount = 0;
     healthProbeAttempts = 0;
+    consecutive429Probes = 0;
   });
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
@@ -908,25 +956,33 @@ function createWindow() {
       logCrashToFile('ELECTRON_DID_FAIL_LOAD_RETRYING', `主界面加载连续失败 8 次，切换至 5s 慢速持久探测: ${errorCode} ${errorDescription}`, '', `tr_load_${Date.now().toString(36)}`);
     }
     if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
-    const delay = loadFailCount > 8 ? 5000 : Math.min(400 * loadFailCount, 2500);
+    const delay = loadFailCount > 8 ? 5000 : Math.min(800 * loadFailCount, 4000);
     checkAndLoadTimer = setTimeout(checkAndLoad, delay);
   });
 
   const checkAndLoad = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     healthProbeAttempts++;
-    probeLocalServerReady((isReady) => {
+    probeLocalServerReady(({ state, retryAfterMs }) => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (isReady || healthProbeAttempts >= 40) {
+      if (state === 'ready' || healthProbeAttempts >= 40) {
+        consecutive429Probes = 0;
         try {
           mainWindow.loadURL(targetUrl).catch(() => {
             if (!mainWindow || mainWindow.isDestroyed()) return;
             if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
-            checkAndLoadTimer = setTimeout(checkAndLoad, 1500);
+            checkAndLoadTimer = setTimeout(checkAndLoad, 2000);
           });
         } catch (_) {}
+      } else if (state === 'rate_limited') {
+        consecutive429Probes++;
+        const expDelay = Math.min(20000, 3000 * Math.pow(2, Math.max(0, consecutive429Probes - 1)));
+        const delay = Math.max(expDelay, retryAfterMs || 0);
+        console.warn(`⚠️ [Electron Guard] /api/health 触发 HTTP 429 限流，自动退避 ${Math.ceil(delay / 1000)}s 后重试`);
+        if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
+        checkAndLoadTimer = setTimeout(checkAndLoad, delay);
       } else {
-        const delay = Math.min(180 + healthProbeAttempts * 60, 600);
+        const delay = Math.min(600 + healthProbeAttempts * 150, 1500);
         if (checkAndLoadTimer) clearTimeout(checkAndLoadTimer);
         checkAndLoadTimer = setTimeout(checkAndLoad, delay);
       }
@@ -1018,6 +1074,7 @@ function startBackendServer() {
     }, 30000);
 
     serverProcess.on('exit', (code, signal) => {
+      serverProcess = null;
       logCrashToFile('BACKEND_SERVER_EXIT', `后台交易服务进程退出: code=${code}, signal=${signal}`);
       recordPhysicalExit('CHILD_SERVER_EXIT', { code, signal });
       if (stableRunTimer) clearTimeout(stableRunTimer);

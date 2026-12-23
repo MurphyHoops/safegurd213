@@ -177,6 +177,10 @@ export const useGrandCrossing = (
     }
   }, []);
   const [status, setStatus] = useState<"IDLE" | "SCANNING">("IDLE");
+  const statusRef = useRef<"IDLE" | "SCANNING">("IDLE");
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
   const [scanText, setScanText] = useState("监控中...");
   const [countdowns, setCountdowns] = useState<Record<string, string>>({});
   const [tfCounts, setTfCounts] = useState<Record<string, number>>({});
@@ -186,6 +190,43 @@ export const useGrandCrossing = (
   const [scanningSymbols, setScanningSymbols] = useState<Record<string, string>>({});
   const [lastScanTime, setLastScanTime] = useState<number | null>(null);
   const [totalScanCount, setTotalScanCount] = useState<number>(0);
+
+  // 🔍 [SCAN HEALTH TELEMETRY]: Compact runtime counters for multi-TF scan reliability
+  const [scanStats, setScanStats] = useState<{
+    ok: number;
+    failed: number;
+    retried: number;
+    perTfOk: Record<string, number>;
+    perTfFailed: Record<string, number>;
+    lastError?: string;
+    lastErrorTf?: string;
+    lastErrorSymbol?: string;
+    lastErrorAt?: number;
+  }>({ ok: 0, failed: 0, retried: 0, perTfOk: {}, perTfFailed: {} });
+  const scanStatsRef = useRef<{
+    ok: number;
+    failed: number;
+    retried: number;
+    perTfOk: Record<string, number>;
+    perTfFailed: Record<string, number>;
+    lastError?: string;
+    lastErrorTf?: string;
+    lastErrorSymbol?: string;
+    lastErrorAt?: number;
+  }>({ ok: 0, failed: 0, retried: 0, perTfOk: {}, perTfFailed: {} });
+  const scanStatsThrottleRef = useRef<NodeJS.Timeout | null>(null);
+  const triggerScanStatsSync = useCallback(() => {
+    if (!scanStatsThrottleRef.current) {
+      scanStatsThrottleRef.current = setTimeout(() => {
+        scanStatsThrottleRef.current = null;
+        setScanStats({
+          ...scanStatsRef.current,
+          perTfOk: { ...scanStatsRef.current.perTfOk },
+          perTfFailed: { ...scanStatsRef.current.perTfFailed },
+        });
+      }, 1500);
+    }
+  }, []);
 
   // 🔍 [DIAGNOSTICS TELEMETRY]: Real-time multi-period data and rejection audit records
   const [diagnostics, setDiagnostics] = useState<Record<string, TimeframeDiagnosticRecord>>({});
@@ -198,6 +239,18 @@ export const useGrandCrossing = (
         setDiagnostics({ ...diagnosticsRef.current });
       }, 1500);
     }
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (diagnosticsThrottleTimerRef.current) {
+        clearTimeout(diagnosticsThrottleTimerRef.current);
+        diagnosticsThrottleTimerRef.current = null;
+      }
+      if (scanStatsThrottleRef.current) {
+        clearTimeout(scanStatsThrottleRef.current);
+        scanStatsThrottleRef.current = null;
+      }
+    };
   }, []);
   // ⚡ Short-term in-memory K-line cache (3s TTL) to prevent duplicate network hits across concurrent timeframes
   const klineMemCacheRef = useRef<Map<string, { data: KLine[]; time: number }>>(new Map());
@@ -236,13 +289,13 @@ export const useGrandCrossing = (
       return Date.now() < lastBarTime + tfMs + 2000;
     };
 
-    if (cached && now - cached.time < cacheTTL && cached.data.length >= 40 && isKlineArrayFresh(cached.data)) {
+    const minRequiredHistory = configRef.current?.checkEma80Conflict ? 80 : 40;
+    if (cached && now - cached.time < cacheTTL && cached.data.length >= minRequiredHistory && isKlineArrayFresh(cached.data)) {
       return { klines: cached.data, latency: 0 };
     }
 
     // ⚡ [中央行情数据总线 0ms 直读通道]: 优先从中央多周期高速总线及初筛 300 根数据读取
     // 必须同时校验周期收盘时间新鲜度：若当前时间已跨过缓存最后一根K线的周期窗口，强制绕过旧缓存走 REST 拉取新线并回写
-    const minRequiredHistory = configRef.current?.checkEma80Conflict ? 80 : 40;
     const busKlines = klineDailyStore.getShortlistKlineSync(safeSymbol, tf, minRequiredHistory) || 
                       klineDailyStore.getShortlistKlineSync(rawSymbol, tf, minRequiredHistory) ||
                       klineMultiTfStore.getKlinesSync(safeSymbol, tf, minRequiredHistory) ||
@@ -286,13 +339,14 @@ export const useGrandCrossing = (
     // ⚡ [10m 纯数学无损快速合成]: 基于 5m 基线数据无损合成 10m K线
     if (tf === '10m') {
       const fetch5mRes = await fetchKlinesForTf(rawSymbol, '5m', Math.min(limit * 2, 500), signal);
-      if (fetch5mRes.klines && fetch5mRes.klines.length > 0) {
+      if (fetch5mRes.klines && fetch5mRes.klines.length >= 2) {
         const synth10m = KLineSynthesizer.synthesize(fetch5mRes.klines, 10);
-        if (synth10m.length > 0) {
+        if (synth10m.length >= Math.min(minRequiredHistory, 40)) {
           klineMemCacheRef.current.set(cacheKey, { data: synth10m, time: Date.now() });
           klineMultiTfStore.saveKlines(safeSymbol, '10m', synth10m);
           return { klines: synth10m, latency: Date.now() - fetchStart };
         }
+        return { klines: [], errorReason: `【10m合成】5m基线合成根数不足 (${synth10m.length})`, latency: Date.now() - fetchStart };
       }
       return { klines: [], errorReason: fetch5mRes.errorReason || '【10m合成】无可用5m基线数据', latency: Date.now() - fetchStart };
     }
@@ -535,15 +589,16 @@ export const useGrandCrossing = (
     // 🔒 [USER MANDATORY RULE - 列表2独立生命周期与信号存续]:
     // 只要进入列表2的币种与信号，其存续期完全由“信号存续/寿命根数”(newModeRetention)独立控制，
     // 不受列表1市场初筛瞬时变动的影响。只有当寿命根数耗尽、或被列表3/4过滤、或开仓联动时才主动移除。
-    let items: ScannerItem[] = [];
+    let itemEntries: [string, ScannerItem][] = [];
     try {
-      items = Array.from(cacheRef.current.values()).filter(
-        (item) => item && item.symbol
+      itemEntries = Array.from(cacheRef.current.entries()).filter(
+        ([, item]) => item && item.symbol
       );
     } catch (e) {
       console.error("Cache iteration error", e);
       return;
     }
+    let items = itemEntries.map(([, item]) => item);
 
     const cfg = configRef.current;
     const retention = cfg.newModeRetention ?? 9;
@@ -551,7 +606,7 @@ export const useGrandCrossing = (
     // 1. Lag Compensation & Expired Cleanup from Cache
     const itemIdsToDelete: string[] = [];
 
-    items.forEach((item) => {
+    itemEntries.forEach(([mapKey, item]) => {
       if (!item || !item.symbol || !item.groupedResults) return;
 
       const validSignals = item.groupedResults.filter((r) => {
@@ -838,7 +893,9 @@ export const useGrandCrossing = (
       });
 
       if (validSignals.length === 0) {
-        itemIdsToDelete.push(`${item.symbol}-FULL`);
+        itemIdsToDelete.push(mapKey);
+        const normKey = `${normalizeSymbol(item.symbol)}-FULL`;
+        if (normKey !== mapKey) itemIdsToDelete.push(normKey);
       } else {
         // [DE-DUPLICATION] 同一币种同一周期只保留最新方向信号（杜绝同周期一多一空同时残留在卡片上）
         const dedupedMap = new Map<string, any>();
@@ -979,13 +1036,13 @@ export const useGrandCrossing = (
     const structuralHash = items
       .map(
         (i) =>
-          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}`,
+          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.signalTime ?? 0}-${r.isPendingGray ? 1 : 0}-${r.isPreWaitEma30 ? 1 : 0}-${r.isWaitDivergencePending ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}`,
       )
       .join("|");
     const currentSignalsHash = items
       .map(
         (i) =>
-          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.isPendingGray ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}-${i.price}-${i.change}`,
+          `${i.symbol}-${i.groupedResults?.length}-${i.groupedResults?.map((r) => `${r.tf}-${r.direction}-${Math.floor(r.lag || 0)}-${r.signalTime ?? 0}-${r.isPendingGray ? 1 : 0}-${r.isPreWaitEma30 ? 1 : 0}-${r.isWaitDivergencePending ? 1 : 0}-${(r.triggerSources || []).join('+')}`).join(",")}-${i.lastUpdated}-${i.price}-${i.change}`,
       )
       .join("|");
     const hasStructuralDataChange =
@@ -1224,12 +1281,13 @@ export const useGrandCrossing = (
         }
       }
 
-      // 仅移除对应周期 (tf) 的 capturedSignals，保留该币种其他周期的捕获记录
+      // 仅移除对应周期 (tf) 与方向 (dir) 的 capturedSignals，保留该币种其他周期及其他方向的捕获记录
+      const dirSuffix = dir ? `${dir}-` : '';
       Array.from(capturedSignalsRef.current).forEach((id) => {
         if (
-          id.startsWith(`${symbol}-${tf}-`) ||
-          id.startsWith(`${normSym}-${tf}-`) ||
-          id.startsWith(`${safeSym}-${tf}-`)
+          id.startsWith(`${symbol}-${tf}-${dirSuffix}`) ||
+          id.startsWith(`${normSym}-${tf}-${dirSuffix}`) ||
+          id.startsWith(`${safeSym}-${tf}-${dirSuffix}`)
         ) {
           capturedSignalsRef.current.delete(id);
         }
@@ -1362,6 +1420,10 @@ export const useGrandCrossing = (
         if (!item.groupedResults || item.groupedResults.length === 0) continue;
         await delay(5); // 让出主线程事件循环时间片，防止大批量缓存命中时同步微任务阻塞心跳
         if (!active) break;
+        const itemVerifyStartAt = Date.now();
+        let itemChanged = false;
+        const normItemSym = normalizeSymbol(item.symbol);
+        const normCacheKey = `${normItemSym}-FULL`;
 
         const updatedResults = [];
         for (const r of item.groupedResults) {
@@ -1369,6 +1431,7 @@ export const useGrandCrossing = (
           
           // 如果该周期已从配置中移除，直接丢弃该信号进行清理，无需再发包计算
           if (!configRef.current.timeframes.includes(tf)) {
+            itemChanged = true;
             changed = true;
             continue;
           }
@@ -1511,6 +1574,7 @@ export const useGrandCrossing = (
                 } else {
                   console.log(`[Double Verify Purged] ${item.symbol} ${tf} ${r.direction} exceeded de-bounce buffer (${failedCount}/${maxAllowedFailures}). Purging.`);
                   onLog?.("WARNING", `[列表2 - 二次穿透核验] ${item.symbol} (${tf}) 连续 ${failedCount} 次穿透核验不符合标准，正式剔除该币`);
+                  itemChanged = true;
                   changed = true;
                 }
               }
@@ -1524,14 +1588,23 @@ export const useGrandCrossing = (
           }
         }
 
-        const cacheKey = `${item.symbol}-FULL`;
+        // 若核验期间实时扫描/WS 已写入更新鲜的数据，避免用旧快照反向覆盖
+        const latestCacheEntry = cacheRef.current.get(normCacheKey) || cacheRef.current.get(`${item.symbol}-FULL`);
+        if (latestCacheEntry && (latestCacheEntry.lastUpdated || 0) > itemVerifyStartAt) {
+          continue;
+        }
+
+        const legacyCacheKey = `${item.symbol}-FULL`;
         if (updatedResults.length === 0) {
-          cacheRef.current.delete(cacheKey);
+          cacheRef.current.delete(normCacheKey);
+          if (legacyCacheKey !== normCacheKey) cacheRef.current.delete(legacyCacheKey);
           changed = true;
-        } else if (updatedResults.length !== item.groupedResults.length || changed) {
-          cacheRef.current.set(cacheKey, {
+        } else if (updatedResults.length !== item.groupedResults.length || itemChanged) {
+          if (legacyCacheKey !== normCacheKey) cacheRef.current.delete(legacyCacheKey);
+          cacheRef.current.set(normCacheKey, {
             ...item,
             groupedResults: updatedResults,
+            triggerSources: mergeTriggerSources(...updatedResults.map((sig) => resolveTriggerSourcesFromGroupedResult(sig))),
             direction: updatedResults[0].direction,
             tf: updatedResults[0].tf,
             lastUpdated: Date.now(),
@@ -1629,8 +1702,8 @@ export const useGrandCrossing = (
       (c) => normalizeSymbol(c.symbol) === normSym,
     );
     const safeSym = formatToBinanceSymbol(symbol);
-    const cacheKey = `${safeSym}-FULL`;
-    const existingItem = cacheRef.current.get(cacheKey) || cacheRef.current.get(`${symbol}-FULL`);
+    const cacheKey = `${normSym}-FULL`;
+    const existingItem = cacheRef.current.get(cacheKey) || cacheRef.current.get(`${safeSym}-FULL`) || cacheRef.current.get(`${symbol}-FULL`);
     const item = candidateItem || existingItem;
     if (!item) return;
 
@@ -1644,10 +1717,11 @@ export const useGrandCrossing = (
       if (!klines || klines.length === 0) {
         const diagKey = `${symbol}-${tf}`;
         const finalReason = errorReason || 'K线接口未返回数据 (请检查币种或网络)';
+        const isFetchFailure = Boolean(errorReason && !errorReason.includes('空数据'));
         const record: TimeframeDiagnosticRecord = {
           symbol,
           tf,
-          fetchStatus: 'EMPTY',
+          fetchStatus: isFetchFailure ? 'FAILED' : 'EMPTY',
           fetchLatencyMs: latency,
           klineCount: 0,
           latestPrice: Number(item.price) || 0,
@@ -1699,9 +1773,13 @@ export const useGrandCrossing = (
       const isCrossing = latestHigh >= maxEma && latestLow <= minEma;
 
       const hasExistingSignal = existingItem?.groupedResults?.some((r) => r.tf === tf);
-      const effectiveMaxLag = hasExistingSignal
-        ? (configRef.current.newModeRetention ?? 9)
-        : (configRef.current.lookbackBars ?? (configRef.current.newModeRetention ?? 9));
+      const rawLookback = configRef.current.lookbackBars;
+      const safeLookback =
+        typeof rawLookback === 'number' && Number.isFinite(rawLookback) && rawLookback > 0
+          ? rawLookback
+          : Math.max(3, Math.min(retention, 5));
+      // 单周期独立评估：该周期首次扫出时按 safeLookback 兜底容错，已入榜存续期内按 retention 维持
+      const effectiveMaxLag = hasExistingSignal ? retention : safeLookback;
 
       const rawResults = analyzeList2Crossing(
         symbol,
@@ -1791,7 +1869,9 @@ export const useGrandCrossing = (
       });
 
       // 🔒 [同波次去重]: 同一穿越/建仓原点 (triggerBarTime) 仅允许产出 1 根正式信号 K 线，避免指标波动重复入榜或退回等待区
+      // 注意：此处仅执行过滤判定，真正写入锁移至 checkSignalLocked 放行之后，避免被拦截的信号误封杀同波次后续有效K线
       const normSymForWave = normalizeSymbol(symbol);
+      const pendingWaveCommits: { waveKey: string; sigT: number }[] = [];
       const results = strictCheckedResults.filter((r) => {
         if (
           (r.crossType !== 'ema10_20' &&
@@ -1813,11 +1893,7 @@ export const useGrandCrossing = (
           return false;
         }
         if (emittedSigTime === undefined && sigT > 0) {
-          if (emittedEma10x20WavesRef.current.size > 5000) {
-            const firstKey = emittedEma10x20WavesRef.current.keys().next().value;
-            if (firstKey !== undefined) emittedEma10x20WavesRef.current.delete(firstKey);
-          }
-          emittedEma10x20WavesRef.current.set(waveKey, sigT);
+          pendingWaveCommits.push({ waveKey, sigT });
         }
         return true;
       });
@@ -2108,6 +2184,23 @@ export const useGrandCrossing = (
 
       const filteredResults = results.filter((r) => !checkSignalLocked(r));
 
+      // ✅ 仅在通过 checkSignalLocked 放行后才提交同波次锁，杜绝被锁信号误封杀后续有效确认K线
+      if (filteredResults.length > 0 && pendingWaveCommits.length > 0) {
+        const acceptedWaveKeys = new Set(
+          filteredResults
+            .filter((r) => r.triggerBarTime)
+            .map((r) => `${normSymForWave}-${tf}-${r.direction}-${r.crossType}-${r.triggerBarTime}`)
+        );
+        pendingWaveCommits.forEach(({ waveKey, sigT }) => {
+          if (!acceptedWaveKeys.has(waveKey)) return;
+          if (emittedEma10x20WavesRef.current.size > 5000) {
+            const firstKey = emittedEma10x20WavesRef.current.keys().next().value;
+            if (firstKey !== undefined) emittedEma10x20WavesRef.current.delete(firstKey);
+          }
+          emittedEma10x20WavesRef.current.set(waveKey, sigT);
+        });
+      }
+
       if (filteredResults.length > 0) {
         // 🔒 同周期反方向旧信号互斥淘汰：同周期出现最新方向信号时，清理该周期旧信号，杜绝同屏多空打架
         mergedResults = mergedResults.filter(
@@ -2119,20 +2212,25 @@ export const useGrandCrossing = (
           const signalTime =
             res.crossingTimes && res.crossingTimes.length > 0
               ? Math.max(...res.crossingTimes)
-              : 0;
-          const id = `${symbol}-${tf}-${res.direction}-${signalTime}`;
+              : (res.signalTime || res.triggerBarTime || 0);
+          const id = `${normSymForWave}-${tf}-${res.direction}-${signalTime}`;
+          const legacyId = `${symbol}-${tf}-${res.direction}-${signalTime}`;
 
-          const prefix = `${symbol}-${tf}-${res.direction}-`;
+          const prefix = `${normSymForWave}-${tf}-${res.direction}-`;
+          const legacyPrefix = `${symbol}-${tf}-${res.direction}-`;
           Array.from(capturedSignalsRef.current).forEach((existingId) => {
-            if (existingId.startsWith(prefix) && existingId !== id) {
+            if (
+              (existingId.startsWith(prefix) && existingId !== id) ||
+              (existingId.startsWith(legacyPrefix) && existingId !== id && existingId !== legacyId)
+            ) {
               capturedSignalsRef.current.delete(existingId);
             }
           });
 
-          if (!capturedSignalsRef.current.has(id)) {
+          if (!capturedSignalsRef.current.has(id) && !capturedSignalsRef.current.has(legacyId)) {
             capturedSignalsRef.current.add(id);
             console.log(
-              `[List2 Captured] ${symbol} ${tf} ${res.direction} at ${new Date(signalTime).toLocaleTimeString()}`,
+              `[List2 Captured] ${symbol} ${tf} ${res.direction} at ${signalTime > 0 ? new Date(signalTime).toLocaleTimeString() : 'N/A'}`,
             );
             try {
               const cleanSym = symbol.replace('USDT', '');
@@ -2498,11 +2596,16 @@ export const useGrandCrossing = (
       klineStoreRef.current.set(safeKey, updated);
       klineMultiTfStore.updateRealtimeKline(symbol, tf, latestMergedBar, update.isFinal);
 
-      // 🛡️ [内存卫兵]: 定期清理非候选币种的游离 K 线缓存
-      if (klineStoreRef.current.size > 600) {
+      // 🛡️ [内存卫兵]: 按活跃币种与所选周期数动态设定缓存上限，避免多周期缓存频繁驱逐引发重复拉取
+      const maxStoreEntries = Math.min(
+        2400,
+        Math.max(1200, candidatesRef.current.length * Math.max(2, activeTfs.length) * 2 + 200)
+      );
+      if (klineStoreRef.current.size > maxStoreEntries) {
         const activeSyms = new Set(candidatesRef.current.map(c => normalizeSymbol(c.symbol)));
         for (const k of klineStoreRef.current.keys()) {
-          const sym = k.split('-')[0];
+          const sepIdx = k.lastIndexOf('-');
+          const sym = sepIdx > 0 ? k.slice(0, sepIdx) : k;
           if (sym && !activeSyms.has(normalizeSymbol(sym))) {
             klineStoreRef.current.delete(k);
           }
@@ -2530,42 +2633,71 @@ export const useGrandCrossing = (
     signal?: AbortSignal,
     isRetry: boolean = false,
     isPrefetch: boolean = false,
-  ) => {
-    if (configRef.current.isStopped) return;
+  ): Promise<{ ok: boolean; skipped?: boolean; errorReason?: string; isRateLimited?: boolean; isInvalidSymbol?: boolean }> => {
+    if (configRef.current.isStopped) return { ok: false, skipped: true };
     const normSym = normalizeSymbol(symbol);
     const candidateItem = candidatesRef.current.find(
       (c) => normalizeSymbol(c.symbol) === normSym,
     );
-    const safeSym = symbol.endsWith("USDT") ? symbol : `${symbol}USDT`;
-    const cacheKey = `${safeSym}-FULL`;
-    const existingItem = cacheRef.current.get(cacheKey) || cacheRef.current.get(`${symbol}-FULL`);
+    const safeSym = formatToBinanceSymbol(symbol);
+    const existingItem =
+      cacheRef.current.get(`${normSym}-FULL`) ||
+      cacheRef.current.get(`${safeSym}-FULL`) ||
+      cacheRef.current.get(`${symbol}-FULL`);
     const item = candidateItem || existingItem;
-    if (!item) return;
+    if (!item) return { ok: false, skipped: true };
 
     const now = Date.now();
-    const fetchKey = `${symbol}-${tf}`;
+    const fetchKey = `${normSym}-${tf}`;
     const lastFetch = symbolTfLastFetchRef.current.get(fetchKey) || 0;
     const minFetchInterval = (candidatesRef.current || []).length <= 3 ? 500 : 1500;
     if (!isRetry && !isPrefetch && now - lastFetch < minFetchInterval) {
-      return;
+      return { ok: true, skipped: true };
     }
     symbolTfLastFetchRef.current.set(fetchKey, now);
+    if (isRetry) {
+      scanStatsRef.current.retried += 1;
+    }
 
     try {
-      const safeSymbol = formatToBinanceSymbol(symbol);
-      const fetchRes = await fetchKlinesForTf(safeSymbol, tf, 300, signal);
+      const fetchRes = await fetchKlinesForTf(safeSym, tf, 300, signal);
       const klines = fetchRes.klines;
       const latency = fetchRes.latency;
 
       if (klines && klines.length > 0) {
         klineStoreRef.current.set(`${normSym}-${tf}`, klines);
-        klineStoreRef.current.set(`${safeSymbol}-${tf}`, klines);
+        klineStoreRef.current.set(`${safeSym}-${tf}`, klines);
         klineMultiTfStore.saveKlines(symbol, tf, klines);
+        scanStatsRef.current.ok += 1;
+        scanStatsRef.current.perTfOk[tf] = (scanStatsRef.current.perTfOk[tf] || 0) + 1;
+        triggerScanStatsSync();
+        evaluateKlines(symbol, tf, klines, latency, fetchRes.errorReason);
+        return { ok: true };
       }
 
-      evaluateKlines(symbol, tf, klines, latency, fetchRes.errorReason);
+      const reason = fetchRes.errorReason || '【空数据】K线未返回数据';
+      const isRateLimited = reason.includes('429') || reason.includes('限流');
+      const isInvalidSymbol = reason.includes('400') || reason.includes('无效币种');
+      scanStatsRef.current.failed += 1;
+      scanStatsRef.current.perTfFailed[tf] = (scanStatsRef.current.perTfFailed[tf] || 0) + 1;
+      scanStatsRef.current.lastError = reason;
+      scanStatsRef.current.lastErrorTf = tf;
+      scanStatsRef.current.lastErrorSymbol = symbol;
+      scanStatsRef.current.lastErrorAt = Date.now();
+      triggerScanStatsSync();
+      evaluateKlines(symbol, tf, klines, latency, reason);
+      return { ok: false, errorReason: reason, isRateLimited, isInvalidSymbol };
     } catch (e: any) {
-      console.warn(`[Rolling] Skip ${symbol} ${tf}:`, e.message);
+      const reason = `【网络异常】${e?.message || '未知错误'}`;
+      console.warn(`[Rolling] Skip ${symbol} ${tf}:`, e?.message);
+      scanStatsRef.current.failed += 1;
+      scanStatsRef.current.perTfFailed[tf] = (scanStatsRef.current.perTfFailed[tf] || 0) + 1;
+      scanStatsRef.current.lastError = reason;
+      scanStatsRef.current.lastErrorTf = tf;
+      scanStatsRef.current.lastErrorSymbol = symbol;
+      scanStatsRef.current.lastErrorAt = Date.now();
+      triggerScanStatsSync();
+      return { ok: false, errorReason: reason };
     }
   };
 
@@ -2585,6 +2717,7 @@ export const useGrandCrossing = (
       return (idxA !== -1 ? idxA : 99) - (idxB !== -1 ? idxB : 99);
     });
 
+    const minPrefetchLen = configRef.current?.checkEma80Conflict ? 80 : 50;
     const tasks: { symbol: string; tf: string }[] = [];
     for (const item of currentCandidates) {
       if (!item || !item.symbol) continue;
@@ -2594,7 +2727,7 @@ export const useGrandCrossing = (
         const key = `${normSym}-${tf}`;
         const safeKey = `${safeSym}-${tf}`;
         const existing = klineStoreRef.current.get(key) || klineStoreRef.current.get(safeKey);
-        if (!existing || existing.length < 50) {
+        if (!existing || existing.length < minPrefetchLen) {
           if (!inFlightPrefetchKeysRef.current.has(key)) {
             tasks.push({ symbol: item.symbol, tf });
           }
@@ -2604,20 +2737,25 @@ export const useGrandCrossing = (
 
     if (tasks.length === 0) return;
 
-    // 🚀 6 协程高并发差量预热，配合 50ms 防抖节流，保证 300 币冷启动安全平滑，杜绝触发 429 限流
+    // 🚀 6 协程高并发差量预热，配合 50ms 防抖节流，并针对瞬时失败任务执行 1 轮低并发安全补拉
     const CONCURRENCY = 6;
     let taskIdx = 0;
+    const failedTasks: { symbol: string; tf: string }[] = [];
 
     const worker = async () => {
       while (taskIdx < tasks.length) {
         const currentTask = tasks[taskIdx++];
-        if (!currentTask) break;
+        if (!currentTask || configRef.current.isStopped) break;
         const taskKey = `${normalizeSymbol(currentTask.symbol)}-${currentTask.tf}`;
         inFlightPrefetchKeysRef.current.add(taskKey);
         try {
-          await processSymbol(currentTask.symbol, currentTask.tf, undefined, false, true);
+          const res = await processSymbol(currentTask.symbol, currentTask.tf, undefined, false, true);
+          if (!res.ok && !res.skipped && !res.isRateLimited && !res.isInvalidSymbol) {
+            failedTasks.push(currentTask);
+          }
           await delay(50); // 50ms 间隔并发节流，彻底杜绝币安 REST 429 权重超标
         } catch (_) {
+          failedTasks.push(currentTask);
         } finally {
           inFlightPrefetchKeysRef.current.delete(taskKey);
         }
@@ -2626,12 +2764,37 @@ export const useGrandCrossing = (
 
     const pool = Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker());
     await Promise.all(pool);
+
+    // 针对冷启动瞬时超时/异常的单币周期执行 1 次温和补拉（限流或无效币种不重试）
+    if (failedTasks.length > 0 && !configRef.current.isStopped) {
+      let retryIdx = 0;
+      const retryWorker = async () => {
+        while (retryIdx < failedTasks.length) {
+          const retryTask = failedTasks[retryIdx++];
+          if (!retryTask || configRef.current.isStopped) break;
+          const taskKey = `${normalizeSymbol(retryTask.symbol)}-${retryTask.tf}`;
+          if (inFlightPrefetchKeysRef.current.has(taskKey)) continue;
+          inFlightPrefetchKeysRef.current.add(taskKey);
+          try {
+            await delay(300);
+            await processSymbol(retryTask.symbol, retryTask.tf, undefined, true, true);
+          } catch (_) {
+          } finally {
+            inFlightPrefetchKeysRef.current.delete(taskKey);
+          }
+        }
+      };
+      const retryPool = Array.from({ length: Math.min(2, failedTasks.length) }, () => retryWorker());
+      await Promise.all(retryPool);
+    }
   }, []);
 
-  // ⚡ [Instant Prefetch Trigger]: 当初筛列表更新或出现新币种时，高并发秒级瞬间预热所有周期200根K线
+  // ⚡ [Instant Prefetch Trigger]: 当初筛列表更新或新勾选目标周期时，高并发立即差量预热缺失周期
   const prevCandidatePulseRef = useRef<string>("");
   useEffect(() => {
-    const pulse = JSON.stringify((candidates || []).map((c) => c.symbol));
+    const tfsKey = [...(config.timeframes || [])].sort().join(",");
+    const symbolsKey = (candidates || []).map((c) => c.symbol).join(",");
+    const pulse = `${tfsKey}::${symbolsKey}`;
     if (pulse !== prevCandidatePulseRef.current && candidates && candidates.length > 0) {
       prevCandidatePulseRef.current = pulse;
       prefetchCandidates(candidates);
@@ -2659,7 +2822,7 @@ export const useGrandCrossing = (
       while (isRunning) {
         try {
           if (configRef.current.isStopped) {
-            if (status !== 'IDLE') setStatus('IDLE');
+            if (statusRef.current !== 'IDLE') setStatus('IDLE');
             setScanText('已停止运行');
             await delay(1000);
             continue;
@@ -2689,8 +2852,9 @@ export const useGrandCrossing = (
             selectedTf = activeBig[bIdx];
             bigTfRoundIndexRef.current = (bIdx + 1) % activeBig.length;
           } else if (activeSmall.length > 0 && activeBig.length > 0) {
-            // 均开启：小周期优先（2:1 比例防饿死轮转）
-            if (smallTfStreakRef.current < 2) {
+            // 动态防饿死轮转：当开启的大周期数量多于小周期时切换为 1:1，确保各周期均稳步推进；否则维持 2:1 小周期优先
+            const maxSmallStreak = activeBig.length > activeSmall.length ? 1 : 2;
+            if (smallTfStreakRef.current < maxSmallStreak) {
               const sIdx = smallTfRoundIndexRef.current % activeSmall.length;
               selectedTf = activeSmall[sIdx];
               smallTfRoundIndexRef.current = (sIdx + 1) % activeSmall.length;
@@ -2753,16 +2917,32 @@ export const useGrandCrossing = (
               const ac = new AbortController();
               const timerId = setTimeout(() => ac.abort(), 6000);
               try {
-                await processSymbol(target.symbol, tf, ac.signal, false);
+                const res = await processSymbol(target.symbol, tf, ac.signal, false);
+                // 仅对瞬时拉取失败/超时/合成失败执行 1 次安全重试（限流 429 与无效币种 400 直接跳过，杜绝雪崩）
+                if (!res.ok && !res.skipped && !res.isRateLimited && !res.isInvalidSymbol && !configRef.current.isStopped) {
+                  await delay(250);
+                  const retryAc = new AbortController();
+                  const retryTimerId = setTimeout(() => retryAc.abort(), 4500);
+                  try {
+                    await processSymbol(target.symbol, tf, retryAc.signal, true);
+                  } catch (_) {
+                    // 快速熔断跳过，永不阻塞全局节拍
+                  } finally {
+                    clearTimeout(retryTimerId);
+                  }
+                }
               } catch (err) {
-                const retryAc = new AbortController();
-                const retryTimerId = setTimeout(() => retryAc.abort(), 4000);
-                try {
-                  await processSymbol(target.symbol, tf, retryAc.signal, true);
-                } catch (retryErr) {
-                  // 快速熔断跳过，永不阻塞全局节拍
-                } finally {
-                  clearTimeout(retryTimerId);
+                if (!configRef.current.isStopped) {
+                  await delay(250);
+                  const retryAc = new AbortController();
+                  const retryTimerId = setTimeout(() => retryAc.abort(), 4500);
+                  try {
+                    await processSymbol(target.symbol, tf, retryAc.signal, true);
+                  } catch (_) {
+                    // 快速熔断跳过，永不阻塞全局节拍
+                  } finally {
+                    clearTimeout(retryTimerId);
+                  }
                 }
               } finally {
                 clearTimeout(timerId);
@@ -3248,6 +3428,7 @@ export const useGrandCrossing = (
     lastScanTime,
     diagnostics,
     totalScanCount,
+    scanStats,
     removeItem,
     clearItems,
     removeSignal,

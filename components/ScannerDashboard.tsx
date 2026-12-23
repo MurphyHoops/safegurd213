@@ -31,6 +31,14 @@ import {
   getGoldenSurgeConfigStorageKey,
   readExternalFilterDirection,
 } from "../services/goldenSurgeEngine";
+import {
+  OpenChannelSource,
+  checkChannelMutexBeforeOpen,
+  collectActivePositionChannelsForSymbol,
+  shouldEmitChannelMutexLog,
+} from "../services/channelMutexGuard";
+import { copySignalStore } from "../src/copySignal/copySignalStore";
+import { scoutLiveConsumer } from "../src/copySignal/scoutLiveConsumer";
 
 const buildFixedFallbackCandidates = (
   customSymbolsRaw: string | undefined,
@@ -3278,6 +3286,35 @@ const ScannerDashboardInner: React.FC<
           ? backtestPositionsRef.current
           : livePositionsRef.current;
 
+      const requestedChannel: OpenChannelSource =
+        (extraProps as any)?.sourceChannel === 'SCOUT' ||
+        (extraProps as any)?.sourceChannel === 'MANUAL' ||
+        (extraProps as any)?.sourceChannel === 'SCANNER_TERMINAL'
+          ? (extraProps as any).sourceChannel
+          : (isManual ? 'MANUAL' : 'SCANNER_TERMINAL');
+
+      // 🔒 [侦察兵通道 与 主账号（手动 + 全域扫描终端所有入口）同币种双向互斥拦截锁]
+      if (scannerMode !== "BACKTEST") {
+        const activeScoutSlotSymbols = [
+          ...copySignalStore.getState().slots.filter((s) => s.status === 'ACTIVE').map((s) => s.symbol),
+          ...scoutLiveConsumer.getActiveSlotSymbols(),
+        ];
+        const mutexResult = checkChannelMutexBeforeOpen(
+          requestedChannel,
+          collectActivePositionChannelsForSymbol(cleanSymbol, activePositions, activeScoutSlotSymbols)
+        );
+        if (!mutexResult.allowed) {
+          if (shouldEmitChannelMutexLog(`scanner_mutex_${requestedChannel}_${cleanSymbol}`) && onLog) {
+            onLog(
+              "WARNING",
+              `🛡️ [通道互斥拦截] ${cleanSymbol} (${requestedChannel}) | ${mutexResult.message}`
+            );
+          }
+          console.warn(`[Trade Reject] Channel mutex blocked ${cleanSymbol} (${requestedChannel}): ${mutexResult.reasonCode}`);
+          return false;
+        }
+      }
+
       // 🛡️ [Anti-Double Open Safety Check] (自动策略生效，手动开仓与复开允许透传)
       const existingPos = activePositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol);
       if (existingPos && !isManual && !(extraProps as any)?.isReopened) {
@@ -3419,6 +3456,7 @@ const ScannerDashboardInner: React.FC<
         triggerReason: reason,
         leverage: (extraProps as any)?.leverage || config.leverage || 20,
         ...extraProps,
+        sourceChannel: requestedChannel,
       };
 
       inFlightTradeSymbolsRef.current.set(cleanSymbol, Date.now());
@@ -3927,6 +3965,7 @@ const ScannerDashboardInner: React.FC<
         {
           strategyId: selectedStrategyId,
           strategyName: '黄金涨跌幅瞬时开仓',
+          sourceChannel: 'SCANNER_TERMINAL',
           customActionConfig: actionConfigRef.current || undefined,
         } as Partial<Position>
       );
@@ -5392,6 +5431,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
         undefined,
         {
           strategyName: '黄金涨跌幅瞬时开仓',
+          sourceChannel: 'SCANNER_TERMINAL',
         } as Partial<Position>
       );
     },

@@ -1,5 +1,6 @@
 import { Position, PositionSide, TradeLog, TradeLogRole } from '../types';
 import { normalizeSymbol } from './symbolUtils';
+import { HedgeLegDisplayResult, resolveHedgeLegRemainingDisplay } from './hedgeRemainingDisplay';
 
 export interface CycleSummaryStats {
     grossProfit: number;
@@ -28,6 +29,7 @@ export interface ClassifiedTradeLog {
      */
     canShowRunning: boolean;
     matchedLivePosition?: Position;
+    hedgeRemainingDisplay?: HedgeLegDisplayResult;
     actionLabel: string;
     actionBadgeClass: string;
     statusText: string;
@@ -586,6 +588,39 @@ export function classifyAndBuildLifecycles(
                 ? (role === 'MAIN_OPEN' ? activeMainLegPos : activeHedgeLegPos)
                 : undefined;
 
+            let hedgeRemainingDisplay: HedgeLegDisplayResult | undefined;
+            if (hasHedgeInCycle && isPrimaryAnchor && (role === 'MAIN_OPEN' || role === 'HEDGE_OPEN')) {
+                const isMainLegRole = role === 'MAIN_OPEN';
+                const legCutLogs = cutLogs.filter(c => {
+                    if (c.parent_entry_id && log.entry_id && c.parent_entry_id === log.entry_id) {
+                        return true;
+                    }
+                    if (mainDirection !== hedgeDirection) {
+                        return c.direction === log.direction;
+                    }
+                    return isMainLegRole ? !isHedgeLogEntry(c) : isHedgeLogEntry(c);
+                });
+                const cutFromLogs = legCutLogs.reduce((sum, c) => sum + getEffectiveSliceCostUsdt(c), 0);
+                const cutFromPos =
+                    legCutLogs.length === 0 && matchedLivePosition && (matchedLivePosition.amputatedAmount || 0) > 0
+                        ? (matchedLivePosition.amputatedAmount || 0) * (matchedLivePosition.entryPrice || log.entry_price || 0)
+                        : 0;
+                const cutValueUsdt = cutFromLogs > 0 ? cutFromLogs : cutFromPos;
+                const remainingValueUsdt =
+                    canShowRunning && matchedLivePosition && (matchedLivePosition.amount || 0) > 0
+                        ? (matchedLivePosition.amount || 0) * (matchedLivePosition.entryPrice || log.entry_price || 0)
+                        : 0;
+                const firstEventCost = (log.events?.[0]?.amount || 0) * (log.entry_price || log.events?.[0]?.price || 0);
+                const initialValueUsdt = Math.max(log.cost_usdt || 0, firstEventCost, remainingValueUsdt + cutValueUsdt);
+
+                hedgeRemainingDisplay = resolveHedgeLegRemainingDisplay({
+                    role,
+                    initialValueUsdt,
+                    remainingValueUsdt,
+                    cutValueUsdt
+                });
+            }
+
             let actionLabel = '';
             let actionBadgeClass = '';
             let statusText = '';
@@ -714,6 +749,7 @@ export function classifyAndBuildLifecycles(
                 isCycleSettled: !isActiveCycle,
                 canShowRunning,
                 matchedLivePosition,
+                hedgeRemainingDisplay,
                 actionLabel,
                 actionBadgeClass,
                 statusText,

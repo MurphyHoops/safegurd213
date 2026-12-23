@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   ChevronDown,
@@ -22,16 +22,21 @@ import {
   Star,
   Trash2,
   Unlink,
+  Wifi,
+  Zap,
 } from 'lucide-react';
 import { copySignalStore } from '../../src/copySignal/copySignalStore';
+import { PrivateCopyGuideBanner } from './PrivateCopyGuideAndSearch';
 import {
   CopySignalPersistedState,
+  detectPrivateLeadTarget,
   FollowTargetConfig,
   formatScoutDisplayLabel,
   getEffectiveSameSymbolMode,
   getEffectiveScoutCooperationMode,
   normalizeFollowTargets,
   parseScoutTargetKey,
+  PrivateFollowVerifyResult,
   resolveLockedMultiTraderScout,
   resolveScoutLockedExchange,
   SameSymbolMultiTraderMode,
@@ -44,12 +49,17 @@ import {
   TraderLivePositionsDrawer,
 } from '../LeadTraderSearchModal';
 import {
+  BEGINNER_PRESETS,
+  ConnectionMode,
   DEFAULT_EXTRA_CONFIG,
   getBoundLeadTraderDisplay,
+  HiddenApiChannelStatusCard,
+  LiveBridgeStateData,
   MonitorSnapshotData,
   MonitorTaskStatusData,
   resolveHiddenApiChannelDisplay,
   ScoutProExtraConfig,
+  SimEngineReportData,
 } from '../ScoutConfigPanel';
 import { ScoutLicenseStatusData, ScoutTier } from '../TierAndActivationModal';
 import {
@@ -57,26 +67,26 @@ import {
   loadFavoriteTraders,
 } from './scoutFavoritesStorage';
 import {
-  AddPositionPolicy,
-  formatMainControlSummary,
+  buildLeadTraderProfileUrl,
+  LeadTraderProfileLink,
+  resolveScoutBoundTraderProfileUrl,
+} from './LeadTraderProfileLink';
+import {
   formatOpenParamsSummary,
   getDefaultVirtualCapitalByExchange,
   InitialPositionPolicy,
   MainAccountControlConfig,
-  MainBufferMode,
-  MultiScoutConflictMode,
   resolveScoutVirtualCapitalUsdt,
-  ReverseSignalPolicy,
-  sanitizeMainAccountControl,
   sanitizeScoutOpenParams,
   ScoutLeverageMode,
-  ScoutMarginMode,
   ScoutOpenParamsConfig,
   ScoutOpenSizingMode,
-  ScoutOrderType,
 } from './scoutOpenParamsStorage';
 import { ScoutOpenParamsModal } from './ScoutOpenParamsModal';
-import { ScoutTermTooltip } from './ScoutTermTooltip';
+import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
+import { ScoutRealtimePanoramaPanel } from './ScoutRealtimePanoramaPanel';
+import { DualExchangeWsDiagnosticsBar } from './DualExchangeWsDiagnosticsBar';
+import { ReadOnlyApiPoolAccount } from './scoutInfraStorage';
 
 export interface ScoutSelectionZoneProps {
   storeState: CopySignalPersistedState;
@@ -130,11 +140,44 @@ export interface ScoutSelectionZoneProps {
     },
     editingTargetId?: string
   ) => void;
+  onVerifyPrivateFollowTarget?: (
+    scout: ScoutAccountConfig,
+    targetPayload: {
+      targetId?: string;
+      traderId: string;
+      nickname: string;
+      exchange: 'BINANCE' | 'OKX';
+      inviteCode?: string;
+      isPrivate?: boolean;
+      isPositionPublic?: boolean;
+    }
+  ) => Promise<PrivateFollowVerifyResult | null>;
   onUpdateScoutSameSymbolMode: (
     scout: ScoutAccountConfig,
     mode: SameSymbolMultiTraderMode
   ) => void;
   onUpdateScoutCooperationMode: (mode: ScoutCooperationMode) => void;
+  liveBridgeState?: LiveBridgeStateData | null;
+  simEngineReport?: SimEngineReportData | null;
+  getMarkPrice?: (symbol: string) => number | undefined;
+  onShowToast?: (type: 'success' | 'warn' | 'error', text: string) => void;
+  onRetrySync?: () => void;
+  readOnlyPool?: ReadOnlyApiPoolAccount[];
+  activeMonitorTask?: MonitorTaskStatusData | null;
+  maxHiddenReadOnlyScouts?: number;
+  hiddenApiScoutCount?: number;
+  onConnectionModeSwitch?: (mode: ConnectionMode) => void;
+  onSelectPoolAccount?: (accountId: string) => void;
+  onExchangeSwitch?: (ex: 'OKX' | 'BINANCE') => void;
+  updateActiveScout?: (patch: Partial<ScoutAccountConfig>) => void;
+  activeScoutIndex?: number;
+  activeRunMode?: 'SIMULATION' | 'LIVE';
+  onBatchStartSimulation?: () => void;
+  onPauseAll?: () => void;
+  onApplyPreset?: (preset: (typeof BEGINNER_PRESETS)[number]) => void;
+  updateActiveExtra?: (patch: Partial<ScoutProExtraConfig>) => void;
+  activeLiveSlotsCount?: number;
+  onEmergencyCloseAllLive?: () => Promise<void> | void;
 }
 
 export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
@@ -156,7 +199,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   onGoToExecutionZone,
   onOpenTierModal,
   onSaveGlobalOpenParams,
-  onSaveMainControl,
   onSaveScoutOpenParams,
   onStartSimulation,
   onPauseSimulation,
@@ -172,7 +214,32 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   onClearScoutPlatformTargets,
   onUpdateScoutSameSymbolMode,
   onUpdateScoutCooperationMode,
+  liveBridgeState = null,
+  simEngineReport = null,
+  getMarkPrice,
+  onShowToast,
+  onRetrySync,
+  readOnlyPool = [],
+  activeMonitorTask = null,
+  maxHiddenReadOnlyScouts = 0,
+  hiddenApiScoutCount = 0,
+  onConnectionModeSwitch,
+  onSelectPoolAccount,
+  onExchangeSwitch,
+  updateActiveScout,
+  activeScoutIndex,
+  activeRunMode,
+  onBatchStartSimulation,
+  onPauseAll,
+  onApplyPreset,
+  updateActiveExtra,
+  activeLiveSlotsCount = 0,
+  onEmergencyCloseAllLive,
 }) => {
+  const [inlineApiOpen, setInlineApiOpen] = useState(false);
+  const [confirmEmergencyClose, setConfirmEmergencyClose] = useState(false);
+  const [isEmergencyClosing, setIsEmergencyClosing] = useState(false);
+  const assignedListRef = useRef<HTMLElement | null>(null);
   const [favoriteCount, setFavoriteCount] = useState<number>(
     () => loadFavoriteTraders().length
   );
@@ -183,13 +250,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
     ...globalOpenParams,
   }));
   const [defaultsDirty, setDefaultsDirty] = useState<boolean>(false);
-
-  // 1B. 「主账号实盘开仓总控」折叠状态 & 表单草稿（默认折叠为一行摘要）
-  const [mainCtrlExpanded, setMainCtrlExpanded] = useState<boolean>(false);
-  const [mainCtrlDraft, setMainCtrlDraft] = useState<MainAccountControlConfig>(() => ({
-    ...mainControl,
-  }));
-  const [mainCtrlDirty, setMainCtrlDirty] = useState<boolean>(false);
 
   // 2. 持仓展开状态（按 scoutId）
   const [expandedPositionsMap, setExpandedPositionsMap] = useState<Record<string, boolean>>({});
@@ -230,12 +290,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
     }
   }, [globalOpenParams, defaultsDirty]);
 
-  useEffect(() => {
-    if (!mainCtrlDirty) {
-      setMainCtrlDraft({ ...mainControl });
-    }
-  }, [mainControl, mainCtrlDirty]);
-
   const updateDefaultsDraft = (patch: Partial<ScoutOpenParamsConfig>) => {
     setDefaultsDraft((prev) => ({ ...prev, ...patch }));
     setDefaultsDirty(true);
@@ -246,22 +300,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
     onSaveGlobalOpenParams(cleaned);
     setDefaultsDraft(cleaned);
     setDefaultsDirty(false);
-    setMainCtrlDraft((prev) => ({
-      ...prev,
-      initialPositionPolicy: cleaned.initialPositionPolicy || 'IGNORE_OLD',
-    }));
-  };
-
-  const updateMainCtrlDraft = (patch: Partial<MainAccountControlConfig>) => {
-    setMainCtrlDraft((prev) => ({ ...prev, ...patch }));
-    setMainCtrlDirty(true);
-  };
-
-  const handleSaveMainCtrlClick = () => {
-    const cleaned = sanitizeMainAccountControl(mainCtrlDraft, mainControl);
-    onSaveMainControl(cleaned);
-    setMainCtrlDraft(cleaned);
-    setMainCtrlDirty(false);
   };
 
   const getScoutExtra = (scout: ScoutAccountConfig): ScoutProExtraConfig => {
@@ -341,6 +379,11 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
     'MARKET_CATCHUP'
       ? 'MARKET_CATCHUP'
       : 'IGNORE_OLD';
+  const effectiveCardAOldBetterPriceOnly = Boolean(
+    defaultsDirty
+      ? defaultsDraft.oldPositionBetterPriceOnly
+      : globalOpenParams.oldPositionBetterPriceOnly ?? mainControl.oldPositionBetterPriceOnly
+  );
   const lockedMultiInfo = resolveLockedMultiTraderScout(storeState.scouts, proExtrasMap);
   const lockedMultiScoutLabel = lockedMultiInfo.lockedScout
     ? formatScoutDisplayLabel(lockedMultiInfo.lockedScout)
@@ -358,6 +401,30 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   const modalExtra = modalScout ? getScoutExtra(modalScout) : null;
 
   const maxSlotsDisplay = Math.min(8, maxSimScouts >= 999 ? 8 : maxSimScouts);
+
+  const mainAccountExchange: 'BINANCE' | 'OKX' =
+    systemSettings?.activeExchange === 'OKX' ? 'OKX' : 'BINANCE';
+  const mainAccountExchangeLabel =
+    mainAccountExchange === 'OKX' ? '欧易 OKX' : '币安 Binance';
+  const resolvedScoutIndex =
+    typeof activeScoutIndex === 'number' && activeScoutIndex >= 0
+      ? activeScoutIndex
+      : Math.max(
+          0,
+          storeState.scouts.findIndex((s) => s.id === activeScout.id)
+        );
+  const resolvedRunMode: 'SIMULATION' | 'LIVE' =
+    activeRunMode ?? (activeExtra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION');
+  const { leadTraderId: boundId, leadTraderName: boundName } = getBoundLeadTraderDisplay(
+    activeScout,
+    activeExtra
+  );
+  const slotTagPrefix = `SCOUT_${String(resolvedScoutIndex + 1).padStart(2, '0')}_${(
+    activeScout.name || 'SCOUT'
+  )
+    .replace(/\s+/g, '')
+    .slice(0, 10)}`;
+  const enabledCount = storeState.scouts.filter((s) => s.enabled).length;
 
   return (
     <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4 custom-scrollbar">
@@ -754,10 +821,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     type="button"
                     onClick={() => {
                       updateDefaultsDraft({ initialPositionPolicy: 'IGNORE_OLD' });
-                      setMainCtrlDraft((prev) => ({
-                        ...prev,
-                        initialPositionPolicy: 'IGNORE_OLD',
-                      }));
                     }}
                     className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                       effectiveCardAInitialPolicy === 'IGNORE_OLD'
@@ -789,10 +852,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     type="button"
                     onClick={() => {
                       updateDefaultsDraft({ initialPositionPolicy: 'MARKET_CATCHUP' });
-                      setMainCtrlDraft((prev) => ({
-                        ...prev,
-                        initialPositionPolicy: 'MARKET_CATCHUP',
-                      }));
                     }}
                     className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                       effectiveCardAInitialPolicy === 'MARKET_CATCHUP'
@@ -822,6 +881,58 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     </div>
                   </button>
                 </div>
+
+                {/* 紧邻下方：老单仅在更优价格时跟进设置 */}
+                <label
+                  className={`p-3 rounded-xl border flex items-start justify-between gap-3 transition-all cursor-pointer ${
+                    effectiveCardAOldBetterPriceOnly
+                      ? effectiveCardAInitialPolicy === 'MARKET_CATCHUP'
+                        ? 'bg-cyan-500/12 border-cyan-400/70 text-white shadow-sm'
+                        : 'bg-cyan-950/30 border-cyan-500/40 text-slate-200'
+                      : 'bg-slate-900/65 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={effectiveCardAOldBetterPriceOnly}
+                      onChange={(e) => {
+                        updateDefaultsDraft({
+                          oldPositionBetterPriceOnly: e.target.checked,
+                        });
+                      }}
+                      className="mt-0.5 w-4 h-4 rounded border-slate-600 bg-slate-950 text-cyan-400 accent-cyan-400 shrink-0 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-black text-[12px] leading-snug text-white flex flex-wrap items-center gap-1.5">
+                        <span>老单仅在更优价格时跟进</span>
+                        <span className="text-[10.5px] font-bold text-slate-300">
+                          （做空当前价高于开仓价、做多当前价低于开仓价，反向绝对不开仓）
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-1 leading-snug">
+                        做空仅当 <span className="font-mono text-rose-300">当前价 &gt; 带单开仓价</span> 时放行开仓，做多仅当{' '}
+                        <span className="font-mono text-emerald-300">当前价 &lt; 带单开仓价</span>{' '}
+                        时放行开仓；价格相反、持平或缺少有效价格时绝对拦截不开仓并记录拦截日志。
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 border ${
+                      effectiveCardAOldBetterPriceOnly
+                        ? effectiveCardAInitialPolicy === 'MARKET_CATCHUP'
+                          ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                          : 'bg-slate-800 border-slate-600 text-slate-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-500'
+                    }`}
+                  >
+                    {effectiveCardAOldBetterPriceOnly
+                      ? effectiveCardAInitialPolicy === 'MARKET_CATCHUP'
+                        ? '已启用门禁'
+                        : '待生效（需选自动跟）'
+                      : '未启用'}
+                  </span>
+                </label>
 
                 {effectiveCardAInitialPolicy === 'MARKET_CATCHUP' && (
                   <div className="p-2.5 rounded-lg bg-amber-950/45 border border-amber-500/45 text-[11px] text-amber-200 flex items-start gap-2">
@@ -1050,346 +1161,168 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
             </div>
           )}
         </section>
+      </div>
 
-        {/* 卡片 B：主账号实盘开仓总控 (Main Account Execution Control) */}
-        <section className="rounded-2xl bg-slate-950/90 border border-slate-800 overflow-hidden">
-          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-slate-950">
-            <button
-              type="button"
-              onClick={() => setMainCtrlExpanded((prev) => !prev)}
-              className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer group"
-            >
-              <span className="text-xs sm:text-sm font-black text-white flex items-center gap-1.5 flex-wrap">
-                <span>🛡️ 主账号实盘开仓总控：</span>
-                <span className="font-mono text-emerald-300 font-bold">
-                  {formatMainControlSummary(mainControl)}
-                </span>
-                {mainCtrlDirty && (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/45 text-[10px] text-amber-300">
-                    有未保存修改
+      {/* =================================================================== */}
+      {/* 策略配置槽位快捷栏（迁自 ③ 区：槽位切换 + 批量启停 + 当前槽位摘要）       */}
+      {/* =================================================================== */}
+      <section className="rounded-2xl bg-slate-950/85 border border-slate-800 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span className="text-xs font-black text-white shrink-0">策略配置槽位：</span>
+            {storeState.scouts.map((scout) => {
+              const isSelected = scout.id === activeScout.id;
+              const ex = proExtrasMap[scout.id];
+              const isLive = ex?.runMode === 'LIVE';
+              const { leadTraderName } = getBoundLeadTraderDisplay(scout, ex);
+              return (
+                <button
+                  key={scout.id}
+                  type="button"
+                  onClick={() => onSelectScoutId(scout.id)}
+                  title={
+                    leadTraderName
+                      ? `${formatScoutDisplayLabel(scout)} · ${leadTraderName}`
+                      : formatScoutDisplayLabel(scout)
+                  }
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
+                    isSelected
+                      ? 'bg-indigo-600/25 border-indigo-400 text-white shadow'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      scout.enabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
+                    }`}
+                  />
+                  {scout.remark ? (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-amber-300">{scout.remark}</span>
+                      <span className="text-[10px] text-slate-400">{scout.name}</span>
+                    </span>
+                  ) : (
+                    <span>{scout.name}</span>
+                  )}
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded ${
+                      isLive ? 'bg-rose-500/20 text-rose-300' : 'bg-cyan-500/15 text-cyan-300'
+                    }`}
+                  >
+                    {isLive ? '实盘' : '模拟'}
                   </span>
-                )}
-              </span>
-            </button>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setMainCtrlExpanded((prev) => !prev)}
-                className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-bold text-emerald-300 flex items-center gap-1 cursor-pointer transition-colors"
-              >
-                {mainCtrlExpanded ? (
-                  <>
-                    收起 <ChevronUp size={13} />
-                  </>
-                ) : (
-                  <>
-                    [展开修改] <ChevronDown size={13} />
-                  </>
-                )}
-              </button>
-            </div>
+                </button>
+              );
+            })}
           </div>
 
-          {mainCtrlExpanded && (
-            <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-3.5 text-xs bg-slate-900/40">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[11px] text-slate-400">
-                  Main Account Execution Control：全局资金闸门、多侦察兵冲突分账、信号映射与下单属性总控，保存后即时同步至实盘引擎。
-                </p>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onBatchStartSimulation?.()}
+              className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-xs font-black text-white flex items-center gap-1.5 shadow cursor-pointer"
+              title="将所有已绑定带单员的模拟槽位一键启动（多槽位自动错峰保护）"
+            >
+              <Play size={13} /> 一键批量启动模拟
+            </button>
+            <button
+              type="button"
+              disabled={enabledCount === 0}
+              onClick={() => onPauseAll?.()}
+              className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600/30 border border-slate-700 hover:border-rose-500/50 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              <Pause size={13} /> 全部暂停 ({enabledCount})
+            </button>
+            {onEmergencyCloseAllLive &&
+              (confirmEmergencyClose ? (
+                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-rose-950/90 border border-rose-500/60 text-xs">
+                  <span className="text-rose-200 font-bold">
+                    确认全平 {activeLiveSlotsCount} 个实盘仓位？
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isEmergencyClosing}
+                    onClick={async () => {
+                      setIsEmergencyClosing(true);
+                      try {
+                        await onEmergencyCloseAllLive();
+                      } finally {
+                        setIsEmergencyClosing(false);
+                        setConfirmEmergencyClose(false);
+                      }
+                    }}
+                    className="px-2.5 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black cursor-pointer disabled:opacity-50"
+                  >
+                    {isEmergencyClosing ? '全平中...' : '确认全平'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isEmergencyClosing}
+                    onClick={() => setConfirmEmergencyClose(false)}
+                    className="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 font-bold cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleSaveMainCtrlClick}
-                  className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-xs font-black text-white flex items-center gap-1.5 shadow cursor-pointer shrink-0"
+                  disabled={activeLiveSlotsCount === 0}
+                  onClick={() => setConfirmEmergencyClose(true)}
+                  className="px-3.5 py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-600/80 border border-rose-500/45 text-xs font-black text-rose-200 hover:text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  title="紧急市价平掉所有活跃实盘跟单仓位（强制只减仓 reduceOnly）"
                 >
-                  <Save size={13} /> 保存主账号总控
+                  <ShieldAlert size={13} /> 紧急全平实盘 ({activeLiveSlotsCount})
                 </button>
-              </div>
+              ))}
+          </div>
+        </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                {/* 组 1：全局资金与仓位总闸 */}
-                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
-                  <div className="font-black text-cyan-300 flex items-center gap-1.5">
-                    <span>1. 全局资金与仓位总闸</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="text-slate-300 font-bold mb-1 flex items-center gap-1">
-                        <span>安全缓冲金</span>
-                        <ScoutTermTooltip text="留存比例%或固定USDT，可用保证金触底时拒绝一切新开仓" />
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <select
-                          value={mainCtrlDraft.bufferMode}
-                          onChange={(e) =>
-                            updateMainCtrlDraft({
-                              bufferMode: e.target.value as MainBufferMode,
-                              bufferValue:
-                                e.target.value === 'FIXED_USDT'
-                                  ? mainCtrlDraft.bufferMode === 'PERCENT'
-                                    ? 500
-                                    : mainCtrlDraft.bufferValue
-                                  : mainCtrlDraft.bufferMode === 'FIXED_USDT'
-                                    ? 30
-                                    : mainCtrlDraft.bufferValue,
-                            })
-                          }
-                          className="px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] shrink-0"
-                        >
-                          <option value="PERCENT">比例 %</option>
-                          <option value="FIXED_USDT">固定 U</option>
-                        </select>
-                        <input
-                          type="number"
-                          min={0}
-                          max={mainCtrlDraft.bufferMode === 'PERCENT' ? 95 : 1000000}
-                          step={mainCtrlDraft.bufferMode === 'PERCENT' ? 5 : 50}
-                          value={mainCtrlDraft.bufferValue}
-                          onChange={(e) =>
-                            updateMainCtrlDraft({
-                              bufferValue: Math.max(0, Number(e.target.value) || 0),
-                            })
-                          }
-                          className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-300 font-bold mb-1 flex items-center gap-1">
-                        <span>主账号总币种上限</span>
-                        <ScoutTermTooltip text="主账号最大同时持仓币种总数" />
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={1}
-                          max={50}
-                          step={1}
-                          value={mainCtrlDraft.maxTotalSymbols}
-                          onChange={(e) =>
-                            updateMainCtrlDraft({
-                              maxTotalSymbols: Math.min(50, Math.max(1, Number(e.target.value) || 6)),
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
-                        />
-                        <span className="text-slate-400 font-mono shrink-0">币</span>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-300 font-bold mb-1 flex items-center gap-1">
-                        <span>单币种总仓位上限</span>
-                        <ScoutTermTooltip text="所有侦察兵在同一币种上的累计最大开仓规模 (USDT)" />
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={10}
-                          max={5000000}
-                          step={100}
-                          value={mainCtrlDraft.maxSingleSymbolCapitalUsdt}
-                          onChange={(e) =>
-                            updateMainCtrlDraft({
-                              maxSingleSymbolCapitalUsdt: Math.max(10, Number(e.target.value) || 1000),
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
-                        />
-                        <span className="text-slate-400 font-mono shrink-0">U</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 组 2：多侦察兵同币种信号冲突处理 */}
-                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2.5">
-                  <div className="font-black text-amber-300 flex items-center justify-between gap-2">
-                    <span>2. 多侦察兵同币种信号冲突处理（单选）</span>
-                    <select
-                      value={mainCtrlDraft.reverseSignalPolicy}
-                      onChange={(e) =>
-                        updateMainCtrlDraft({
-                          reverseSignalPolicy: e.target.value as ReverseSignalPolicy,
-                        })
-                      }
-                      className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-bold text-slate-200"
-                      title="反向信号处理选项"
-                    >
-                      <option value="ALLOW_HEDGE">反向信号：允许双向持仓</option>
-                      <option value="REJECT_OPPOSITE">反向信号：未平仓前拒绝反向开仓</option>
-                    </select>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateMainCtrlDraft({
-                          conflictMode: 'FIRST_EXCLUSIVE' as MultiScoutConflictMode,
-                        })
-                      }
-                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                        mainCtrlDraft.conflictMode === 'FIRST_EXCLUSIVE'
-                          ? 'bg-amber-500/15 border-amber-400 text-white'
-                          : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-600'
-                      }`}
-                    >
-                      <div className="font-black text-[11.5px]">模式 A：首单独占（默认）</div>
-                      <div className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
-                        最先开出某币种的侦察兵独占该币，平仓前忽略其他侦察兵同币种开仓信号。
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateMainCtrlDraft({
-                          conflictMode: 'TAGGED_ISOLATED' as MultiScoutConflictMode,
-                        })
-                      }
-                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                        mainCtrlDraft.conflictMode === 'TAGGED_ISOLATED'
-                          ? 'bg-cyan-500/15 border-cyan-400 text-white'
-                          : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-600'
-                      }`}
-                    >
-                      <div className="font-black text-[11.5px]">模式 B：独立分账（唯一标记）</div>
-                      <div className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
-                        打上 <span className="font-mono text-cyan-300">tagId=scout+trader+qty</span>，平仓强制 <span className="font-mono text-cyan-300">reduceOnly</span> 取 min(子仓位, 实盘余量)，防爆仓按标记独立移交。
-                      </div>
-                    </button>
-                  </div>
-                </div>
-
-                {/* 组 3：信号映射与熔断保护 */}
-                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2.5">
-                  <div className="font-black text-indigo-300">3. 信号映射与熔断保护</div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">启动老仓处理</label>
-                      <select
-                        value={mainCtrlDraft.initialPositionPolicy}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            initialPositionPolicy: e.target.value as InitialPositionPolicy,
-                          })
-                        }
-                        className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px]"
-                      >
-                        <option value="IGNORE_OLD">忽略老仓只跟新开</option>
-                        <option value="MARKET_CATCHUP">市价补跟</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">加仓信号处理</label>
-                      <select
-                        value={mainCtrlDraft.addPositionPolicy}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            addPositionPolicy: e.target.value as AddPositionPolicy,
-                          })
-                        }
-                        className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px]"
-                      >
-                        <option value="FIRST_ENTRY_ONLY">只跟首单不加仓</option>
-                        <option value="SYNC_ADD">同步跟加</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">延迟超时熔断 (秒)</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={120}
-                        step={1}
-                        value={mainCtrlDraft.signalTimeoutSeconds}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            signalTimeoutSeconds: Math.min(120, Math.max(1, Number(e.target.value) || 5)),
-                          })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">防滑点追高 (%)</label>
-                      <input
-                        type="number"
-                        min={0.05}
-                        max={20}
-                        step={0.1}
-                        value={mainCtrlDraft.maxSlippagePct}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            maxSlippagePct: Math.min(20, Math.max(0.05, Number(e.target.value) || 0.5)),
-                          })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* 组 4：下单执行属性 */}
-                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2.5">
-                  <div className="font-black text-emerald-300">4. 下单执行属性</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">下单类型</label>
-                      <select
-                        value={mainCtrlDraft.orderType}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            orderType: e.target.value as ScoutOrderType,
-                          })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
-                      >
-                        <option value="MARKET">市价单（默认）</option>
-                        <option value="LIMIT">限价单</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">保证金模式</label>
-                      <select
-                        value={mainCtrlDraft.marginMode}
-                        onChange={(e) =>
-                          updateMainCtrlDraft({
-                            marginMode: e.target.value as ScoutMarginMode,
-                          })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
-                      >
-                        <option value="CROSS">全仓 (Cross)</option>
-                        <option value="ISOLATED">逐仓 (Isolated)</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="text-slate-400 mb-1 block text-[11px]">持仓模式（默认锁定）</label>
-                      <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-emerald-500/35 text-emerald-300 font-bold text-[11px] flex items-center justify-between">
-                        <span>双向持仓 (Hedge Mode)</span>
-                        <span>🔒</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-        </section>
-      </div>
+        {/* 当前槽位摘要条 */}
+        <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 font-black">
+              {activeScout.remark ? (
+                <>
+                  <span className="text-amber-300">{activeScout.remark}</span>
+                  <span className="text-[10px] font-bold text-slate-300">{activeScout.name}</span>
+                </>
+              ) : (
+                <span>{activeScout.name}</span>
+              )}
+            </span>
+            <span className="text-slate-300 inline-flex items-center gap-1 min-w-0">
+              <span className="shrink-0">绑定带单员：</span>
+              <LeadTraderProfileLink
+                label={boundName || (boundId ? `ID:${boundId}` : '尚未绑定')}
+                url={resolveScoutBoundTraderProfileUrl(activeScout, activeExtra)}
+                className="font-bold text-cyan-300 max-w-[200px]"
+                iconSize={11}
+              />
+            </span>
+            {!boundId && !activeScout.apiKey.trim() && (
+              <button
+                type="button"
+                onClick={() => onOpenSearchModal('DISCOVERY')}
+                className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-bold hover:bg-amber-500/30 cursor-pointer"
+              >
+                选人绑定
+              </button>
+            )}
+          </div>
+          <span className="font-mono text-[11px] text-indigo-300">
+            隔离标签：{slotTagPrefix}
+          </span>
+        </div>
+      </section>
 
       {/* =================================================================== */}
       {/* 二、已指派带单员作战列表（纵向排列 + 快捷发车 + 单人独立参数）            */}
       {/* =================================================================== */}
-      <section className="rounded-2xl bg-slate-950/85 border border-slate-800 p-4 sm:p-5 space-y-4">
+      <section
+        ref={assignedListRef}
+        className="rounded-2xl bg-slate-950/85 border border-slate-800 p-4 sm:p-5 space-y-4"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -1461,6 +1394,8 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
           </div>
         </div>
 
+        <PrivateCopyGuideBanner />
+
         {/* 纵向作战列表 */}
         {assignedScouts.length === 0 ? (
           <div className="rounded-2xl bg-gradient-to-b from-indigo-950/30 to-slate-900/70 border border-dashed border-indigo-500/40 p-7 flex flex-col items-center justify-center text-center space-y-3">
@@ -1516,9 +1451,9 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
               const resolvedExchange: 'OKX' | 'BINANCE' =
                 lockedEx || extra.boundTrader?.exchange || extra.uiExchange;
               const resolvedTraderId =
+                leadTraderId ||
                 (scout.leadPortfolioId || '').trim() ||
                 extra.boundTrader?.traderId ||
-                leadTraderId ||
                 '';
               const isHiddenApi = extra.connectionMode === 'HIDDEN_API';
               const resolvedIsPublic =
@@ -1528,7 +1463,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                   : Boolean(resolvedTraderId));
 
               const runMode: 'SIMULATION' | 'LIVE' =
-                extra.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+                extra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
               const isSimRunning = scout.enabled && runMode === 'SIMULATION';
               const isLiveRunning = scout.enabled && runMode === 'LIVE';
               const isSelected = scout.id === activeScout.id;
@@ -1604,6 +1539,9 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                           : scout.accountBalance || null,
                       lastError: slotTask.lastError,
                       channelErrorDetail: slotTask.channelErrorDetail,
+                      binanceCopyWalletOnly: slotTask.binanceCopyWalletOnly,
+                      binanceCopyWalletUsdt: slotTask.binanceCopyWalletUsdt,
+                      binanceSapiStatusNote: slotTask.binanceSapiStatusNote,
                       positions: slotTasks.flatMap((t) =>
                         Array.isArray(t.detectedPositions) ? t.detectedPositions : []
                       ),
@@ -1617,6 +1555,52 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
               const defaultExCap = getDefaultVirtualCapitalByExchange(resolvedExchange);
               const isPositionsExpanded = Boolean(expandedPositionsMap[scout.id]);
               const isEditingCap = editingCapitalScoutId === scout.id;
+
+              const primaryOrPrivateTarget =
+                activeOrDrainingTargets.find((t) =>
+                  detectPrivateLeadTarget({
+                    isPrivate: t.isPrivate,
+                    inviteCode: t.inviteCode,
+                    privateDetectReason: t.privateDetectReason,
+                  }).isPrivate
+                ) || activeOrDrainingTargets[0];
+
+              const slotPrivateEval = detectPrivateLeadTarget({
+                isPrivate: Boolean(
+                  primaryOrPrivateTarget?.isPrivate ||
+                    extra.boundTrader?.isPrivate ||
+                    slotTask?.isPrivate ||
+                    slotTask?.privateRestricted ||
+                    slotTask?.privateAppFollowUnverified
+                ),
+                inviteCode:
+                  primaryOrPrivateTarget?.inviteCode ||
+                  extra.boundTrader?.inviteCode ||
+                  slotTask?.inviteCode,
+                isPositionPublic: primaryOrPrivateTarget?.isPositionPublic ?? resolvedIsPublic,
+                errorMessage: slotTask?.lastError,
+                channelErrorDetail: slotTask?.channelErrorDetail,
+                privateDetectReason:
+                  primaryOrPrivateTarget?.privateDetectReason ||
+                  extra.boundTrader?.privateDetectReason ||
+                  slotTask?.privateDetectReason,
+              });
+              const needsPrivateInviteAction = Boolean(
+                slotPrivateEval.isPrivate ||
+                  !resolvedIsPublic ||
+                  slotTask?.privateRestricted ||
+                  slotTask?.privateAppFollowUnverified
+              );
+              const copyWalletBal =
+                slotTask?.exchange === 'BINANCE' &&
+                typeof slotTask?.binanceCopyWalletUsdt === 'number' &&
+                slotTask.binanceCopyWalletUsdt > 0
+                  ? slotTask.binanceCopyWalletUsdt
+                  : null;
+              const copyWalletErr =
+                slotTask?.exchange === 'BINANCE'
+                  ? String(slotTask?.binanceCopyWalletError || '').trim()
+                  : '';
 
               const channelDotClass = isHiddenApi
                 ? hiddenBadge?.tone === 'WS'
@@ -1668,11 +1652,16 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
 
                       {/* 2. 带单员昵称 + 交易所 */}
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-sm font-black text-white truncate max-w-[170px] sm:max-w-[220px]">
-                          {extra.boundTrader?.nickname ||
+                        <LeadTraderProfileLink
+                          label={
+                            extra.boundTrader?.nickname ||
                             leadTraderName ||
-                            (resolvedTraderId ? `ID:${resolvedTraderId.slice(0, 10)}` : '小号只读信号源')}
-                        </span>
+                            (resolvedTraderId ? `ID:${resolvedTraderId.slice(0, 10)}` : '小号只读信号源')
+                          }
+                          url={resolveScoutBoundTraderProfileUrl(scout, extra)}
+                          className="text-sm font-black text-white max-w-[190px] sm:max-w-[240px]"
+                          iconSize={12}
+                        />
                         <span
                           className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded font-bold shrink-0 inline-flex items-center gap-1 ${
                             resolvedExchange === 'OKX'
@@ -1750,26 +1739,75 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         </span>
                       )}
 
-                      {slotTask && (slotTask.lastError || (slotTask.channelErrorDetail && !slotTask.okx59263FallbackActive)) ? (
+                      {(slotPrivateEval.isPrivate || needsPrivateInviteAction) && (
                         <span
-                          title={slotTask.lastError || slotTask.channelErrorDetail}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 ${
-                            slotTask.lastError
-                              ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                              : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                          }`}
+                          title="侦察兵要跟单私域带单员，必须在手机 App 上进行添加和邀请码验证；本程序针对跟单私域带单员的核心功能是读取开平仓数据信息"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 bg-indigo-500/15 border-indigo-400/45 text-indigo-200"
                         >
-                          {slotTask.lastError ? '⚠️ 拉取异常' : '⚠️ 隔离提示'}
+                          <KeyRound size={10} />
+                          🔒 私域 · 需App加码
                         </span>
-                      ) : slotTask && slotTask.baselineInitialized ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-cyan-300 text-[10.5px] font-mono font-bold shrink-0">
-                          源持仓 {aggregatedTrackedCount}
-                        </span>
-                      ) : Array.isArray(scout.detectedPositions) && scout.lastProbeAt ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-cyan-300 text-[10.5px] font-mono font-bold shrink-0">
-                          源持仓 {scout.detectedPositions.length}
-                        </span>
-                      ) : null}
+                      )}
+
+                      {(() => {
+                        const isBinanceCopyWalletRestricted = Boolean(
+                          slotTask &&
+                            !slotTask.lastError &&
+                            slotTask.exchange === 'BINANCE' &&
+                            (slotTask.binanceCopyWalletOnly || copyWalletBal !== null) &&
+                            aggregatedTrackedCount === 0
+                        );
+                        const isBinanceCopyWalletBlocked = Boolean(
+                          slotTask &&
+                            !slotTask.lastError &&
+                            slotTask.exchange === 'BINANCE' &&
+                            !isBinanceCopyWalletRestricted &&
+                            Boolean(copyWalletErr) &&
+                            aggregatedTrackedCount === 0
+                        );
+
+                        if (slotTask && (slotTask.lastError || (slotTask.channelErrorDetail && !slotTask.okx59263FallbackActive))) {
+                          return (
+                            <span
+                              title={slotTask.lastError || slotTask.channelErrorDetail}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 ${
+                                slotTask.lastError
+                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  : isBinanceCopyWalletRestricted || isBinanceCopyWalletBlocked
+                                    ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
+                                    : slotPrivateEval.isPrivate
+                                      ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
+                                      : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                              }`}
+                            >
+                              {slotTask.lastError
+                                ? '⚠️ 拉取异常'
+                                : isBinanceCopyWalletRestricted
+                                  ? `💼 跟单钱包 ${copyWalletBal !== null ? `${copyWalletBal.toFixed(2)}U · ` : ''}持仓只读受限`
+                                  : isBinanceCopyWalletBlocked
+                                    ? '🟡 跟单钱包读取受限'
+                                    : slotPrivateEval.isPrivate
+                                      ? '⚠️ App未同步/私域'
+                                      : '⚠️ 隔离提示'}
+                            </span>
+                          );
+                        }
+                        if (slotTask && slotTask.baselineInitialized) {
+                          return (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-cyan-300 text-[10.5px] font-mono font-bold shrink-0">
+                              源持仓 {aggregatedTrackedCount}
+                            </span>
+                          );
+                        }
+                        if (Array.isArray(scout.detectedPositions) && scout.lastProbeAt) {
+                          return (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-cyan-300 text-[10.5px] font-mono font-bold shrink-0">
+                              源持仓 {scout.detectedPositions.length}
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
 
                       {/* 5. 参数来源小徽章（沿用全局 / 已自定义） */}
                       <button
@@ -2002,37 +2040,62 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                       <span className="text-slate-500 font-semibold mr-1">
                         挂载带单 ({activeOrDrainingTargets.length}):
                       </span>
-                      {activeOrDrainingTargets.map((t) => (
-                        <span
-                          key={t.targetId}
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border ${
-                            t.status === 'DRAINING_CLOSE_ONLY'
-                              ? 'bg-amber-950/40 border-amber-500/40 text-amber-200'
-                              : 'bg-slate-950/90 border-slate-700/80 text-slate-200'
-                          }`}
-                        >
-                          <span className="font-bold">{t.nickname}</span>
-                          {t.status === 'DRAINING_CLOSE_ONLY' && (
-                            <span className="text-[10px] text-amber-300 font-bold">
-                              [仅盯平仓]
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenSwitchTargetModal(scout.id, t.targetId)}
-                            className="text-[10px] text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+                      {activeOrDrainingTargets.map((t) => {
+                        const tPrivateEval = detectPrivateLeadTarget({
+                          isPrivate: t.isPrivate,
+                          inviteCode: t.inviteCode,
+                          isPositionPublic: t.isPositionPublic,
+                          privateDetectReason: t.privateDetectReason,
+                        });
+                        return (
+                          <span
+                            key={t.targetId}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border ${
+                              t.status === 'DRAINING_CLOSE_ONLY'
+                                ? 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+                                : 'bg-slate-950/90 border-slate-700/80 text-slate-200'
+                            }`}
                           >
-                            切换
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onStopFollowTarget(scout, t)}
-                            className="text-[10px] text-rose-300 hover:text-rose-200 underline cursor-pointer"
-                          >
-                            停止
-                          </button>
-                        </span>
-                      ))}
+                            <LeadTraderProfileLink
+                              label={t.nickname}
+                              url={buildLeadTraderProfileUrl({
+                                exchange: t.exchange || resolvedExchange,
+                                traderId: t.traderId,
+                              })}
+                              className="font-bold max-w-[160px]"
+                              linkClassName="hover:text-cyan-200"
+                              iconSize={10}
+                            />
+                            {tPrivateEval.isPrivate && (
+                              <span
+                                title="私域带单需在手机 App 中添加并输入带单员邀请码；本程序核心功能是读取开平仓数据信息"
+                                className="text-[10px] font-mono px-1.5 py-0.2 rounded border bg-indigo-500/20 border-indigo-400/45 text-indigo-200"
+                              >
+                                🔒 私域
+                              </span>
+                            )}
+                            {t.status === 'DRAINING_CLOSE_ONLY' && (
+                              <span className="text-[10px] text-amber-300 font-bold">
+                                [仅盯平仓]
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenSwitchTargetModal(scout.id, t.targetId)}
+                              className="text-[10px] text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+                            >
+                              切换
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onStopFollowTarget(scout, t)}
+                              className="text-[10px] text-rose-300 hover:text-rose-200 underline cursor-pointer"
+                            >
+                              停止
+                            </button>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -2121,6 +2184,374 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
           </div>
         )}
       </section>
+
+      {/* =================================================================== */}
+      {/* 侦察兵槽位实盘路由与一键预设包（迁自 ③ 区：实盘路由 + 三档预设 + A/B 对照）*/}
+      {/* =================================================================== */}
+      <section className="rounded-2xl bg-slate-950/85 border border-slate-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+          <div>
+            <h2 className="text-sm font-black text-white flex flex-wrap items-center gap-2">
+              <Zap size={16} className="text-amber-400" />
+              <span>侦察兵槽位实盘路由与一键预设包</span>
+              <span className="text-[10.5px] px-2 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 font-bold">
+                仅作用于当前槽位：{formatScoutDisplayLabel(activeScout)}
+              </span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              侦察兵自身的「模拟 / 实盘」切换已统一收口至「② 筛选与编排」，避免重复配置与状态歧义。
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <label className="text-slate-400">该侦察兵实盘路由：</label>
+            <select
+              value={activeScout.targetExchange || 'ACTIVE'}
+              onChange={(e) =>
+                updateActiveScout?.({
+                  targetExchange: e.target.value as 'ACTIVE' | 'BINANCE' | 'OKX',
+                })
+              }
+              className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-cyan-200 font-bold"
+            >
+              <option value="ACTIVE">跟随 ①/③ 主账号唯一锁定 ({mainAccountExchangeLabel})</option>
+              <option value="BINANCE">强制路由到币安 Binance</option>
+              <option value="OKX">强制路由到欧易 OKX</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-slate-400">当前槽位模式（同步自上方列表）：</span>
+            <span
+              className={`px-2 py-0.5 rounded-md border font-black text-[11px] ${
+                resolvedRunMode === 'LIVE'
+                  ? 'bg-rose-500/15 border-rose-500/45 text-rose-200'
+                  : 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+              }`}
+            >
+              {resolvedRunMode === 'LIVE' ? '🚀 实盘跟单 (Live)' : '🧪 模拟跟单 (Simulation)'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              assignedListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+            }
+            className="px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/45 text-indigo-200 font-bold cursor-pointer"
+          >
+            定位至上方列表切换 ↑
+          </button>
+        </div>
+
+        {/* 新手一键预设包 + 双轨对照开关 */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {BEGINNER_PRESETS.map((preset) => {
+            const isActive = activeExtra.activePreset === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => onApplyPreset?.(preset)}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-indigo-600/20 border-indigo-400 shadow'
+                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-white">{preset.title}</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
+                    {preset.badge}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1 leading-relaxed">{preset.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        <label className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between gap-3 cursor-pointer text-xs">
+          <div>
+            <div className="font-bold text-slate-200 flex items-center gap-1.5">
+              开启「原版照搬 vs 防爆仓护航」双轨 A/B 模拟对照
+              <ScoutTermTooltip text="同一批信号同时对比无保护原版跟单与叠加本系统防爆仓救赎后的回撤与收益差异" />
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={activeExtra.dualTrackCompareEnabled}
+            onChange={(e) =>
+              updateActiveExtra?.({ dualTrackCompareEnabled: e.target.checked })
+            }
+            className="w-4 h-4 rounded border-slate-600 bg-slate-950 text-cyan-500 shrink-0"
+          />
+        </label>
+      </section>
+
+      {/* =================================================================== */}
+      {/* 信号采集通道与实时连接状态 + 全覆盖实时推送矩阵（迁自 ③ 区）             */}
+      {/* =================================================================== */}
+      {(() => {
+        const hasSavedSubKeys = Boolean(
+          activeScout.apiKey.trim() &&
+            activeScout.apiSecret.trim() &&
+            (activeExtra.uiExchange !== 'OKX' || (activeScout.passphrase || '').trim())
+        );
+        const publicCooldownSec =
+          activeMonitorTask?.rateLimited && activeMonitorTask?.cooldownRemainingMs
+            ? Math.ceil(activeMonitorTask.cooldownRemainingMs / 1000)
+            : 0;
+        return (
+          <section className="rounded-2xl bg-slate-950/85 border border-slate-800 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+              <div>
+                <h2 className="text-sm font-black text-white flex items-center gap-2">
+                  <Wifi size={16} className="text-cyan-400" />
+                  <span>信号采集通道与实时连接状态</span>
+                  <ScoutTermTooltip text="公开持仓带单员免 API 直连；若对方关闭公开持仓，可切换为小号只读 API 启用官方私有 WebSocket 毫秒级推流" />
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  支持「公开免 API 直连」与「小号只读 API（私有 WebSocket + REST 自动兜底对账）」动态切换。
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-900 border border-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => onConnectionModeSwitch?.('PUBLIC_DIRECT')}
+                  className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                    activeExtra.connectionMode === 'PUBLIC_DIRECT'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  公开免 API 直连
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onConnectionModeSwitch?.('HIDDEN_API')}
+                  className={`px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                    activeExtra.connectionMode === 'HIDDEN_API'
+                      ? 'bg-amber-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  小号只读 API ({hiddenApiScoutCount}/
+                  {maxHiddenReadOnlyScouts >= 999 ? '∞' : maxHiddenReadOnlyScouts})
+                </button>
+              </div>
+            </div>
+
+            {/* 通道实时状态展示 */}
+            {activeExtra.connectionMode === 'PUBLIC_DIRECT' ? (
+              <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`px-2.5 py-1 rounded-lg border font-bold ${
+                      publicCooldownSec > 0
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : activeMonitorTask?.status === 'ERROR'
+                            ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {publicCooldownSec > 0
+                      ? `🟡 触发币安防限流退避冷却中 (${publicCooldownSec}s)`
+                      : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
+                        ? '🟢 公开持仓安全轮询在线（全局错峰防限流）'
+                        : activeMonitorTask?.status === 'ERROR'
+                          ? '🔴 公域采集异常'
+                          : '⚪ 公域直连待启动'}
+                  </span>
+                  <span className="text-slate-400 font-mono">
+                    信号源交易所：{activeExtra.uiExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={activeExtra.uiExchange}
+                    onChange={(e) =>
+                      onExchangeSwitch?.(e.target.value === 'OKX' ? 'OKX' : 'BINANCE')
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                  >
+                    <option value="BINANCE">币安 Binance 公域</option>
+                    <option value="OKX">欧易 OKX 公域</option>
+                  </select>
+                  {activeMonitorTask?.lastSuccessAt && (
+                    <span className="text-[11px] font-mono text-slate-400">
+                      最近同步{' '}
+                      {new Date(activeMonitorTask.lastSuccessAt).toLocaleTimeString('zh-CN', {
+                        hour12: false,
+                      })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {/* 已从 ① 侦察兵编制同步的小号只读 API 信息 */}
+                <div className="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/35 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold text-amber-300 flex items-center gap-2">
+                      <KeyRound size={14} />
+                      <TermWithTooltip
+                        label="小号只读采集密钥（同步自 ① 侦察兵编制）"
+                        term="Private WS + REST"
+                        tip="在 ① 账户与基建的「侦察兵编制管理」配置并保存后，此处自动同步无需重复填写；仅需读取权限，严禁开交易/提现权限"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={onGoToInfraZone}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer"
+                      >
+                        前往 ① 侦察兵编制配置
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInlineApiOpen((prev) => !prev)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600/25 hover:bg-amber-600/40 border border-amber-500/40 text-amber-200 font-bold cursor-pointer"
+                      >
+                        {inlineApiOpen ? '收起密钥微调框' : '微调密钥'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                          activeExtra.uiExchange === 'OKX'
+                            ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                        }`}
+                      >
+                        {activeExtra.uiExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}
+                      </span>
+                      {hasSavedSubKeys ? (
+                        <span className="text-emerald-300 font-semibold">
+                          ✅ 已同步 ① 区密钥：
+                          <span className="font-mono ml-1 text-slate-200">
+                            {activeScout.apiKey.slice(0, 6)}...{activeScout.apiKey.slice(-4)}
+                          </span>
+                          （可直接启动模拟/实盘，无需重复填写）
+                        </span>
+                      ) : (
+                        <span className="text-amber-300 font-semibold">
+                          ⚠️ 「{formatScoutDisplayLabel(activeScout)}」尚未在 ① 区保存只读 API 密钥，请前往 ① 区补全或点击右侧微调
+                        </span>
+                      )}
+                    </div>
+
+                    {readOnlyPool.length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) onSelectPoolAccount?.(e.target.value);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-300"
+                        title="快速导入历史保存的小号密钥"
+                      >
+                        <option value="">快捷导入历史小号...</option>
+                        {readOnlyPool.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            [{p.exchange}] {p.label} ({p.apiKey.slice(0, 6)}...)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  {inlineApiOpen && (
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
+                      <div>
+                        <label className="block text-slate-400 mb-1">信号源平台</label>
+                        <select
+                          value={activeExtra.uiExchange}
+                          onChange={(e) =>
+                            onExchangeSwitch?.(e.target.value === 'OKX' ? 'OKX' : 'BINANCE')
+                          }
+                          className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                        >
+                          <option value="OKX">欧易 OKX (Private WS)</option>
+                          <option value="BINANCE">币安 Binance (User Data Stream)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">只读 API Key</label>
+                        <input
+                          type="text"
+                          value={activeScout.apiKey}
+                          onChange={(e) => updateActiveScout?.({ apiKey: e.target.value })}
+                          placeholder="填入小号只读 API Key"
+                          className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">只读 Secret Key</label>
+                        <input
+                          type="password"
+                          value={activeScout.apiSecret}
+                          onChange={(e) => updateActiveScout?.({ apiSecret: e.target.value })}
+                          placeholder="••••••••••••"
+                          className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white"
+                        />
+                      </div>
+                      {activeExtra.uiExchange === 'OKX' && (
+                        <div>
+                          <label className="block text-amber-300 mb-1">欧易 Passphrase</label>
+                          <input
+                            type="password"
+                            value={activeScout.passphrase || ''}
+                            onChange={(e) => updateActiveScout?.({ passphrase: e.target.value })}
+                            placeholder="API 密码"
+                            className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-amber-500/40 font-mono text-white"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 实时私有 WS / REST 状态卡片 */}
+                  <HiddenApiChannelStatusCard
+                    task={activeMonitorTask}
+                    enabled={activeScout.enabled}
+                    exchange={activeExtra.uiExchange}
+                  />
+                </div>
+              </div>
+            )}
+
+            <DualExchangeWsDiagnosticsBar
+              title="全覆盖实时推送矩阵（主账号 + 全部跟单号 · 币安 / 欧易）"
+              defaultExpanded={false}
+              showEventsFeed={true}
+              focusScoutId={activeScout.id}
+              onRetryBackendSync={onRetrySync}
+            />
+          </section>
+        );
+      })()}
+
+      <ScoutRealtimePanoramaPanel
+        scouts={storeState.scouts}
+        proExtrasMap={proExtrasMap}
+        storeState={storeState}
+        monitorSnapshot={monitorSnapshot}
+        liveBridgeState={liveBridgeState}
+        simEngineReport={simEngineReport}
+        getMarkPrice={getMarkPrice}
+        onShowToast={onShowToast}
+        onRetrySync={onRetrySync}
+        onGoToInfraZone={onGoToInfraZone}
+      />
 
       {/* =================================================================== */}
       {/* 独立开仓参数 / 实盘跟单确认统一弹窗                                     */}

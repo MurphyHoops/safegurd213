@@ -13,6 +13,7 @@ import { klineDailyStore } from '../services/klineDailyStore';
 import { klineMultiTfStore, timeframeToMs } from '../services/klineMultiTfStore';
 import { positionKlineStore } from '../services/positionKlineStore';
 import { priceRegistry } from '../services/priceRegistry';
+import { fetchVolume8amBatch, getVolume8am, isCurrentTradingDay } from '../services/volume8amService';
 import { BinanceTradingViewChart } from './BinanceTradingViewChart';
 import { LightweightKlineChart } from './LightweightKlineChart';
 import { TriggerSourceBadges } from './TriggerSourceBadges';
@@ -106,7 +107,34 @@ interface KlineData {
   low: number;
   close: number;
   volume: number;
+  quoteVolume?: number;
 }
+
+const formatCompactUsdt = (val: number | null | undefined): string => {
+    if (val === null || val === undefined || !Number.isFinite(val) || val <= 0) return '--';
+    if (val >= 1e9) return `$${(val / 1e9).toFixed(2)}B`;
+    if (val >= 1e6) return `$${(val / 1e6).toFixed(2)}M`;
+    if (val >= 1e3) return `$${(val / 1e3).toFixed(1)}K`;
+    return `$${val.toFixed(0)}`;
+};
+
+const formatSignedPct = (val: number | null | undefined, digits = 2): string => {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '--';
+    if (Math.abs(val) < 0.005) return `0.${'0'.repeat(digits)}%`;
+    return `${val > 0 ? '+' : ''}${val.toFixed(digits)}%`;
+};
+
+const getBarQuoteVolume = (bar: KlineData | undefined): { value: number; estimated: boolean } => {
+    if (!bar) return { value: 0, estimated: false };
+    if (typeof bar.quoteVolume === 'number' && Number.isFinite(bar.quoteVolume) && bar.quoteVolume > 0) {
+        return { value: bar.quoteVolume, estimated: false };
+    }
+    const est = (Number(bar.volume) || 0) * (Number(bar.close) || 0);
+    if (Number.isFinite(est) && est > 0) {
+        return { value: est, estimated: true };
+    }
+    return { value: 0, estimated: false };
+};
 
 const TIMEFRAMES = ['15s', '30s', '1m', '3m', '5m', '10m', '15m', '30m', '1h', '2h', '4h', '8h', '1d', '1w', '1M', '3M'];
 
@@ -1268,6 +1296,7 @@ const KlineChartModal: React.FC<Props> = ({
   // Daily (Major Trend) Stats State
   interface DailyStats {
       lookbackDays: number;
+      sidewaysDays?: number;
       maxDrop: number;
       maxPump: number;
       extremeRise: number;
@@ -1276,8 +1305,26 @@ const KlineChartModal: React.FC<Props> = ({
       sidewaysDrop: number;
       ema80Dev: number;
       volRatio: number;
+      quoteVol24h?: number | null;
+      quoteVol8am?: number | null;
+      latestDailyTime?: number | null;
+      latestDailyOpen?: number | null;
+      latestDailyHigh?: number | null;
+      latestDailyLow?: number | null;
+      latestDailyClose?: number | null;
+      periodMinLow?: number | null;
+      periodMinLowTime?: number | null;
+      periodMinLowDays?: number | null;
   }
   const [dailyStats, setDailyStats] = useState<DailyStats | null>(null);
+  const [vol8amTick, setVol8amTick] = useState(0);
+
+  // 监听 8 点起交易额后台更新事件（仅读缓存，不修改锁定模块）
+  useEffect(() => {
+      const handle8amUpdated = () => setVol8amTick((t) => t + 1);
+      window.addEventListener('scanner_8am_cache_updated', handle8amUpdated);
+      return () => window.removeEventListener('scanner_8am_cache_updated', handle8amUpdated);
+  }, []);
 
   // Background fetch of daily (1d) klines for Major Trend Statistics Dashboard
   useEffect(() => {
@@ -1313,14 +1360,18 @@ const KlineChartModal: React.FC<Props> = ({
           // 🔒 优先从常驻日K缓存获取，0毫秒返回，杜绝20+持仓时并发打满网络连接
           const cachedDaily = klineDailyStore.getCachedKlinesSync(safeSymbol, Math.min(lookbackDays, 200));
           if (cachedDaily && Array.isArray(cachedDaily) && cachedDaily.length >= Math.min(lookbackDays, 50)) {
-              dailyKlines = cachedDaily.map((k: any) => ({
-                  time: k[0],
-                  open: parseFloat(k[1]) || 0,
-                  high: parseFloat(k[2]) || 0,
-                  low: parseFloat(k[3]) || 0,
-                  close: parseFloat(k[4]) || 0,
-                  volume: parseFloat(k[5]) || 0
-              }));
+              dailyKlines = cachedDaily.map((k: any) => {
+                  const qv = parseFloat(k[7] ?? k.quoteVolume ?? k.quoteAssetVolume);
+                  return {
+                      time: k[0],
+                      open: parseFloat(k[1]) || 0,
+                      high: parseFloat(k[2]) || 0,
+                      low: parseFloat(k[3]) || 0,
+                      close: parseFloat(k[4]) || 0,
+                      volume: parseFloat(k[5]) || 0,
+                      quoteVolume: Number.isFinite(qv) && qv > 0 ? qv : undefined,
+                  };
+              });
           } else if (backtest && backtest.isPlaying) {
               try {
                   const virtualDaily = await backtest.fetchVirtualKlines(symbol, '1d', limit);
@@ -1340,14 +1391,18 @@ const KlineChartModal: React.FC<Props> = ({
                   const { data: json, source } = await raceFetchKlines(safeSymbol, '1d', limit);
                   console.log(`[KlineChart] Loaded daily stats from ${source}, ${json.length} records`);
                   if (Array.isArray(json) && json.length > 0) {
-                      dailyKlines = json.map((k: any) => ({
-                          time: k[0],
-                          open: parseFloat(k[1]) || 0,
-                          high: parseFloat(k[2]) || 0,
-                          low: parseFloat(k[3]) || 0,
-                          close: parseFloat(k[4]) || 0,
-                          volume: parseFloat(k[5]) || 0
-                      }));
+                      dailyKlines = json.map((k: any) => {
+                          const qv = parseFloat(k[7] ?? k.quoteVolume ?? k.quoteAssetVolume);
+                          return {
+                              time: k[0],
+                              open: parseFloat(k[1]) || 0,
+                              high: parseFloat(k[2]) || 0,
+                              low: parseFloat(k[3]) || 0,
+                              close: parseFloat(k[4]) || 0,
+                              volume: parseFloat(k[5]) || 0,
+                              quoteVolume: Number.isFinite(qv) && qv > 0 ? qv : undefined,
+                          };
+                      });
                   }
               } catch (e) {
                   console.warn("[KlineChart] Failed to load real daily stats:", e);
@@ -1396,8 +1451,43 @@ const KlineChartModal: React.FC<Props> = ({
               const volAvg20 = volSlice.reduce((sum, k) => sum + k.volume, 0) / volSlice.length;
               const volRatio = volAvg20 > 0 ? (lastVol / volAvg20) : 1;
 
+              // 24H 滚存交易额 & 今天 8 点起（UTC+8 08:00）累计交易额（只读既有缓存与日K）
+              const ticker24h =
+                  klineDailyStore.get24hTickerSync(safeSymbol) ||
+                  klineDailyStore.get24hTickerSync(normalizeSymbol(safeSymbol));
+              const rawTickerQv = ticker24h ? parseFloat(ticker24h.quoteVolume) : NaN;
+              const quoteVol24h = Number.isFinite(rawTickerQv) && rawTickerQv > 0 ? rawTickerQv : null;
+
+              const cached8am = getVolume8am(safeSymbol) || getVolume8am(normalizeSymbol(safeSymbol));
+              const lastDaily = dailyKlines[dailyKlines.length - 1];
+              let quoteVol8am: number | null = null;
+              if (cached8am && isCurrentTradingDay(cached8am.openTime) && cached8am.volume8am > 0) {
+                  quoteVol8am = cached8am.volume8am * 1_000_000;
+              } else if (lastDaily && isCurrentTradingDay(Number(lastDaily.time)) && lastDaily.quoteVolume && lastDaily.quoteVolume > 0) {
+                  quoteVol8am = lastDaily.quoteVolume;
+              } else if (!(backtest && backtest.isPlaying)) {
+                  fetchVolume8amBatch([safeSymbol]).catch(() => {});
+              }
+
+              let periodMinLow: number | null = null;
+              let periodMinLowTime: number | null = null;
+              let periodMinLowIdx = -1;
+              for (let i = 0; i < periodKlines.length; i++) {
+                  const bar = periodKlines[i];
+                  if (Number.isFinite(bar.low) && bar.low > 0 && (periodMinLow === null || bar.low < periodMinLow)) {
+                      periodMinLow = bar.low;
+                      periodMinLowTime = Number(bar.time);
+                      periodMinLowIdx = i;
+                  }
+              }
+              const periodMinLowDays =
+                  periodMinLowIdx >= 0 && periodKlines.length > 0
+                      ? Math.max(0, periodKlines.length - 1 - periodMinLowIdx)
+                      : null;
+
               setDailyStats({
                   lookbackDays,
+                  sidewaysDays,
                   maxDrop: actualDrop,
                   maxPump: actualPump,
                   extremeRise,
@@ -1405,7 +1495,17 @@ const KlineChartModal: React.FC<Props> = ({
                   sidewaysRise,
                   sidewaysDrop,
                   ema80Dev,
-                  volRatio
+                  volRatio,
+                  quoteVol24h,
+                  quoteVol8am,
+                  latestDailyTime: lastDaily ? Number(lastDaily.time) : null,
+                  latestDailyOpen: lastDaily && lastDaily.open > 0 ? lastDaily.open : null,
+                  latestDailyHigh: lastDaily && lastDaily.high > 0 ? lastDaily.high : null,
+                  latestDailyLow: lastDaily && lastDaily.low > 0 ? lastDaily.low : null,
+                  latestDailyClose: lastDaily && lastDaily.close > 0 ? lastDaily.close : null,
+                  periodMinLow,
+                  periodMinLowTime,
+                  periodMinLowDays,
               });
           } catch (e) {
               console.error("[KlineChart] Daily stats calculation error:", e);
@@ -1420,7 +1520,354 @@ const KlineChartModal: React.FC<Props> = ({
           isMounted = false;
           clearTimeout(timerId);
       };
-  }, [symbol, backtest?.isPlaying, directMode, loading, propLookbackDays, propSidewaysDays]);
+  }, [symbol, backtest?.isPlaying, directMode, loading, propLookbackDays, propSidewaysDays, vol8amTick]);
+
+  // 🎯 计算 24H/8AM(UTC+8) 交易额与涨跌幅、极值到当前涨跌幅、前20根K线均额及比值
+  const quoteVolumeOverlayStats = useMemo(() => {
+      const cleanRawSym = symbol.replace(/_(LONG|SHORT|多|空)$/i, '').replace(/[\(（][^\)）]*[\)）]/g, '').trim();
+      const safeSymbol = (formatToBinanceSymbol(cleanRawSym) || (cleanRawSym.endsWith('USDT') ? cleanRawSym : `${cleanRawSym}USDT`)).trim();
+      const normSym = normalizeSymbol(safeSymbol);
+      const isBacktestPlaying = !!(backtest && backtest.isPlaying);
+      const lastBar = fullData.length > 0 ? fullData[fullData.length - 1] : undefined;
+      const t24 = !isBacktestPlaying ? (klineDailyStore.get24hTickerSync(safeSymbol) || klineDailyStore.get24hTickerSync(normSym)) : null;
+
+      // 0) 当前最新价（优先采用图表最新 K 线实时收盘价，保持与画布一致）
+      const regPrice = !isBacktestPlaying ? (priceRegistry.getPrice(normSym) ?? priceRegistry.getPrice(safeSymbol)) : null;
+      const t24Last = t24 ? parseFloat(t24.lastPrice) : NaN;
+      const latestPrice: number | null =
+          (lastBar && Number.isFinite(lastBar.close) && lastBar.close > 0) ? lastBar.close :
+          (typeof regPrice === 'number' && Number.isFinite(regPrice) && regPrice > 0) ? regPrice :
+          (typeof currentPrice === 'number' && Number.isFinite(currentPrice) && currentPrice > 0) ? currentPrice :
+          (dailyStats?.latestDailyClose && dailyStats.latestDailyClose > 0) ? dailyStats.latestDailyClose :
+          (Number.isFinite(t24Last) && t24Last > 0) ? t24Last : null;
+
+      // 1) 24H 滚存交易额
+      let quoteVol24h: number | null = dailyStats?.quoteVol24h ?? null;
+      if (quoteVol24h === null && t24) {
+          const qv = parseFloat(t24.quoteVolume);
+          if (Number.isFinite(qv) && qv > 0) quoteVol24h = qv;
+      }
+
+      // 2) 今天 8 点起交易额 (北京时间 UTC+8 08:00 起累计)
+      const v8 = !isBacktestPlaying ? (getVolume8am(safeSymbol) || getVolume8am(normSym)) : undefined;
+      const v8Valid = !!(v8 && isCurrentTradingDay(v8.openTime));
+      let quoteVol8am: number | null = dailyStats?.quoteVol8am ?? null;
+      if (quoteVol8am === null && v8Valid && v8 && v8.volume8am > 0) {
+          quoteVol8am = v8.volume8am * 1_000_000;
+      }
+
+      // 3) 24小时涨跌幅 / 24小时最低到当前 / 24小时最高到当前
+      const tOpen24 = t24 ? parseFloat(t24.openPrice) : NaN;
+      const tLow24 = t24 ? parseFloat(t24.lowPrice) : NaN;
+      const tHigh24 = t24 ? parseFloat(t24.highPrice) : NaN;
+      const tChg24 = t24 ? parseFloat(t24.priceChangePercent) : NaN;
+
+      let open24h: number | null = Number.isFinite(tOpen24) && tOpen24 > 0 ? tOpen24 : null;
+      let low24h: number | null = Number.isFinite(tLow24) && tLow24 > 0 ? tLow24 : null;
+      let high24h: number | null = Number.isFinite(tHigh24) && tHigh24 > 0 ? tHigh24 : null;
+
+      const tfMs = timeframeToMs(timeframe);
+      if ((open24h === null || low24h === null || high24h === null || isBacktestPlaying) && fullData.length >= 2 && tfMs > 0 && tfMs < 86_400_000 && lastBar) {
+          const anchorTs = lastBar.time;
+          if (fullData[0].time <= anchorTs - 22 * 3_600_000) {
+              const cutoff24h = anchorTs - 24 * 3_600_000;
+              let barOpen24: number | null = null;
+              let barLow24: number | null = null;
+              let barHigh24: number | null = null;
+              for (let i = 0; i < fullData.length; i++) {
+                  const b = fullData[i];
+                  if (b.time < cutoff24h) continue;
+                  if (barOpen24 === null && b.open > 0) barOpen24 = b.open;
+                  if (b.low > 0) barLow24 = barLow24 === null ? b.low : Math.min(barLow24, b.low);
+                  if (b.high > 0) barHigh24 = barHigh24 === null ? b.high : Math.max(barHigh24, b.high);
+              }
+              if (open24h === null || isBacktestPlaying) open24h = barOpen24;
+              if (low24h === null || isBacktestPlaying) low24h = barLow24;
+              if (high24h === null || isBacktestPlaying) high24h = barHigh24;
+          }
+      }
+
+      if (low24h !== null && latestPrice !== null) low24h = Math.min(low24h, latestPrice);
+      if (high24h !== null && latestPrice !== null) high24h = Math.max(high24h, latestPrice);
+
+      const chg24hPct: number | null =
+          (latestPrice !== null && open24h !== null && open24h > 0)
+              ? ((latestPrice - open24h) / open24h) * 100
+              : (!isBacktestPlaying && Number.isFinite(tChg24) ? tChg24 : null);
+      const fromLow24hPct: number | null =
+          (latestPrice !== null && low24h !== null && low24h > 0)
+              ? ((latestPrice - low24h) / low24h) * 100
+              : null;
+      const fromHigh24hPct: number | null =
+          (latestPrice !== null && high24h !== null && high24h > 0)
+              ? ((latestPrice - high24h) / high24h) * 100
+              : null;
+
+      // 4) 8AM起（北京时间 UTC+8 08:00 = UTC 00:00）涨跌幅 & 区间最低/最高到当前涨跌幅
+      const refMs = isBacktestPlaying && lastBar ? lastBar.time : Date.now();
+      const refDate = new Date(refMs);
+      const day00Utc = Date.UTC(refDate.getUTCFullYear(), refDate.getUTCMonth(), refDate.getUTCDate(), 0, 0, 0, 0);
+      const dayEndUtc = day00Utc + 86_400_000;
+
+      let dOpen8: number | null = null;
+      let dLow8: number | null = null;
+      let dHigh8: number | null = null;
+      if (dailyStats?.latestDailyTime && dailyStats.latestDailyTime >= day00Utc && dailyStats.latestDailyTime < dayEndUtc) {
+          dOpen8 = dailyStats.latestDailyOpen ?? null;
+          dLow8 = dailyStats.latestDailyLow ?? null;
+          dHigh8 = dailyStats.latestDailyHigh ?? null;
+      } else if (!isBacktestPlaying) {
+          const cachedDaily = klineDailyStore.getCachedKlinesSync(safeSymbol, 2);
+          if (cachedDaily && cachedDaily.length > 0) {
+              const lastRaw = cachedDaily[cachedDaily.length - 1];
+              const dt = Number(lastRaw[0]);
+              if (dt >= day00Utc && dt < dayEndUtc) {
+                  const ro = parseFloat(lastRaw[1]);
+                  const rh = parseFloat(lastRaw[2]);
+                  const rl = parseFloat(lastRaw[3]);
+                  if (Number.isFinite(ro) && ro > 0) dOpen8 = ro;
+                  if (Number.isFinite(rh) && rh > 0) dHigh8 = rh;
+                  if (Number.isFinite(rl) && rl > 0) dLow8 = rl;
+              }
+          }
+      }
+
+      const v8Open = v8Valid && v8 && v8.openPrice > 0 ? v8.openPrice : null;
+      const v8Low = v8Valid && v8 && v8.lowPrice > 0 ? v8.lowPrice : null;
+      const v8High = v8Valid && v8 && v8.highPrice > 0 ? v8.highPrice : null;
+
+      let intraOpen8: number | null = null;
+      let intraLow8: number | null = null;
+      let intraHigh8: number | null = null;
+      let intradayCoversOpen = false;
+      if (fullData.length > 0 && tfMs > 0 && tfMs < 86_400_000) {
+          const todayBars = fullData.filter(b => b.time >= day00Utc && b.time < dayEndUtc);
+          if (todayBars.length > 0) {
+              intradayCoversOpen = todayBars[0].time <= day00Utc + tfMs || fullData[0].time < day00Utc;
+              if (intradayCoversOpen && todayBars[0].open > 0) {
+                  intraOpen8 = todayBars[0].open;
+              }
+              for (let i = 0; i < todayBars.length; i++) {
+                  const b = todayBars[i];
+                  if (b.low > 0) intraLow8 = intraLow8 === null ? b.low : Math.min(intraLow8, b.low);
+                  if (b.high > 0) intraHigh8 = intraHigh8 === null ? b.high : Math.max(intraHigh8, b.high);
+              }
+          }
+      }
+
+      const open8am: number | null = dOpen8 ?? v8Open ?? intraOpen8 ?? null;
+      const hasFull8amWindow = dLow8 !== null || v8Low !== null || intradayCoversOpen;
+      let low8am: number | null = null;
+      let high8am: number | null = null;
+      if (hasFull8amWindow) {
+          const lowCandidates = [dLow8, v8Low, intraLow8, latestPrice].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+          const highCandidates = [dHigh8, v8High, intraHigh8, latestPrice].filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+          if (lowCandidates.length > 0) low8am = Math.min(...lowCandidates);
+          if (highCandidates.length > 0) high8am = Math.max(...highCandidates);
+      }
+
+      const chg8amPct: number | null =
+          (latestPrice !== null && open8am !== null && open8am > 0)
+              ? ((latestPrice - open8am) / open8am) * 100
+              : null;
+      const fromLow8amPct: number | null =
+          (latestPrice !== null && low8am !== null && low8am > 0)
+              ? ((latestPrice - low8am) / low8am) * 100
+              : null;
+      const fromHigh8amPct: number | null =
+          (latestPrice !== null && high8am !== null && high8am > 0)
+              ? ((latestPrice - high8am) / high8am) * 100
+              : null;
+
+      // 5) 定位信号K线（若无则仅以当前最新K线作为锚点计算前20根均额，比值安全显示 --）
+      let signalIdx = -1;
+      if (fullData.length > 0) {
+          const explicitDir = (propDirection || propSide || '').toUpperCase();
+          const hasExplicitDir =
+              explicitDir === 'LONG' || explicitDir === 'BUY' || explicitDir === '多' ||
+              explicitDir === 'SHORT' || explicitDir === 'SELL' || explicitDir === '空';
+          const targetSigType: 'LONG' | 'SHORT' =
+              (explicitDir === 'SHORT' || explicitDir === 'SELL' || explicitDir === '空') ? 'SHORT' : 'LONG';
+          const isNativeTf = !initialTimeframe || timeframe === initialTimeframe;
+
+          if (isTradeViewMode) {
+              const entryCandleIdx = (entryTime && entryTime > 0) ? getCandleIdxFast(entryTime, fullData) : (fullData.length - 1);
+              if (resolvedPositionSignalIdx !== -1 && isNativeTf) {
+                  signalIdx = resolvedPositionSignalIdx;
+              } else if (computedSignalsWithStats.length > 0) {
+                  const sameDirBeforeEntry = computedSignalsWithStats.filter(
+                      s => s.type === targetSigType && s.signalIdx !== undefined && s.signalIdx !== -1 && s.signalIdx <= entryCandleIdx + 1
+                  );
+                  const anySameDir = computedSignalsWithStats.filter(
+                      s => s.type === targetSigType && s.signalIdx !== undefined && s.signalIdx !== -1
+                  );
+                  const chosen = sameDirBeforeEntry.length > 0
+                      ? sameDirBeforeEntry[sameDirBeforeEntry.length - 1]
+                      : (anySameDir.length > 0 ? anySameDir[anySameDir.length - 1] : computedSignalsWithStats[computedSignalsWithStats.length - 1]);
+                  signalIdx = chosen.signalIdx ?? getCandleIdxFast(chosen.time, fullData);
+              }
+          } else {
+              const focalTime: number | null = entryTime || appearedTime || (isNativeTf ? highlightTime : null) || null;
+              signalIdx = focalTime ? getCandleIdxFast(focalTime, fullData) : -1;
+              if (signalIdx === -1 && computedSignalsWithStats.length > 0) {
+                  const dirMatched = (hasExplicitDir && isNativeTf)
+                      ? computedSignalsWithStats.filter(s => s.type === targetSigType)
+                      : [];
+                  const pool = dirMatched.length > 0 ? dirMatched : computedSignalsWithStats;
+                  const latest = pool[pool.length - 1];
+                  signalIdx = latest.signalIdx ?? getCandleIdxFast(latest.time, fullData);
+              }
+          }
+      }
+
+      const hasSignalCandle = signalIdx >= 0 && signalIdx < fullData.length;
+      const anchorIdx = hasSignalCandle ? signalIdx : (fullData.length > 0 ? fullData.length - 1 : -1);
+
+      let prev20AvgQuoteVol: number | null = null;
+      let prev20UsedCount = 0;
+      let prev20AnyEstimated = false;
+      if (anchorIdx > 0) {
+          const start = Math.max(0, anchorIdx - 20);
+          let sum = 0;
+          let count = 0;
+          for (let i = start; i < anchorIdx; i++) {
+              const barQv = getBarQuoteVolume(fullData[i]);
+              if (barQv.value > 0) {
+                  sum += barQv.value;
+                  count += 1;
+                  if (barQv.estimated) prev20AnyEstimated = true;
+              }
+          }
+          if (count > 0) {
+              prev20AvgQuoteVol = sum / count;
+              prev20UsedCount = count;
+          }
+      }
+
+      const signalQvInfo = hasSignalCandle ? getBarQuoteVolume(fullData[signalIdx]) : { value: 0, estimated: false };
+      const signalQuoteVol = signalQvInfo.value > 0 ? signalQvInfo.value : null;
+      const signalToPrev20Ratio =
+          hasSignalCandle && signalQuoteVol !== null && signalQuoteVol > 0 && prev20AvgQuoteVol !== null && prev20AvgQuoteVol > 0
+              ? signalQuoteVol / prev20AvgQuoteVol
+              : null;
+
+      // 6) 回溯/区间最低点到现在天数 & 最低点到现在涨幅
+      let effectiveLowPrice: number | null =
+          dailyStats?.periodMinLow && dailyStats.periodMinLow > 0 ? dailyStats.periodMinLow : null;
+      let effectiveLowTime: number | null =
+          dailyStats?.periodMinLowTime && dailyStats.periodMinLowTime > 0 ? dailyStats.periodMinLowTime : null;
+      let lowSourceLabel = '回溯日线区间';
+      let isFromDailyPeriod = effectiveLowPrice !== null;
+
+      if (isFromDailyPeriod && lastBar && Number.isFinite(lastBar.low) && lastBar.low > 0 && effectiveLowPrice !== null && lastBar.low < effectiveLowPrice) {
+          effectiveLowPrice = lastBar.low;
+          effectiveLowTime = lastBar.time;
+          lowSourceLabel = '当前实时区间';
+          isFromDailyPeriod = false;
+      }
+
+      if (effectiveLowPrice === null && fullData.length > 0) {
+          let barMinLow: number | null = null;
+          let barMinLowTime: number | null = null;
+          for (let i = 0; i < fullData.length; i++) {
+              const b = fullData[i];
+              if (Number.isFinite(b.low) && b.low > 0 && (barMinLow === null || b.low < barMinLow)) {
+                  barMinLow = b.low;
+                  barMinLowTime = Number(b.time);
+              }
+          }
+          if (barMinLow !== null) {
+              effectiveLowPrice = barMinLow;
+              effectiveLowTime = barMinLowTime;
+              lowSourceLabel = '当前图表区间';
+          }
+      }
+
+      if (effectiveLowPrice !== null && latestPrice !== null && latestPrice > 0 && latestPrice < effectiveLowPrice) {
+          effectiveLowPrice = latestPrice;
+          effectiveLowTime = lastBar ? Number(lastBar.time) : refMs;
+          isFromDailyPeriod = false;
+      }
+
+      let lowToNowDays: number | null = null;
+      let lowToNowExactDays: number | null = null;
+      if (effectiveLowTime !== null && Number.isFinite(effectiveLowTime)) {
+          const anchorNowTs =
+              isBacktestPlaying && lastBar
+                  ? Number(lastBar.time)
+                  : lastBar && Number.isFinite(lastBar.time)
+                      ? Math.max(Date.now(), Number(lastBar.time))
+                      : Date.now();
+          const diffDays = Math.max(0, (anchorNowTs - effectiveLowTime) / 86_400_000);
+          lowToNowExactDays = diffDays;
+
+          if (timeframe === '1d') {
+              if (isFromDailyPeriod && dailyStats?.periodMinLowDays !== null && dailyStats?.periodMinLowDays !== undefined) {
+                  lowToNowDays = dailyStats.periodMinLowDays;
+              } else if (dailyStats?.latestDailyTime && isFromDailyPeriod) {
+                  lowToNowDays = Math.max(0, Math.round((dailyStats.latestDailyTime - effectiveLowTime) / 86_400_000));
+              } else {
+                  lowToNowDays = Math.max(0, Math.floor(diffDays));
+              }
+          } else {
+              lowToNowDays = Math.max(0, Math.floor(diffDays));
+          }
+      }
+
+      const lowToNowPct: number | null =
+          latestPrice !== null && latestPrice > 0 && effectiveLowPrice !== null && effectiveLowPrice > 0
+              ? ((latestPrice - effectiveLowPrice) / effectiveLowPrice) * 100
+              : null;
+
+      return {
+          latestPrice,
+          quoteVol24h,
+          quoteVol8am,
+          open24h,
+          low24h,
+          high24h,
+          chg24hPct,
+          fromLow24hPct,
+          fromHigh24hPct,
+          open8am,
+          low8am,
+          high8am,
+          chg8amPct,
+          fromLow8amPct,
+          fromHigh8amPct,
+          prev20AvgQuoteVol,
+          prev20UsedCount,
+          prev20AnyEstimated,
+          hasSignalCandle,
+          signalQuoteVol,
+          signalQuoteVolEstimated: signalQvInfo.estimated,
+          signalToPrev20Ratio,
+          effectiveLowPrice,
+          effectiveLowTime,
+          lowSourceLabel,
+          lowToNowDays,
+          lowToNowExactDays,
+          lowToNowPct,
+      };
+  }, [
+      symbol,
+      dailyStats,
+      vol8amTick,
+      fullData,
+      currentPrice,
+      backtest?.isPlaying,
+      propDirection,
+      propSide,
+      initialTimeframe,
+      timeframe,
+      isTradeViewMode,
+      entryTime,
+      appearedTime,
+      highlightTime,
+      resolvedPositionSignalIdx,
+      computedSignalsWithStats,
+      getCandleIdxFast,
+  ]);
 
 
   // Viewport State
@@ -1662,14 +2109,18 @@ const KlineChartModal: React.FC<Props> = ({
             try {
                 const klines = await backtest.fetchVirtualKlines(symbol, timeframe, 300);
                 if (isMounted) {
-                    const mappedKlines: KlineData[] = klines.map(k => ({
-                        time: k.time,
-                        open: k.open,
-                        high: k.high,
-                        low: k.low,
-                        close: k.close,
-                        volume: k.volume
-                    }));
+                    const mappedKlines: KlineData[] = klines.map(k => {
+                        const rawQv = Number((k as any).quoteVolume);
+                        return {
+                            time: k.time,
+                            open: k.open,
+                            high: k.high,
+                            low: k.low,
+                            close: k.close,
+                            volume: k.volume,
+                            quoteVolume: Number.isFinite(rawQv) && rawQv > 0 ? rawQv : undefined,
+                        };
+                    });
                     
                     const closes = mappedKlines.map(k => k.close);
                     const emas = {
@@ -1737,13 +2188,15 @@ const KlineChartModal: React.FC<Props> = ({
                 .map((k: any, kIdx: number) => {
                     const parsed = Number(k.time ?? k[0]);
                     const safeTime = (!isNaN(parsed) && parsed > 0) ? parsed : (Date.now() - (cachedLocalKlines!.length - kIdx) * 60000);
+                    const parsedQv = parseFloat(k[7] ?? k.quoteVolume ?? k.quoteAssetVolume);
                     return {
                         time: safeTime,
                         open: parseFloat(k.open || k[1]) || 0,
                         high: parseFloat(k.high || k[2]) || 0,
                         low: parseFloat(k.low || k[3]) || 0,
                         close: parseFloat(k.close || k[4]) || 0,
-                        volume: parseFloat(k.volume || k[5]) || 0
+                        volume: parseFloat(k.volume || k[5]) || 0,
+                        quoteVolume: Number.isFinite(parsedQv) && parsedQv > 0 ? parsedQv : undefined,
                     };
                 });
 
@@ -1820,13 +2273,15 @@ const KlineChartModal: React.FC<Props> = ({
                         .map((k: any, kIdx: number) => {
                             const parsed = Number(k[0] ?? k.time);
                             const safeTime = (!isNaN(parsed) && parsed > 0) ? parsed : (Date.now() - (json.length - kIdx) * 60000);
+                            const parsedQv = parseFloat(k[7] ?? k.quoteVolume ?? k.quoteAssetVolume);
                             return {
                                 time: safeTime,
                                 open: parseFloat(k[1] || k.open) || 0,
                                 high: parseFloat(k[2] || k.high) || 0,
                                 low: parseFloat(k[3] || k.low) || 0,
                                 close: parseFloat(k[4] || k.close) || 0, 
-                                volume: parseFloat(k[5] || k.volume) || 0
+                                volume: parseFloat(k[5] || k.volume) || 0,
+                                quoteVolume: Number.isFinite(parsedQv) && parsedQv > 0 ? parsedQv : undefined,
                             };
                         });
                     
@@ -1912,6 +2367,7 @@ const KlineChartModal: React.FC<Props> = ({
               low: Math.min(last.low, update.low),
               close: update.close,
               volume: update.volume,
+              quoteVolume: last.quoteVolume,
             };
             updatedList = [...prev.slice(0, lastIdx), updatedCandle];
           } else if (update.time > last.time) {
@@ -4116,50 +4572,277 @@ const KlineChartModal: React.FC<Props> = ({
             onMouseLeave={() => { handleMouseUp(); setHoverIndex(null); setMouseY(null); }} 
             onWheel={handleWheel}
         >
-            {/* Top Center Statistics Overlay */}
-            {dailyStats && !error && (
-                <div className="absolute top-2 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 bg-[#1e2329]/95 border border-slate-700/50 px-3 py-1.5 rounded-lg shadow-xl text-[10px] font-mono text-slate-300 pointer-events-auto select-text max-w-[90vw]">
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">回测周期:</span>
-                        <span className="text-yellow-400 font-bold">{dailyStats.lookbackDays}天</span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">历史实际跌幅:</span>
-                        <span className="text-rose-400 font-bold">{(dailyStats.maxDrop ?? 0).toFixed(2)}%</span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">历史实际涨幅:</span>
-                        <span className="text-emerald-400 font-bold">{(dailyStats.maxPump ?? 0).toFixed(2)}%</span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">实际极值涨跌:</span>
-                        <span className="text-emerald-500 font-bold">+{(dailyStats.extremeRise ?? 0).toFixed(2)}%</span>
-                        <span className="text-slate-600">/</span>
-                        <span className="text-rose-500 font-bold">-{(dailyStats.extremeDrop ?? 0).toFixed(2)}%</span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">横盘内涨跌:</span>
-                        <span className={`font-bold ${(dailyStats.sidewaysRise ?? 0) > 0 ? 'text-emerald-400' : 'text-slate-400'}`}>+{(dailyStats.sidewaysRise ?? 0).toFixed(2)}%</span>
-                        <span className="text-slate-600">/</span>
-                        <span className={`font-bold ${(dailyStats.sidewaysDrop ?? 0) > 0 ? 'text-rose-400' : 'text-slate-400'}`}>-{(dailyStats.sidewaysDrop ?? 0).toFixed(2)}%</span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">EMA80偏离度:</span>
-                        <span className={`font-bold ${(dailyStats.ema80Dev ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {(dailyStats.ema80Dev ?? 0) >= 0 ? '+' : ''}{(dailyStats.ema80Dev ?? 0).toFixed(2)}%
-                        </span>
-                    </div>
-                    <div className="h-3 w-px bg-slate-800"></div>
-                    <div className="flex items-center gap-1 whitespace-nowrap">
-                        <span className="text-slate-500 font-semibold">今日量能比:</span>
-                        <span className={`font-bold ${(dailyStats.volRatio ?? 0) >= 1.5 ? 'text-yellow-400 animate-pulse' : 'text-sky-400'}`}>
-                            {(dailyStats.volRatio ?? 0).toFixed(2)}x
-                        </span>
+            {/* Bottom-Left Square Statistics Table Overlay */}
+            {!error && (dailyStats || fullData.length > 0) && (
+                <div
+                    onMouseDown={(e) => e.stopPropagation()}
+                    className="absolute bottom-7 left-2.5 z-30 w-fit max-w-[min(600px,calc(100%-96px))] bg-[#161c28]/95 border border-slate-700/80 rounded-md shadow-2xl overflow-hidden text-[10px] font-mono text-slate-300 pointer-events-auto select-text backdrop-blur-sm"
+                >
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-px bg-slate-800/90 tabular-nums">
+                        <div className="bg-[#161c28] flex flex-col justify-center divide-y divide-slate-800/70">
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    dailyStats
+                                        ? `口径：日线统计回溯天数 = ${dailyStats.lookbackDays} 天（横盘窗口：近 ${dailyStats.sidewaysDays ?? 7} 天），用于计算历史极值、回撤跌幅与横盘涨跌`
+                                        : '日线回溯周期加载中，显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">回测周期</span>
+                                <span className="text-yellow-400 font-bold">{dailyStats ? `${dailyStats.lookbackDays}天` : '--'}</span>
+                            </div>
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    quoteVolumeOverlayStats.lowToNowDays !== null && quoteVolumeOverlayStats.effectiveLowTime !== null
+                                        ? `口径：从${quoteVolumeOverlayStats.lowSourceLabel}（含全部回溯期及实时新低）最低点到当前最新时间经过自然日天数；日线按K线间距折算，非日线按 (当前时间戳 - 最低点时间戳) / 86400000 向下取整 | 最低点日期：${new Date(quoteVolumeOverlayStats.effectiveLowTime).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })} | 精确经过：${quoteVolumeOverlayStats.lowToNowExactDays !== null ? quoteVolumeOverlayStats.lowToNowExactDays.toFixed(1) : quoteVolumeOverlayStats.lowToNowDays} 天`
+                                        : '最低点时间或当前时间缺失，显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">最低点到现在</span>
+                                <span className={quoteVolumeOverlayStats.lowToNowDays !== null ? 'text-sky-300 font-bold' : 'text-slate-500 font-bold'}>
+                                    {quoteVolumeOverlayStats.lowToNowDays !== null ? `${quoteVolumeOverlayStats.lowToNowDays} 天` : '--'}
+                                </span>
+                            </div>
+                        </div>
+                        <div className="bg-[#161c28] flex flex-col justify-center divide-y divide-slate-800/70">
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    dailyStats
+                                        ? `口径：(前史最高价 - 最新日线收盘价) / 前史最高价 × 100%（取回溯 ${dailyStats.lookbackDays} 天内排除近 ${dailyStats.sidewaysDays ?? 7} 天横盘后的前史最高价到当前日线收盘价回撤幅度，区别于“实际极值涨跌”的最高到最低振幅）`
+                                        : '历史实际跌幅加载中，显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">历史实际跌幅</span>
+                                <span className="text-rose-400 font-bold">{dailyStats ? `${(dailyStats.maxDrop ?? 0).toFixed(2)}%` : '--'}</span>
+                            </div>
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    quoteVolumeOverlayStats.lowToNowPct !== null && quoteVolumeOverlayStats.effectiveLowPrice !== null
+                                        ? `口径：(当前实时最新价 - ${quoteVolumeOverlayStats.lowSourceLabel}最低点价) / 最低点价 × 100%（包含近 ${dailyStats?.sidewaysDays ?? 7} 天及盘中实时最低点，区别于“历史实际涨幅”） | 最低点价：${formatPrice(quoteVolumeOverlayStats.effectiveLowPrice)}`
+                                        : '最低点价格或当前最新价缺失（或 <= 0），显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">最低点到现在涨幅</span>
+                                <span className={`font-bold ${quoteVolumeOverlayStats.lowToNowPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.lowToNowPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.lowToNowPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                    {formatSignedPct(quoteVolumeOverlayStats.lowToNowPct)}
+                                </span>
+                            </div>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                dailyStats
+                                    ? `口径：(最新日线收盘价 - 前史最低价) / 前史最低价 × 100%（取回溯 ${dailyStats.lookbackDays} 天内排除近 ${dailyStats.sidewaysDays ?? 7} 天横盘后的前史最低价到日线收盘价涨幅，与含近期及实时最低点的“最低点到现在涨幅”口径不同）`
+                                    : '历史实际涨幅加载中，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">历史实际涨幅</span>
+                            <span className="text-emerald-400 font-bold">{dailyStats ? `${(dailyStats.maxPump ?? 0).toFixed(2)}%` : '--'}</span>
+                        </div>
+
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                dailyStats
+                                    ? `口径：前史区间（回溯 ${dailyStats.lookbackDays} 天排除近 ${dailyStats.sidewaysDays ?? 7} 天横盘）极值振幅 | 极值涨 = (前史最高 - 前史最低) / 前史最低 × 100%；极值跌 = (前史最高 - 前史最低) / 前史最高 × 100%`
+                                    : '实际极值涨跌加载中，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">实际极值涨跌</span>
+                            {dailyStats ? (
+                                <span className="font-bold">
+                                    <span className="text-emerald-500">+{(dailyStats.extremeRise ?? 0).toFixed(2)}%</span>
+                                    <span className="text-slate-600 mx-0.5">/</span>
+                                    <span className="text-rose-500">-{(dailyStats.extremeDrop ?? 0).toFixed(2)}%</span>
+                                </span>
+                            ) : (
+                                <span className="text-slate-500 font-bold">--</span>
+                            )}
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                dailyStats
+                                    ? `口径：以 ${dailyStats.sidewaysDays ?? 7} 天前日线收盘价为基准，统计近 ${dailyStats.sidewaysDays ?? 7} 天横盘窗口内最大波动 | 涨 = (横盘最高 - 基准价) / 基准价 × 100%；跌 = (基准价 - 横盘最低) / 基准价 × 100%`
+                                    : '横盘内涨跌加载中，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">横盘内涨跌</span>
+                            {dailyStats ? (
+                                <span className="font-bold">
+                                    <span className={(dailyStats.sidewaysRise ?? 0) > 0 ? 'text-emerald-400' : 'text-slate-400'}>+{(dailyStats.sidewaysRise ?? 0).toFixed(2)}%</span>
+                                    <span className="text-slate-600 mx-0.5">/</span>
+                                    <span className={(dailyStats.sidewaysDrop ?? 0) > 0 ? 'text-rose-400' : 'text-slate-400'}>-{(dailyStats.sidewaysDrop ?? 0).toFixed(2)}%</span>
+                                </span>
+                            ) : (
+                                <span className="text-slate-500 font-bold">--</span>
+                            )}
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                dailyStats
+                                    ? '口径：(最新日线收盘价 - 日线 EMA80) / 日线 EMA80 × 100%，衡量日线价格相对 EMA80 均线的偏离程度'
+                                    : 'EMA80偏离度加载中，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">EMA80偏离度</span>
+                            {dailyStats ? (
+                                <span className={`font-bold ${(dailyStats.ema80Dev ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {(dailyStats.ema80Dev ?? 0) >= 0 ? '+' : ''}{(dailyStats.ema80Dev ?? 0).toFixed(2)}%
+                                </span>
+                            ) : (
+                                <span className="text-slate-500 font-bold">--</span>
+                            )}
+                        </div>
+
+                        <div className="bg-[#161c28] flex flex-col justify-center divide-y divide-slate-800/70">
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    dailyStats
+                                        ? '口径：最近 1 根日线成交量 / 最近 20 根日线成交量均值（按基础币成交量计算倍数，≥1.5x 高亮提示放量）'
+                                        : '今日量能比加载中，显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">今日量能比</span>
+                                {dailyStats ? (
+                                    <span className={`font-bold ${(dailyStats.volRatio ?? 0) >= 1.5 ? 'text-yellow-400 animate-pulse' : 'text-sky-400'}`}>
+                                        {(dailyStats.volRatio ?? 0).toFixed(2)}x
+                                    </span>
+                                ) : (
+                                    <span className="text-slate-500 font-bold">--</span>
+                                )}
+                            </div>
+                            <div
+                                className="px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                                title={
+                                    quoteVolumeOverlayStats.signalToPrev20Ratio !== null
+                                        ? `口径：信号K线成交额 / 信号K线前 ${quoteVolumeOverlayStats.prev20UsedCount} 根${quoteVolumeOverlayStats.prev20UsedCount < 20 ? '（不足20根，按实际可用根数）' : ''}K线成交额均值 = ${Math.round(quoteVolumeOverlayStats.signalQuoteVol || 0).toLocaleString()} / ${Math.round(quoteVolumeOverlayStats.prev20AvgQuoteVol || 0).toLocaleString()} USDT${quoteVolumeOverlayStats.prev20AnyEstimated || quoteVolumeOverlayStats.signalQuoteVolEstimated ? '（含成交量×收盘价估算）' : ''}`
+                                        : !quoteVolumeOverlayStats.hasSignalCandle
+                                            ? '当前图表无锚定信号K线，信号/前20均额显示 --'
+                                            : quoteVolumeOverlayStats.signalQuoteVol === null
+                                                ? '信号K线交易额缺失或为 0，信号/前20均额显示 --'
+                                                : '信号K线前20根成交额均值缺失或为 0，显示 --'
+                                }
+                            >
+                                <span className="text-slate-400 font-semibold">
+                                    信号/前20{quoteVolumeOverlayStats.prev20UsedCount > 0 && quoteVolumeOverlayStats.prev20UsedCount < 20 ? `(${quoteVolumeOverlayStats.prev20UsedCount})` : '均额'}
+                                </span>
+                                <span className={`font-bold ${quoteVolumeOverlayStats.signalToPrev20Ratio === null ? 'text-slate-500' : quoteVolumeOverlayStats.signalToPrev20Ratio >= 2 ? 'text-amber-300' : 'text-violet-300'}`}>
+                                    {quoteVolumeOverlayStats.signalToPrev20Ratio !== null ? `${quoteVolumeOverlayStats.signalToPrev20Ratio.toFixed(2)}x` : '--'}
+                                </span>
+                            </div>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.quoteVol24h !== null
+                                    ? `口径：滚动 24 小时累计成交额（USDT，取 24H ticker quoteVolume）= ${Math.round(quoteVolumeOverlayStats.quoteVol24h).toLocaleString()} USDT`
+                                    : '暂未获取到滚动 24H 交易额缓存，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">24小时交易额</span>
+                            <span className={quoteVolumeOverlayStats.quoteVol24h !== null ? 'text-cyan-300 font-bold' : 'text-slate-500 font-bold'}>
+                                {formatCompactUsdt(quoteVolumeOverlayStats.quoteVol24h)}
+                            </span>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.quoteVol8am !== null
+                                    ? `口径：北京时间 (UTC+8) 当日 08:00（即 UTC 00:00）起累计成交额（USDT）= ${Math.round(quoteVolumeOverlayStats.quoteVol8am).toLocaleString()} USDT`
+                                    : '暂未获取到今天 08:00 (UTC+8) 起交易额缓存，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">今天8点起交易额</span>
+                            <span className={quoteVolumeOverlayStats.quoteVol8am !== null ? 'text-amber-300 font-bold' : 'text-slate-500 font-bold'}>
+                                {formatCompactUsdt(quoteVolumeOverlayStats.quoteVol8am)}
+                            </span>
+                        </div>
+
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.chg24hPct !== null
+                                    ? `口径：(当前最新价 - 24H基准价) / 24H基准价 × 100%${quoteVolumeOverlayStats.open24h ? ` | 24H基准价：${formatPrice(quoteVolumeOverlayStats.open24h)}` : ''}`
+                                    : '24小时基准价或当前最新价缺失，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">24小时涨跌幅</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.chg24hPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.chg24hPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.chg24hPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.chg24hPct)}
+                            </span>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.fromLow24hPct !== null
+                                    ? `口径：(当前最新价 - 24H最低价) / 24H最低价 × 100% | 24H最低：${formatPrice(quoteVolumeOverlayStats.low24h || 0)}`
+                                    : '24小时最低价缺失或为 0，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">24H 最低→当前</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.fromLow24hPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.fromLow24hPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.fromLow24hPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.fromLow24hPct)}
+                            </span>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.fromHigh24hPct !== null
+                                    ? `口径：(当前最新价 - 24H最高价) / 24H最高价 × 100% | 24H最高：${formatPrice(quoteVolumeOverlayStats.high24h || 0)}`
+                                    : '24小时最高价缺失或为 0，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">24H 最高→当前</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.fromHigh24hPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.fromHigh24hPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.fromHigh24hPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.fromHigh24hPct)}
+                            </span>
+                        </div>
+
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.chg8amPct !== null
+                                    ? `口径：(当前最新价 - 今日08:00 UTC+8开盘价) / 今日08:00开盘价 × 100% | 8AM基准价：${formatPrice(quoteVolumeOverlayStats.open8am || 0)}`
+                                    : '今日 08:00 (UTC+8) 基准价缺失或为 0，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">8AM起涨跌幅</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.chg8amPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.chg8amPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.chg8amPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.chg8amPct)}
+                            </span>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.fromLow8amPct !== null
+                                    ? `口径：(当前最新价 - 8AM起区间最低价) / 8AM起区间最低价 × 100% | 8AM最低：${formatPrice(quoteVolumeOverlayStats.low8am || 0)}`
+                                    : '今日 08:00 (UTC+8) 起区间最低价数据不足，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">8AM 最低→当前</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.fromLow8amPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.fromLow8amPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.fromLow8amPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.fromLow8amPct)}
+                            </span>
+                        </div>
+                        <div
+                            className="bg-[#161c28] px-2 py-1 flex items-center justify-between gap-2 whitespace-nowrap"
+                            title={
+                                quoteVolumeOverlayStats.fromHigh8amPct !== null
+                                    ? `口径：(当前最新价 - 8AM起区间最高价) / 8AM起区间最高价 × 100% | 8AM最高：${formatPrice(quoteVolumeOverlayStats.high8am || 0)}`
+                                    : '今日 08:00 (UTC+8) 起区间最高价数据不足，显示 --'
+                            }
+                        >
+                            <span className="text-slate-400 font-semibold">8AM 最高→当前</span>
+                            <span className={`font-bold ${quoteVolumeOverlayStats.fromHigh8amPct === null ? 'text-slate-500' : quoteVolumeOverlayStats.fromHigh8amPct > 0 ? 'text-emerald-400' : quoteVolumeOverlayStats.fromHigh8amPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                                {formatSignedPct(quoteVolumeOverlayStats.fromHigh8amPct)}
+                            </span>
+                        </div>
                     </div>
                 </div>
             )}

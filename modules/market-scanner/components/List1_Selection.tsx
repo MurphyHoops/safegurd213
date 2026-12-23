@@ -2452,7 +2452,7 @@ const List1_Selection: React.FC<Props> = ({
                         <button
                             type="button"
                             onClick={() => setViewOnlyPushed(prev => !prev)}
-                            className={`flex items-center gap-1 text-[9px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
+                            className={`flex items-center gap-1 text-[9.5px] font-mono px-1.5 py-0.5 rounded border transition-all cursor-pointer ${
                                 viewOnlyPushed 
                                     ? 'bg-amber-950/60 border-amber-500/60 text-amber-300 ring-1 ring-amber-500/40' 
                                     : 'bg-slate-900 border-slate-800 hover:border-slate-700'
@@ -2460,11 +2460,12 @@ const List1_Selection: React.FC<Props> = ({
                             title={viewOnlyPushed ? "当前为仅看推送截取币种，点击切回全量初筛" : "点击仅看定向截取推送池"}
                         >
                             <span className="text-slate-500">推送池:</span>
-                            <span className={`font-bold ${isPushEffectivelyEnabled ? 'text-amber-400' : 'text-slate-300'}`}>
+                            <span className={`text-[12px] font-black tabular-nums leading-none ${isPushEffectivelyEnabled ? 'text-amber-400' : 'text-slate-200'}`}>
                                 {list2PushCandidates.length}
                             </span>
                             <span className="text-slate-600">/</span>
-                            <span className="text-slate-400">{filteredList.length} 币</span>
+                            <span className="text-[11px] font-bold tabular-nums leading-none text-slate-300">{filteredList.length}</span>
+                            <span className="text-slate-400">币</span>
                             {viewOnlyPushed && <span className="text-[7.5px] bg-amber-500 text-black px-1 rounded font-black ml-0.5">仅看推送</span>}
                         </button>
 
@@ -2614,9 +2615,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-indigo-300 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-indigo-300 font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8px] text-slate-500 font-bold">~</span>
+                                    <span className="text-[9px] text-slate-500 font-bold">~</span>
                                     <input 
                                         type="number"
                                         step="0.5"
@@ -2636,9 +2637,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 placeholder:text-[8.5px] placeholder:font-normal font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8.5px] text-slate-400 font-bold">%</span>
+                                    <span className="text-[9px] text-slate-400 font-bold">%</span>
                                 </div>
                             </div>
 
@@ -2686,9 +2687,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-blue-300 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-blue-300 font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8px] text-slate-500 font-bold">~</span>
+                                    <span className="text-[9px] text-slate-500 font-bold">~</span>
                                     <input 
                                         type="number"
                                         step="0.5"
@@ -2708,9 +2709,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 placeholder:text-[8.5px] placeholder:font-normal font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8.5px] text-slate-400 font-bold">%</span>
+                                    <span className="text-[9px] text-slate-400 font-bold">%</span>
                                 </div>
                             </div>
 
@@ -2755,9 +2756,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-10 bg-slate-950 border border-slate-700 text-indigo-300 font-mono text-[9px] text-right px-1 py-0.5 rounded"
+                                        className="w-10 bg-slate-950 border border-slate-700 text-indigo-300 font-mono font-bold tabular-nums text-[11.5px] leading-tight text-center px-0.5 py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[9px] text-slate-400 font-bold">M</span>
+                                    <span className="text-[9.5px] text-slate-400 font-bold">M</span>
                                 </div>
                             </div>
 
@@ -2802,9 +2803,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-10 bg-slate-950 border border-slate-700 text-blue-300 font-mono text-[9px] text-right px-1 py-0.5 rounded"
+                                        className="w-10 bg-slate-950 border border-slate-700 text-blue-300 font-mono font-bold tabular-nums text-[11.5px] leading-tight text-center px-0.5 py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[9px] text-slate-400 font-bold">M</span>
+                                    <span className="text-[9.5px] text-slate-400 font-bold">M</span>
                                 </div>
                             </div>
 
@@ -2852,9 +2853,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-teal-300 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-teal-300 font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8px] text-slate-500 font-bold">~</span>
+                                    <span className="text-[9px] text-slate-500 font-bold">~</span>
                                     <input 
                                         type="number"
                                         step="1"
@@ -2874,9 +2875,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 placeholder:text-[8.5px] placeholder:font-normal font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8.5px] text-slate-400 font-bold">%</span>
+                                    <span className="text-[9px] text-slate-400 font-bold">%</span>
                                 </div>
                             </div>
 
@@ -2924,9 +2925,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-emerald-300 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-emerald-300 font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8px] text-slate-500 font-bold">~</span>
+                                    <span className="text-[9px] text-slate-500 font-bold">~</span>
                                     <input 
                                         type="number"
                                         step="1"
@@ -2946,9 +2947,9 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 font-mono text-[8.5px] text-right px-0.5 py-0.5 rounded"
+                                        className="w-8 bg-slate-950 border border-slate-700 text-amber-300 placeholder-slate-600 placeholder:text-[8.5px] placeholder:font-normal font-mono font-bold tabular-nums text-[11px] leading-tight text-center px-[1px] py-[1px] rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
-                                    <span className="text-[8.5px] text-slate-400 font-bold">%</span>
+                                    <span className="text-[9px] text-slate-400 font-bold">%</span>
                                 </div>
                             </div>
                         </div>
@@ -3025,7 +3026,7 @@ const List1_Selection: React.FC<Props> = ({
                                                 }
                                             }));
                                         }}
-                                        className="w-10 bg-slate-950 border border-slate-700 text-amber-300 font-mono text-[9px] text-center px-1 py-0.5 rounded font-bold"
+                                        className="w-10 bg-slate-950 border border-slate-700 text-amber-300 font-mono text-[11.5px] leading-tight text-center px-0.5 py-[1px] rounded font-bold tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                                     />
                                     <span className="text-[9px] text-slate-400 font-bold">名</span>
                                 </div>

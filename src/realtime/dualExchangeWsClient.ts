@@ -198,6 +198,8 @@ export interface BackendMonitorTaskLike {
   lastReconcileAt?: number;
   channelErrorDetail?: string;
   binanceCopyWalletOnly?: boolean;
+  binanceCopyWalletUsdt?: number | null;
+  binanceSapiStatusNote?: string;
   subAccountAvailableUsdt?: number | null;
   subAccountTotalUsdt?: number | null;
   subAccountFundingUsdt?: number | null;
@@ -2543,10 +2545,21 @@ class DualExchangeWsClient {
       }
     } else if (task.channelMode === 'WS_PUSH' || task.wsConnected) {
       status = 'CONNECTED';
-      statusText = task.binanceCopyWalletOnly
+      const hasCopyWalletFunds =
+        ex === 'BINANCE' &&
+        typeof task.binanceCopyWalletUsdt === 'number' &&
+        task.binanceCopyWalletUsdt > 0;
+      const isCopyWalletEmptyRestricted = Boolean(
+        ex === 'BINANCE' &&
+          (task.binanceCopyWalletOnly || hasCopyWalletFunds) &&
+          (!Array.isArray(task.detectedPositions) || task.detectedPositions.length === 0)
+      );
+      statusText = task.binanceCopyWalletOnly || hasCopyWalletFunds
         ? task.fallbackRateLimited
           ? '🟡 带单兜底冷却中 · 小号WS在线'
-          : '🟡 跟单子钱包补充对账 (小号WS优先)'
+          : isCopyWalletEmptyRestricted && hasCopyWalletFunds
+            ? `💼 跟单钱包 ${task.binanceCopyWalletUsdt!.toFixed(2)}U · 持仓只读受限`
+            : '🟡 跟单子钱包补充对账 (小号WS优先)'
         : task.channelStatusLabel || '🟢 私有WS实时广播中';
     } else if (task.channelMode === 'AUTH_ERROR' || task.status === 'ERROR') {
       status = 'AUTH_ERROR';

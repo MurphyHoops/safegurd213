@@ -135,8 +135,10 @@ class ScoutRealtimeEventBus {
         : event.scoutId
           ? `SCOUT::${event.scoutId}::${event.exchange}`
           : '';
+    let prevChannelAvail: number | undefined;
     if (targetChannelKey) {
       const existing = this.channels.get(targetChannelKey);
+      prevChannelAvail = existing?.availableUsdt;
       if (existing) {
         this.channels.set(targetChannelKey, {
           ...existing,
@@ -149,8 +151,18 @@ class ScoutRealtimeEventBus {
       }
     }
 
+    const hasMeaningfulScoutBalDelta =
+      typeof prevChannelAvail === 'number' &&
+      typeof event.availableUsdt === 'number' &&
+      Number.isFinite(event.availableUsdt) &&
+      Math.abs(event.availableUsdt - prevChannelAvail) >= 0.01;
+
     // Keep recent non-trivial events in the ring buffer for diagnostics UI
-    if (event.eventType !== 'BALANCE_UPDATE' || event.accountRole === 'MAIN_ACCOUNT') {
+    if (
+      event.eventType !== 'BALANCE_UPDATE' ||
+      event.accountRole === 'MAIN_ACCOUNT' ||
+      hasMeaningfulScoutBalDelta
+    ) {
       this.recentEvents = [event, ...this.recentEvents].slice(0, MAX_RECENT_EVENTS);
     }
 

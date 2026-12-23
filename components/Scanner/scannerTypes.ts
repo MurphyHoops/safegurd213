@@ -326,6 +326,7 @@ export interface List2Config {
     enableSignalDeviationFilter?: boolean; // 新增：信号K线振幅偏离限制开关
     maxSignalDeviationPercent?: number;    // 新增：允许偏离信号K线振幅的百分比（%）
     strictFiltering: boolean;
+    patternGridWaitBars?: number;         // 新增：形态后等待9宫格全部达标的最大K线根数（从形态后第1根起算，默认5根）
     strictVolWindow?: number;             // 新增：严格过滤点火放量考察K线根数（默认3根）
     strictMinQuoteVolume?: number;        // 新增：严格过滤周期成交额门槛USDT（默认100000 U）
     autoScaleTurnoverByTimeframe?: boolean; // 新增：是否开启按K线周期自适应周期额（默认 true）

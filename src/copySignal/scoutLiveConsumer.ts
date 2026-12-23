@@ -15,12 +15,20 @@ import { normalizeScoutRemark, VirtualPositionSlot } from './copySignalTypes';
 import type { UnifiedRealtimeEvent } from '../realtime/realtimeWsTypes';
 import { scoutRealtimeEventBus } from '../realtime/scoutRealtimeEventBus';
 import { scoutSseClient } from '../realtime/scoutSseClient';
+import {
+  isMainScoutSignalSourceAllowed,
+  isMainTargetScoutAllowed,
+} from '../../components/scout/scoutOpenParamsStorage';
 
 interface MainAccountControlSnapshot {
   bufferMode: 'PERCENT' | 'FIXED_USDT';
   bufferValue: number;
   maxTotalSymbols: number;
   maxSingleSymbolCapitalUsdt: number;
+  singleOrderSizingMode?: 'FIXED_USDT' | 'MARGIN_PERCENT';
+  singleOrderFixedUsdt?: number;
+  singleOrderMarginPct?: number;
+  defaultLeverage?: number;
   conflictMode: 'FIRST_EXCLUSIVE' | 'TAGGED_ISOLATED';
   reverseSignalPolicy: 'ALLOW_HEDGE' | 'REJECT_OPPOSITE';
   initialPositionPolicy: 'IGNORE_OLD' | 'MARKET_CATCHUP';
@@ -86,6 +94,11 @@ class ScoutLiveConsumer {
   private processingCommandIds = new Set<string>();
   private lastReconcileAt = 0;
   private latestMainControl: MainAccountControlSnapshot | null = null;
+  private activeSlotSymbols = new Set<string>();
+
+  public getActiveSlotSymbols(): string[] {
+    return Array.from(this.activeSlotSymbols);
+  }
 
   public registerAdapter(adapter: MainAccountBridgeAdapter): void {
     this.adapter = adapter;
@@ -141,6 +154,7 @@ class ScoutLiveConsumer {
       this.unsubscribeSse = null;
     }
     this.processingCommandIds.clear();
+    this.activeSlotSymbols.clear();
     this.pendingImmediatePoll = false;
     this.pendingForceReconcile = false;
     this.isPolling = false;
@@ -239,6 +253,24 @@ class ScoutLiveConsumer {
     if (!this.adapter) return;
 
     if (cmd.action === 'OPEN' || cmd.action === 'ADD') {
+      if (!isMainScoutSignalSourceAllowed('LIVE')) {
+        await this.postAck(cmd.commandId, {
+          success: false,
+          errorMsg: '主账号信号源已锁定为「仅侦察兵模拟数据」，已忽略实盘跟单开/加仓信号',
+        });
+        return;
+      }
+      const targetScoutId = cmd.parentScoutId || cmd.scoutId;
+      const mainMode: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+        ? 'LIVE'
+        : 'SIMULATION';
+      if (!isMainTargetScoutAllowed(mainMode, targetScoutId)) {
+        await this.postAck(cmd.commandId, {
+          success: false,
+          errorMsg: `主账号${mainMode === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，已跳过「${cmd.scoutName || targetScoutId}」开/加仓信号`,
+        });
+        return;
+      }
       const timeoutSec = Math.max(
         1,
         Number(cmd.signalTimeoutSeconds ?? this.latestMainControl?.signalTimeoutSeconds ?? 5)
@@ -322,6 +354,8 @@ class ScoutLiveConsumer {
           marginMode: cmd.marginMode || ctrl?.marginMode || 'CROSS',
           positionMode: cmd.positionMode || ctrl?.positionMode || 'HEDGE',
           tagId: cmd.tagId,
+          signalChannel: 'LIVE',
+          scoutId: targetScoutId,
         });
         await this.postAck(cmd.commandId, {
           success: true,
@@ -338,6 +372,24 @@ class ScoutLiveConsumer {
     }
 
     if (cmd.action === 'CLOSE' || cmd.action === 'REDUCE') {
+      if (!isMainScoutSignalSourceAllowed('LIVE')) {
+        await this.postAck(cmd.commandId, {
+          success: false,
+          errorMsg: '主账号信号源已锁定为「仅侦察兵模拟数据」，已忽略实盘跟单平/减仓信号',
+        });
+        return;
+      }
+      const targetScoutId = cmd.parentScoutId || cmd.scoutId;
+      const mainMode: 'SIMULATION' | 'LIVE' = this.adapter.isMainAccountLive?.()
+        ? 'LIVE'
+        : 'SIMULATION';
+      if (!isMainTargetScoutAllowed(mainMode, targetScoutId)) {
+        await this.postAck(cmd.commandId, {
+          success: false,
+          errorMsg: `主账号${mainMode === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，已跳过「${cmd.scoutName || targetScoutId}」平/减仓信号`,
+        });
+        return;
+      }
       const actualQty = this.adapter.getMainAccountActualQty(
         cmd.symbol,
         cmd.positionSide,
@@ -378,6 +430,8 @@ class ScoutLiveConsumer {
           targetExchange: cmd.targetExchange,
           reduceOnly: cmd.reduceOnly ?? true,
           tagId: cmd.tagId,
+          signalChannel: 'LIVE',
+          scoutId: targetScoutId,
         });
         if (ok) {
           await this.postAck(cmd.commandId, {
@@ -539,6 +593,11 @@ class ScoutLiveConsumer {
       }
 
       const activeSlots: ActiveSlotSummary[] = Array.isArray(data.activeSlots) ? data.activeSlots : [];
+      this.activeSlotSymbols = new Set(
+        activeSlots
+          .map((s) => String(s?.symbol || '').trim().toUpperCase())
+          .filter(Boolean)
+      );
       await this.reconcileIfNeeded(activeSlots, forceReconcile || executedAnyCommand);
     } catch {
       // ignore transient network errors on background poll

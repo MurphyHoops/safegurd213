@@ -75,15 +75,27 @@ import { copySignalEngine, MainAccountBridgeAdapter } from './src/copySignal/cop
 import { copySignalStore } from './src/copySignal/copySignalStore';
 import { scoutLiveConsumer } from './src/copySignal/scoutLiveConsumer';
 import {
+    OpenChannelSource,
+    checkChannelMutexBeforeOpen,
+    collectActivePositionChannelsForSymbol,
+    shouldEmitChannelMutexLog
+} from './services/channelMutexGuard';
+import {
     buildScoutMonitorSyncBundle,
     DEFAULT_EXTRA_CONFIG,
     loadProExtrasMap
 } from './components/ScoutConfigPanel';
-import { loadMainAccountControl } from './components/scout/scoutOpenParamsStorage';
+import {
+    computeMainAccountSingleOrderSizing,
+    isMainScoutSignalSourceAllowed,
+    isMainTargetScoutAllowed,
+    loadMainAccountControl,
+    MAIN_ACCOUNT_DEFAULT_LEVERAGE
+} from './components/scout/scoutOpenParamsStorage';
 import { dualExchangeWsClient } from './src/realtime/dualExchangeWsClient';
 import { scoutRealtimeEventBus } from './src/realtime/scoutRealtimeEventBus';
 import { scoutSseClient } from './src/realtime/scoutSseClient';
-import { resilientFetch } from './src/utils/apiFetch';
+import { parseRetryAfterMs, resilientFetch } from './src/utils/apiFetch';
 import { sanitizeApiCredential } from './utils/binanceIpWhitelist';
 
 const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
@@ -783,6 +795,25 @@ const AppContent: React.FC = () => {
                 }
                 return;
             }
+            const activePositionsForManualMutex = simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current;
+            const activeScoutSymbolsForManualMutex = [
+                ...copySignalStore.getState().slots.filter(s => s.status === 'ACTIVE').map(s => s.symbol),
+                ...scoutLiveConsumer.getActiveSlotSymbols()
+            ];
+            const manualMutex = checkChannelMutexBeforeOpen(
+                'MANUAL',
+                collectActivePositionChannelsForSymbol(cleanSymbol, activePositionsForManualMutex, activeScoutSymbolsForManualMutex)
+            );
+            if (!manualMutex.allowed) {
+                const blockMsg = `🛡️ [通道互斥拦截] ${cleanSymbol} | ${manualMutex.message}`;
+                if (shouldEmitChannelMutexLog(`manual_mutex_${cleanSymbol}`)) {
+                    handleLog("WARNING", blockMsg, true);
+                    if (simulatorRef.current) {
+                        simulatorRef.current.addLog("WARNING", blockMsg);
+                    }
+                }
+                return;
+            }
             const isReal = settingsRef.current.system.realTrading;
             const activeExchange: 'BINANCE' | 'OKX' = settingsRef.current.system.activeExchange || 'BINANCE';
             const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
@@ -893,7 +924,8 @@ const AppContent: React.FC = () => {
                                 isManual: true,
                                 isHedged: false,
                                 reopenCount: 0,
-                                exchange: 'OKX'
+                                exchange: 'OKX',
+                                sourceChannel: 'MANUAL'
                             };
 
                             const curPositions = simulatorRef.current.getPositions();
@@ -1058,7 +1090,8 @@ const AppContent: React.FC = () => {
                                 isManual: true,
                                 isHedged: false,
                                 reopenCount: 0,
-                                exchange: 'BINANCE'
+                                exchange: 'BINANCE',
+                                sourceChannel: 'MANUAL'
                             };
 
                             const curPositions = simulatorRef.current.getPositions();
@@ -1157,7 +1190,8 @@ const AppContent: React.FC = () => {
                     simulatorRef.current.openPosition(cleanSymbol, side, costUsdt, finalPrice, '1m', undefined, undefined, { 
                         isReopened: false,
                         strategyId: activeStrategyId,
-                        isManual: true
+                        isManual: true,
+                        sourceChannel: 'MANUAL'
                     });
                     const updatedSimPositions = [...simulatorRef.current.getPositions()];
                     setPositions(updatedSimPositions);
@@ -3581,12 +3615,44 @@ const AppContent: React.FC = () => {
             console.error("Error checking fixed selection guard in handleOpenPosition:", e);
         }
 
+        // 🔒 [侦察兵通道 与 主账号（手动 + 全域扫描终端）同币种双向互斥拦截锁]
+        const isManualSignal = (extraProps as any)?.isManual === true || ((extraProps as any)?.reason && typeof (extraProps as any).reason === 'string' && (extraProps as any).reason.includes("Manual"));
+        const requestedChannel: OpenChannelSource =
+            cleanExtraProps?.sourceChannel === 'SCOUT' ||
+            cleanExtraProps?.sourceChannel === 'MANUAL' ||
+            cleanExtraProps?.sourceChannel === 'SCANNER_TERMINAL'
+                ? cleanExtraProps.sourceChannel
+                : (isManualSignal ? 'MANUAL' : 'SCANNER_TERMINAL');
+        const stampedExtraProps: Partial<Position> = {
+            ...cleanExtraProps,
+            sourceChannel: requestedChannel,
+        };
+        const activePositionsForMutex = simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current;
+        const activeScoutSymbolsForMutex = [
+            ...copySignalStore.getState().slots.filter(s => s.status === 'ACTIVE').map(s => s.symbol),
+            ...scoutLiveConsumer.getActiveSlotSymbols()
+        ];
+        const channelMutex = checkChannelMutexBeforeOpen(
+            requestedChannel,
+            collectActivePositionChannelsForSymbol(cleanSymbol, activePositionsForMutex, activeScoutSymbolsForMutex)
+        );
+        if (!channelMutex.allowed) {
+            if (shouldEmitChannelMutexLog(`open_mutex_${requestedChannel}_${cleanSymbol}`)) {
+                const blockMsg = `🛡️ [通道互斥拦截] ${cleanSymbol} (${requestedChannel}) | ${channelMutex.message}`;
+                if (simulatorRef.current) {
+                    simulatorRef.current.addLog("WARNING", blockMsg);
+                }
+            }
+            console.warn(`[Channel Mutex Reject] ${cleanSymbol} (${requestedChannel}): ${channelMutex.reasonCode}`);
+            return false;
+        }
+
         // 🛡️ [Anti-Double Open & Hedging Protection]
         if (simulatorRef.current) {
             const activePositions = simulatorRef.current.getPositions();
             
             // 🛑 STRICT HEDGE LOCK: If hedged, block automatic open/reopen/refill, BUT ALLOW MANUAL OPEN!
-            const isManual = (extraProps as any)?.isManual === true || ((extraProps as any)?.reason && typeof (extraProps as any).reason === 'string' && (extraProps as any).reason.includes("Manual"));
+            const isManual = isManualSignal;
             if (!isManual && !extraProps?.isReopened) {
                 const isSymbolHedged = activePositions.some(p => 
                     normalizeSymbol(p.symbol) === cleanSymbol && 
@@ -3710,7 +3776,7 @@ const AppContent: React.FC = () => {
                     signalCandle,
                     entryEmas,
                     leverage: selectedLeverage,
-                    ...cleanExtraProps,
+                    ...stampedExtraProps,
                     exchange: 'OKX'
                 });
                 simulatorRef.current.addLog("INFO", `⚡ [${okxEnvLabel}开仓触发] ${signalTag}|【市价开仓】|【原主仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${selectedLeverage}x | 委托金额: ${amount} USDT | 策略来源: ${stratName}`);
@@ -3738,13 +3804,63 @@ const AppContent: React.FC = () => {
                 const timeoutPromise = new Promise<never>((_, reject) =>
                     setTimeout(() => reject(new Error("欧易接口网络响应超时 (25秒)，请检查API或网络连接")), 25000)
                 );
-                const response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
-                const resData = await response.json();
+                let response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
+                let resData = await response.json();
+                let appliedOkxLev = selectedLeverage;
+                let appliedOkxAmount = amount;
+
+                // 🛡️ 仅当调用方显式启用 autoAdaptLeverage（如侦察兵主账号开仓）时，遇欧易最大杠杆/档位限制自动向下适配重试
+                if (!resData?.success && (cleanExtraProps as any)?.autoAdaptLeverage) {
+                    const firstErrMsg = String(resData?.error || resData?.message || '');
+                    const isLevErr = /59109|51115|51000.*lever|max.*lev|最大杠杆|超过.*杠杆|leverage.*exceed|仓位档位|tier/i.test(firstErrMsg);
+                    if (isLevErr && selectedLeverage > 1) {
+                        const parsedMaxMatch = firstErrMsg.match(/(?:max|最大|上限|exceed)[^\d]{0,12}(\d{1,3})/i);
+                        const parsedMax = parsedMaxMatch ? parseInt(parsedMaxMatch[1], 10) : 0;
+                        const stepCandidates = [15, 10, 5, 3, 2, 1].filter((l) => l < selectedLeverage);
+                        const candidates = parsedMax > 0 && parsedMax < selectedLeverage
+                            ? [parsedMax, ...stepCandidates.filter((l) => l < parsedMax)]
+                            : stepCandidates;
+                        for (const retryLev of candidates) {
+                            const retryAmount = Math.max(5, Math.round((amount * (retryLev / selectedLeverage)) * 100) / 100);
+                            simulatorRef.current?.addLog(
+                                'WARNING',
+                                `⚙️ [欧易杠杆自动适配] ${formatCoin(cleanSymbol)} 不支持 ${appliedOkxLev}x，自动降至 ${retryLev}x 重试（等比保证金下名义金额调整为 ${retryAmount} USDT）`
+                            );
+                            const retryRes = await fetch('/api/okx/order', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    apiKey: okxApiKey,
+                                    apiSecret: okxApiSecret,
+                                    passphrase: okxPassphrase,
+                                    isSimulated: isOkxSimulated,
+                                    symbol: cleanSymbol,
+                                    side,
+                                    action: 'OPEN',
+                                    amountUsdt: retryAmount,
+                                    leverage: retryLev
+                                })
+                            });
+                            const retryData = await retryRes.json();
+                            response = retryRes;
+                            resData = retryData;
+                            appliedOkxLev = retryLev;
+                            appliedOkxAmount = retryAmount;
+                            if (retryRes.ok && retryData?.success) {
+                                break;
+                            }
+                            const nextErrMsg = String(retryData?.error || retryData?.message || '');
+                            if (!/59109|51115|51000.*lever|max.*lev|最大杠杆|超过.*杠杆|leverage.*exceed|仓位档位|tier/i.test(nextErrMsg)) {
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 if (response.ok && resData.success) {
                     clearCloseMasksOnOpen();
                     recentlyOpenedPositionsRef.current.set(openLockKey, Date.now());
-                    const finalLev = resData.leverage || selectedLeverage || 20;
+                    const finalLev = resData.leverage || appliedOkxLev || 20;
                     const tradeTime = Date.now();
                     const orderId = resData.orderId ? String(resData.orderId) : `okx_open_${tradeTime}`;
                     const positionEntryId = `okx_${cleanSymbol}_${side}_${orderId}`;
@@ -3753,7 +3869,7 @@ const AppContent: React.FC = () => {
                         const regPrice = priceRegistry.getPrice(cleanSymbol) || 0;
                         const fallbackRefPrice = price > 0 ? price : (priceBufferRef.current[cleanSymbol] || realPrices[cleanSymbol] || regPrice || (cleanExtraProps?.entryPrice && cleanExtraProps.entryPrice > 0 ? cleanExtraProps.entryPrice : 0));
                         const finalPrice = (resData.price && parseFloat(resData.price) > 0) ? parseFloat(resData.price) : (fallbackRefPrice > 0 ? fallbackRefPrice : regPrice);
-                        const finalQty = resData.qty || (amount / (finalPrice || 1));
+                        const finalQty = resData.qty || (appliedOkxAmount / (finalPrice || 1));
 
                         const openReasonText = (cleanExtraProps as any)?.reason || (cleanExtraProps as any)?.triggerReason || '侦察兵/策略欧易开仓成交';
                         const openSignalDetails = (cleanExtraProps as any)?.signalDetails || (openReasonText ? { reason: openReasonText } : undefined);
@@ -3801,7 +3917,7 @@ const AppContent: React.FC = () => {
                             mainPositionId: cleanExtraProps?.mainPositionId,
                             strategyId: cleanExtraProps?.strategyId,
                             reopenCount: cleanExtraProps?.reopenCount || 0,
-                            ...cleanExtraProps,
+                            ...stampedExtraProps,
                             exchange: 'OKX'
                         };
 
@@ -3812,7 +3928,7 @@ const AppContent: React.FC = () => {
                             signalCandle,
                             entryEmas,
                             leverage: finalLev,
-                            ...cleanExtraProps,
+                            ...stampedExtraProps,
                             exchange: 'OKX'
                         });
 
@@ -3894,7 +4010,7 @@ const AppContent: React.FC = () => {
                     signalCandle,
                     entryEmas,
                     leverage: selectedLeverage,
-                    ...cleanExtraProps,
+                    ...stampedExtraProps,
                     exchange: 'BINANCE'
                 });
                 simulatorRef.current.addLog("INFO", `⚡ [实盘开仓触发] ${signalTag}|【市价开仓】|【原主仓位】| 币种: ${formatCoin(cleanSymbol)} | 方向: ${side === 'LONG' ? '买入做多 (LONG)' : '卖出做空 (SHORT)'} | 杠杆: ${selectedLeverage}x | 委托金额: ${amount} USDT | 策略来源: ${stratName}`);
@@ -3992,7 +4108,7 @@ const AppContent: React.FC = () => {
                             mainPositionId: cleanExtraProps?.mainPositionId,
                             strategyId: cleanExtraProps?.strategyId,
                             reopenCount: cleanExtraProps?.reopenCount || 0,
-                            ...cleanExtraProps,
+                            ...stampedExtraProps,
                             exchange: 'BINANCE'
                         };
 
@@ -4028,7 +4144,7 @@ const AppContent: React.FC = () => {
                             signalCandle,
                             entryEmas,
                             leverage: finalLev,
-                            ...cleanExtraProps,
+                            ...stampedExtraProps,
                             exchange: 'BINANCE'
                         });
 
@@ -4119,7 +4235,7 @@ const AppContent: React.FC = () => {
         } else {
             clearCloseMasksOnOpen();
             if (simulatorRef.current) {
-                simulatorRef.current.openPosition(cleanSymbol, side, amount, price, signalTf, signalCandle, entryEmas, { ...cleanExtraProps, exchange: resolvedExchange });
+                simulatorRef.current.openPosition(cleanSymbol, side, amount, price, signalTf, signalCandle, entryEmas, { ...stampedExtraProps, exchange: resolvedExchange });
                 const updatedPositions = [...simulatorRef.current.getPositions()];
                 setPositions(updatedPositions);
                 const isRealMode = settingsRef.current.system.realTrading;
@@ -5880,6 +5996,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
     const handleOpenPositionForCopyRef = useRef(handleOpenPosition);
     handleOpenPositionForCopyRef.current = handleOpenPosition;
     const exchangeSymbolFiltersRef = useRef<Map<string, { stepSize: number; minQty: number; minNotional: number }>>(new Map());
+    const scoutSymbolMaxLevCacheRef = useRef<Map<string, { maxLeverage: number; timestamp: number }>>(new Map());
 
     // 🛰️ 注册「侦察兵跟单映射 (Copy-Signal Bridge)」主账号适配器（生命周期仅注册一次）
     useEffect(() => {
@@ -5998,6 +6115,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             isMainAccountHedgeMode: async () => {
                 return true;
             },
+            isMainAccountLive: () => Boolean(settingsRef.current.system.realTrading),
             formatOrderQty: (symbol: string, rawQty: number, price: number) => {
                 if (!Number.isFinite(rawQty) || rawQty <= 0 || !Number.isFinite(price) || price <= 0) return 0;
                 const cleanSym = normalizeSymbol(symbol);
@@ -6021,25 +6139,101 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 const rounded = Math.floor(rawQty * factor) / factor;
                 return rounded * price >= 5 ? rounded : 0;
             },
-            executeMainOpenOrder: async ({ symbol, side, qty, targetNotionalUsdt, targetExchange }) => {
+            executeMainOpenOrder: async ({ symbol, side, qty, targetNotionalUsdt, targetExchange, signalChannel, scoutId }) => {
                 const cleanSym = normalizeSymbol(symbol);
+                const resolvedSignalChannel: 'SIMULATION' | 'LIVE' =
+                    signalChannel === 'SIMULATION' ? 'SIMULATION' : 'LIVE';
+                if (!isMainScoutSignalSourceAllowed(resolvedSignalChannel)) {
+                    const blockedMsg =
+                        resolvedSignalChannel === 'SIMULATION'
+                            ? '主账号信号源已锁定为「仅侦察兵实盘跟单数据」，已拦截侦察兵模拟通道开仓信号'
+                            : '主账号信号源已锁定为「仅侦察兵模拟数据」，已拦截侦察兵实盘通道开仓信号';
+                    simulatorRef.current?.addLog('INFO', `🛡️ [信号源互斥拦截] ${cleanSym} | ${blockedMsg}`);
+                    throw new Error(blockedMsg);
+                }
+                const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = settingsRef.current.system.realTrading ? 'LIVE' : 'SIMULATION';
+                if (!isMainTargetScoutAllowed(mainModeForScoutFilter, scoutId)) {
+                    const blockedMsg = `主账号${mainModeForScoutFilter === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，已拦截该侦察兵开仓信号`;
+                    simulatorRef.current?.addLog('INFO', `🛡️ [指定侦察兵过滤拦截] ${cleanSym} | ${blockedMsg}`);
+                    throw new Error(blockedMsg);
+                }
                 const refPrice =
                     priceRegistry.getPrice(cleanSym) ||
                     priceBufferRef.current[cleanSym] ||
                     (qty > 0 && typeof targetNotionalUsdt === 'number' && targetNotionalUsdt > 0
                         ? targetNotionalUsdt / qty
                         : 0);
-                const amountUsdt =
-                    typeof targetNotionalUsdt === 'number' && targetNotionalUsdt > 0
-                        ? targetNotionalUsdt
-                        : qty * (refPrice || 1);
                 const posSide = side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
                 const resolvedExchange: 'BINANCE' | 'OKX' = targetExchange || settingsRef.current.system.activeExchange || 'BINANCE';
                 const isReal = settingsRef.current.system.realTrading;
                 const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
 
+                // 🛡️ 读取 ③ 区「主账号实盘开仓总控」的单币单笔开仓数量（保证金口径）+ 默认 20x 杠杆，并严格受安全缓冲金与单币种总仓位上限双重约束
+                const mainCtrl = loadMainAccountControl();
+                const levCacheKey = `${resolvedExchange}:${cleanSym}`;
+                const cachedLevEntry = scoutSymbolMaxLevCacheRef.current.get(levCacheKey);
+                const cachedMaxLev =
+                    cachedLevEntry &&
+                    cachedLevEntry.maxLeverage > 0 &&
+                    Date.now() - cachedLevEntry.timestamp < 12 * 3600 * 1000
+                        ? cachedLevEntry.maxLeverage
+                        : undefined;
+                const curAccForSizing = accountForCopyRef.current;
+                const totalMarginUsdt = curAccForSizing.marginBalance || curAccForSizing.totalBalance || 10000;
+                const baseLevForMargin = cachedMaxLev ?? (mainCtrl.defaultLeverage || MAIN_ACCOUNT_DEFAULT_LEVERAGE);
+                const activeSlotsForMargin = copySignalStore.getState().slots.filter((s) => s.status === 'ACTIVE');
+                const usedCopyMarginUsdt = activeSlotsForMargin.reduce((sum, s) => {
+                    const mark = priceRegistry.getPrice(normalizeSymbol(s.symbol)) || s.entryPrice || 0;
+                    return sum + (s.exactQty * mark) / Math.max(1, baseLevForMargin);
+                }, 0);
+                const activeMainPositions = simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current;
+                const existingSymbolNotionalUsdt = activeMainPositions
+                    .filter(
+                        (p) =>
+                            normalizeSymbol(p.symbol) === cleanSym &&
+                            !p.isBeingClosed &&
+                            (p.amount || 0) > 0 &&
+                            (p.exchange || 'BINANCE') === resolvedExchange
+                    )
+                    .reduce((sum, p) => {
+                        const mark = priceRegistry.getPrice(cleanSym) || p.markPrice || p.entryPrice || refPrice || 0;
+                        return sum + Number(p.amount || 0) * mark;
+                    }, 0);
+
+                const sizing = computeMainAccountSingleOrderSizing({
+                    control: mainCtrl,
+                    totalMarginUsdt,
+                    usedMarginUsdt: usedCopyMarginUsdt,
+                    existingSymbolNotionalUsdt,
+                    leverageOverride: cachedMaxLev,
+                });
+                if (!sizing.allowed) {
+                    const msg = sizing.reason || '主账号单笔开仓资金闸门拦截';
+                    simulatorRef.current?.addLog('WARNING', `🛡️ [主账号开仓总控拦截] ${cleanSym} | ${msg}`);
+                    throw new Error(msg);
+                }
+                const amountUsdt = sizing.finalNotionalUsdt;
+                const effectiveLeverage = sizing.targetLeverage;
+                if (sizing.clampedByBuffer || sizing.clampedBySymbolCap || cachedMaxLev) {
+                    simulatorRef.current?.addLog(
+                        'INFO',
+                        `⚙️ [主账号开仓换算] ${cleanSym} (${resolvedExchange}) | 模式: ${sizing.sizingMode === 'MARGIN_PERCENT' ? `${mainCtrl.singleOrderMarginPct ?? 5}%` : `${mainCtrl.singleOrderFixedUsdt ?? 20}U`} | 杠杆: ${effectiveLeverage}x${cachedMaxLev ? ' (已按交易所上限适配)' : ''} | 最终名义额: ${amountUsdt.toFixed(2)}U${sizing.clampedByBuffer ? ' [受缓冲金限额]' : ''}${sizing.clampedBySymbolCap ? ' [受单币上限约束]' : ''}`
+                    );
+                }
+
                 // 🔒 对齐主界面实盘总开关安全校验：既非实盘、又非欧易官方模拟盘时，仅走本地模拟器开仓
                 if (!isReal && !(resolvedExchange === 'OKX' && isOkxSimulated)) {
+                    const activePositionsForScoutMutex = simulatorRef.current ? simulatorRef.current.getPositions() : positionsRef.current;
+                    const scoutMutex = checkChannelMutexBeforeOpen(
+                        'SCOUT',
+                        collectActivePositionChannelsForSymbol(cleanSym, activePositionsForScoutMutex)
+                    );
+                    if (!scoutMutex.allowed) {
+                        if (shouldEmitChannelMutexLog(`scout_sim_mutex_${cleanSym}`)) {
+                            simulatorRef.current?.addLog('WARNING', `🛡️ [通道互斥拦截] ${cleanSym} (SCOUT) | ${scoutMutex.message}`);
+                        }
+                        throw new Error(scoutMutex.message);
+                    }
                     simulatorRef.current?.openPosition(
                         cleanSym,
                         posSide,
@@ -6050,10 +6244,12 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         undefined,
                         {
                             exchange: resolvedExchange,
+                            leverage: effectiveLeverage,
                             strategyId: '侦察兵映射跟单',
                             triggerReason: '侦察兵信号同步开仓',
                             isHedged: false,
-                            isUnshackled: false
+                            isUnshackled: false,
+                            sourceChannel: 'SCOUT'
                         }
                     );
                     const simQty = refPrice > 0 ? amountUsdt / refPrice : qty;
@@ -6063,15 +6259,33 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 const opened = await handleOpenPositionForCopyRef.current(cleanSym, posSide, amountUsdt, refPrice, '5m', undefined, undefined, {
                     targetExchange: resolvedExchange,
                     exchange: resolvedExchange,
+                    leverage: effectiveLeverage,
+                    autoAdaptLeverage: true,
                     isManual: false,
                     strategyName: '侦察兵映射跟单',
                     reason: '侦察兵信号同步开仓',
                     allowExisting: true,
                     isHedged: false,
-                    isUnshackled: false
+                    isUnshackled: false,
+                    sourceChannel: 'SCOUT'
                 } as any);
                 if (!opened) {
                     throw new Error(`${resolvedExchange} 主账号开仓被拦截或下单失败，已取消创建虚拟槽位`);
+                }
+
+                const openedPos = simulatorRef.current?.getPositions().find(
+                    (p) =>
+                        normalizeSymbol(p.symbol) === cleanSym &&
+                        p.side === posSide &&
+                        !p.isBeingClosed &&
+                        (p.exchange || 'BINANCE') === resolvedExchange
+                );
+                const appliedLev = Number(openedPos?.leverage || 0);
+                if (appliedLev > 0 && appliedLev < (mainCtrl.defaultLeverage || MAIN_ACCOUNT_DEFAULT_LEVERAGE)) {
+                    scoutSymbolMaxLevCacheRef.current.set(levCacheKey, {
+                        maxLeverage: appliedLev,
+                        timestamp: Date.now(),
+                    });
                 }
 
                 const recentLog = simulatorRef.current?.tradeLogs?.find(
@@ -6088,8 +6302,24 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
 
                 return { filledQty: actualFilledQty, avgPrice: fillPrice, targetExchange: resolvedExchange };
             },
-            executeMainCloseOrder: async ({ symbol, side, qty, targetExchange }) => {
+            executeMainCloseOrder: async ({ symbol, side, qty, targetExchange, signalChannel, scoutId }) => {
                 const cleanSym = normalizeSymbol(symbol);
+                const resolvedSignalChannel: 'SIMULATION' | 'LIVE' =
+                    signalChannel === 'SIMULATION' ? 'SIMULATION' : 'LIVE';
+                if (!isMainScoutSignalSourceAllowed(resolvedSignalChannel)) {
+                    const blockedMsg =
+                        resolvedSignalChannel === 'SIMULATION'
+                            ? '主账号信号源已锁定为「仅侦察兵实盘跟单数据」，已拦截侦察兵模拟通道平仓信号'
+                            : '主账号信号源已锁定为「仅侦察兵模拟数据」，已拦截侦察兵实盘通道平仓信号';
+                    simulatorRef.current?.addLog('INFO', `🛡️ [信号源互斥拦截] ${cleanSym} | ${blockedMsg}`);
+                    return false;
+                }
+                const mainModeForScoutFilter: 'SIMULATION' | 'LIVE' = settingsRef.current.system.realTrading ? 'LIVE' : 'SIMULATION';
+                if (!isMainTargetScoutAllowed(mainModeForScoutFilter, scoutId)) {
+                    const blockedMsg = `主账号${mainModeForScoutFilter === 'LIVE' ? '实盘' : '模拟'}已限定仅跟随勾选的单带单侦察兵，已拦截该侦察兵平仓信号`;
+                    simulatorRef.current?.addLog('INFO', `🛡️ [指定侦察兵过滤拦截] ${cleanSym} | ${blockedMsg}`);
+                    return false;
+                }
                 const posSide = side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
                 const resolvedExchange: 'BINANCE' | 'OKX' = targetExchange || settingsRef.current.system.activeExchange || 'BINANCE';
                 const isReal = settingsRef.current.system.realTrading;
@@ -6197,7 +6427,8 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                                 exchange: resolvedExchange,
                                 triggerReason: `侦察兵防爆接管: ${slot.scoutName}`,
                                 isHedged: false,
-                                isUnshackled: false
+                                isUnshackled: false,
+                                sourceChannel: 'SCOUT'
                             }
                         );
                     }
@@ -6244,62 +6475,125 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 }
             }
         });
+        let bgMonitorInFlight = false;
+        let bgMonitorLastAt = 0;
+        let bgMonitorLastSseAt = 0;
+        let bgMonitorCooldownUntil = 0;
+        let bgMonitorConsecutive429 = 0;
+        let bgMonitorConsecutiveFail = 0;
+        let bootSyncTimer: number | null = null;
+        let bootSyncCooldownUntil = 0;
+
         const fetchAndIngestBackendMonitorState = () => {
+            if (scoutBridgeUnmounted) return;
             const curScouts = copySignalStore.getState().scouts;
             if (!curScouts.some((s) => s.enabled)) return;
+            const now = Date.now();
+            if (bgMonitorInFlight || now < bgMonitorCooldownUntil || now - bgMonitorLastAt < 5000) {
+                return;
+            }
+            if (bgMonitorLastSseAt > 0 && now - bgMonitorLastSseAt < 12000) {
+                return;
+            }
+            bgMonitorInFlight = true;
+            bgMonitorLastAt = now;
             void resilientFetch('/api/scout/monitor/state', {
-                timeoutMs: 8000,
-                retries: 1,
+                timeoutMs: 15000,
+                retries: 0,
                 skipHealthProbeOnFail: true,
             })
-                .then((r) => (r.ok ? r.json().catch(() => null) : null))
+                .then((r) => {
+                    if (r.status === 429) {
+                        bgMonitorConsecutive429 += 1;
+                        const retryAfter = parseRetryAfterMs(r, 60000) ?? 0;
+                        const expWait = Math.min(60000, 10000 * Math.pow(2, Math.max(0, bgMonitorConsecutive429 - 1)));
+                        bgMonitorCooldownUntil = Date.now() + Math.max(expWait, retryAfter);
+                        return null;
+                    }
+                    if (r.ok) {
+                        bgMonitorConsecutive429 = 0;
+                        bgMonitorConsecutiveFail = 0;
+                        bgMonitorCooldownUntil = 0;
+                        return r.json().catch(() => null);
+                    }
+                    bgMonitorConsecutiveFail += 1;
+                    bgMonitorCooldownUntil =
+                        Date.now() + Math.min(30000, 5000 * Math.pow(2, Math.max(0, bgMonitorConsecutiveFail - 1)));
+                    return null;
+                })
                 .then((monJson) => {
                     if (!scoutBridgeUnmounted && monJson?.success) {
                         dualExchangeWsClient.ingestBackendSnapshot(monJson);
                     }
                 })
-                .catch(() => {});
+                .catch(() => {
+                    bgMonitorConsecutiveFail += 1;
+                    bgMonitorCooldownUntil =
+                        Date.now() + Math.min(30000, 5000 * Math.pow(2, Math.max(0, bgMonitorConsecutiveFail - 1)));
+                })
+                .finally(() => {
+                    bgMonitorInFlight = false;
+                });
         };
         const unsubScoutSse = scoutSseClient.subscribe((msg) => {
             if (msg.kind === 'monitor' && msg.data && Array.isArray(msg.data.tasks)) {
+                bgMonitorLastSseAt = Date.now();
+                bgMonitorConsecutiveFail = 0;
+                bgMonitorCooldownUntil = 0;
                 dualExchangeWsClient.ingestBackendSnapshot(msg.data);
                 return;
             }
             if (msg.kind !== 'monitor' && msg.kind !== 'live') return;
-            if (sseRefreshTimer !== null) return;
+            if (sseRefreshTimer !== null || Date.now() < bgMonitorCooldownUntil) return;
             sseRefreshTimer = window.setTimeout(() => {
                 sseRefreshTimer = null;
                 fetchAndIngestBackendMonitorState();
-            }, 120);
+            }, 800);
         });
         const bgMonitorIngestTimer = window.setInterval(() => {
             fetchAndIngestBackendMonitorState();
-        }, 3500);
+        }, 10000);
 
-        // 启动时若本地已有开启中的侦察兵，自动同步到服务端采集器，防止刷新/重启后未打开弹窗导致漏抓信号
-        try {
-            if (bootState.scouts.some((s) => s.enabled)) {
+        // 启动时错峰延迟同步开启中的侦察兵至服务端采集器，避免更新/重启首帧请求风暴触发 HTTP 429
+        const runBootScoutSync = () => {
+            if (scoutBridgeUnmounted || Date.now() < bootSyncCooldownUntil) return;
+            try {
+                const latestState = copySignalStore.getState();
+                if (!latestState.scouts.some((s) => s.enabled)) return;
                 const extras = loadProExtrasMap();
                 const latestMainCtrl = loadMainAccountControl();
                 const syncBundle = buildScoutMonitorSyncBundle(
-                    bootState.scouts,
+                    latestState.scouts,
                     extras,
-                    bootState.globalConfig.symbolBlacklist || [],
-                    bootState.globalConfig.runMode,
+                    latestState.globalConfig.symbolBlacklist || [],
+                    latestState.globalConfig.runMode,
                     latestMainCtrl
                 );
                 void resilientFetch('/api/scout/monitor/sync', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        runMode: bootState.globalConfig.runMode,
-                        globalBlacklist: bootState.globalConfig.symbolBlacklist || [],
+                        runMode: latestState.globalConfig.runMode,
+                        globalBlacklist: latestState.globalConfig.symbolBlacklist || [],
                         mainControl: syncBundle.mainControlWithMeta,
                         scouts: syncBundle.taskPayloads,
                     }),
-                    timeoutMs: 12000,
-                    retries: 2,
+                    timeoutMs: 18000,
+                    retries: 0,
+                    skipHealthProbeOnFail: true,
                 }).then((r) => {
+                    if (r.status === 429) {
+                        const retryAfter = parseRetryAfterMs(r, 60000) ?? 15000;
+                        bootSyncCooldownUntil = Date.now() + retryAfter;
+                        console.warn(`[BootScoutSync] 触发 HTTP 429 限流，已自动退避 ${Math.ceil(retryAfter / 1000)}s`);
+                        if (!scoutBridgeUnmounted) {
+                            bootSyncTimer = window.setTimeout(() => {
+                                bootSyncTimer = null;
+                                runBootScoutSync();
+                            }, retryAfter + 200);
+                        }
+                        return null;
+                    }
                     if (!r.ok) {
                         console.warn(`[BootScoutSync] 服务端侦察兵同步返回异常 HTTP ${r.status}`);
                     }
@@ -6311,9 +6605,15 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                 }).catch((err) => {
                     console.warn('[BootScoutSync] 启动自动同步侦察兵任务失败:', err);
                 });
+            } catch (err) {
+                console.warn('[BootScoutSync] 构建启动侦察兵同步参数异常:', err);
             }
-        } catch (err) {
-            console.warn('[BootScoutSync] 构建启动侦察兵同步参数异常:', err);
+        };
+        if (bootState.scouts.some((s) => s.enabled)) {
+            bootSyncTimer = window.setTimeout(() => {
+                bootSyncTimer = null;
+                runBootScoutSync();
+            }, 1800);
         }
 
         return () => {
@@ -6321,6 +6621,10 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             if (sseRefreshTimer !== null) {
                 window.clearTimeout(sseRefreshTimer);
                 sseRefreshTimer = null;
+            }
+            if (bootSyncTimer !== null) {
+                window.clearTimeout(bootSyncTimer);
+                bootSyncTimer = null;
             }
             unsubScoutSse();
             unsubScoutWsSync();
@@ -7584,6 +7888,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     onToggleSim={() => setIsSimulating(!isSimulating)}
                     isSimulating={isSimulating}
                     previewData={[]}
+                    activePositions={combinedPositions}
+                    activeTradeLogs={tradeLogs}
+                    realPrices={realPrices}
                     systemStats={{ balance: account.totalBalance, positionCount: positions.length, tradeCount: tradeLogs.length, logCount: logs.length }}
                     onOpenManual={() => setShowUserManual(true)}
                     onRestoreSettings={(s) => setSettings(prev => deepMerge(prev, s))}

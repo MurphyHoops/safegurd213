@@ -297,6 +297,10 @@ class ScoutLiveBridge {
         src.reverseSignalPolicy === 'REJECT_OPPOSITE' ? 'REJECT_OPPOSITE' : 'ALLOW_HEDGE',
       initialPositionPolicy:
         src.initialPositionPolicy === 'MARKET_CATCHUP' ? 'MARKET_CATCHUP' : 'IGNORE_OLD',
+      oldPositionBetterPriceOnly:
+        src.oldPositionBetterPriceOnly !== undefined
+          ? Boolean(src.oldPositionBetterPriceOnly)
+          : Boolean(this.mainControl.oldPositionBetterPriceOnly),
       addPositionPolicy:
         src.addPositionPolicy === 'SYNC_ADD' ? 'SYNC_ADD' : 'FIRST_ENTRY_ONLY',
       signalTimeoutSeconds:

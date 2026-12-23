@@ -55,6 +55,7 @@ export interface ScoutPanoramaPositionItem {
   marginMode?: 'CROSS' | 'ISOLATED';
 
   openTime?: number;
+  openTimeSource?: LeadOpenTimeSource;
   updateTime: number;
   entryPrice: number;
   livePrice: number;
@@ -103,7 +104,14 @@ export interface ScoutPanoramaTargetStatus {
   pushChannelLabel: string;
   wsConnected: boolean;
   lastPushAt?: number;
-  stateKind: 'HAS_POSITIONS' | 'EMPTY' | 'HIDDEN_PUBLIC' | 'RATE_LIMITED' | 'ERROR' | 'INITIALIZING';
+  stateKind:
+    | 'HAS_POSITIONS'
+    | 'EMPTY'
+    | 'HIDDEN_PUBLIC'
+    | 'COPY_WALLET_RESTRICTED'
+    | 'RATE_LIMITED'
+    | 'ERROR'
+    | 'INITIALIZING';
   stateText: string;
   positionsCount: number;
   cooldownRemainingSec?: number;
@@ -179,6 +187,151 @@ export function formatPanoramaDateTime(ts?: number | null): string {
   }
 }
 
+export type LeadOpenTimeSource = 'LEAD_OPEN' | 'SCOUT_FALLBACK' | 'UNKNOWN';
+
+export interface ResolvedLeadOpenTimeInfo {
+  timestamp: number | null;
+  source: LeadOpenTimeSource;
+  /** 紧凑前缀标签：开仓 / 侦察 / 未知 */
+  label: string;
+  /** 紧凑时间文本：MM-DD HH:mm:ss（同日侦察时间可简化为 HH:mm:ss） */
+  timeText: string;
+  /** 完整展示文本，如 "开仓 12-18 14:22:05" 或 "侦察 14:22:05" */
+  displayText: string;
+  /** 悬停说明 */
+  title: string;
+}
+
+const scoutFallbackFirstSeenCache = new Map<string, number>();
+
+function resolveStableFirstSeenTs(cacheKey: string | undefined, candidateTs: number): number {
+  if (!cacheKey) return candidateTs;
+  const prev = scoutFallbackFirstSeenCache.get(cacheKey);
+  if (prev && prev > 0) {
+    const next = Math.min(prev, candidateTs);
+    if (next !== prev) scoutFallbackFirstSeenCache.set(cacheKey, next);
+    return next;
+  }
+  scoutFallbackFirstSeenCache.set(cacheKey, candidateTs);
+  return candidateTs;
+}
+
+function isSameLocalDay(tsA: number, tsB: number): boolean {
+  const a = new Date(tsA);
+  const b = new Date(tsB);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
+ * 统一解析带单员持仓的开仓时间与来源标签：
+ * - 优先使用带单员原始/推导开仓时间戳 -> 标签 `开仓 MM-DD HH:mm:ss`
+ * - 若接口/快照无原始开仓时间（或仅为同步 updateTime），使用侦察兵首次发现/还原时间兜底 -> 标签 `侦察 HH:mm:ss`（跨日显示 `MM-DD HH:mm:ss`）
+ * - 绝不伪造精确开仓时间
+ */
+export function resolveLeadPositionOpenTime(params: {
+  openTime?: number | null;
+  updateTime?: number | null;
+  fallbackTime?: number | null;
+  forceFallbackSource?: boolean;
+  /** 可选缓存键，用于固定“侦察兵首次发现”兜底时间，避免随每次轮询刷新跳动 */
+  cacheKey?: string;
+  nowTs?: number;
+}): ResolvedLeadOpenTimeInfo {
+  const now = params.nowTs ?? Date.now();
+  const rawOpen = Number(params.openTime || 0);
+  const rawUpdate = Number(params.updateTime || 0);
+  const rawFallback = Number(params.fallbackTime || 0);
+
+  const hasValidOpen = Number.isFinite(rawOpen) && rawOpen > 0;
+  const openMatchesUpdateFallback =
+    hasValidOpen &&
+    Number.isFinite(rawUpdate) &&
+    rawUpdate > 0 &&
+    Math.abs(rawOpen - rawUpdate) <= 0;
+
+  if (hasValidOpen && !params.forceFallbackSource && !openMatchesUpdateFallback) {
+    const timeText = formatPanoramaDateTime(rawOpen);
+    return {
+      timestamp: rawOpen,
+      source: 'LEAD_OPEN',
+      label: '开仓',
+      timeText,
+      displayText: `开仓 ${timeText}`,
+      title: `带单员原始/推导开仓时间：${new Date(rawOpen).toLocaleString('zh-CN', { hour12: false })}`,
+    };
+  }
+
+  const candidateFallback =
+    (Number.isFinite(rawFallback) && rawFallback > 0 ? rawFallback : 0) ||
+    (hasValidOpen ? rawOpen : 0) ||
+    (Number.isFinite(rawUpdate) && rawUpdate > 0 ? rawUpdate : 0);
+
+  if (candidateFallback > 0) {
+    const stableTs = resolveStableFirstSeenTs(params.cacheKey, candidateFallback);
+    const timeText = isSameLocalDay(stableTs, now)
+      ? formatPanoramaTime(stableTs)
+      : formatPanoramaDateTime(stableTs);
+    return {
+      timestamp: stableTs,
+      source: 'SCOUT_FALLBACK',
+      label: '侦察',
+      timeText,
+      displayText: `侦察 ${timeText}`,
+      title: `接口未提供原始开仓时间，当前为侦察兵首次发现/同步时间：${new Date(stableTs).toLocaleString('zh-CN', { hour12: false })}`,
+    };
+  }
+
+  return {
+    timestamp: null,
+    source: 'UNKNOWN',
+    label: '未知',
+    timeText: '--',
+    displayText: '--',
+    title: '暂无带单员开仓时间或侦察发现时间',
+  };
+}
+
+export function formatLeadOpenTimeCompact(
+  openTime?: number | null,
+  source?: LeadOpenTimeSource,
+  nowTs = Date.now()
+): { label: string; timeText: string; displayText: string; title: string; source: LeadOpenTimeSource } {
+  if (!openTime || !Number.isFinite(openTime) || openTime <= 0) {
+    return {
+      label: '未知',
+      timeText: '--',
+      displayText: '--',
+      title: '暂无带单员开仓时间或侦察发现时间',
+      source: 'UNKNOWN',
+    };
+  }
+  const effectiveSource: LeadOpenTimeSource = source === 'LEAD_OPEN' ? 'LEAD_OPEN' : 'SCOUT_FALLBACK';
+  if (effectiveSource === 'LEAD_OPEN') {
+    const timeText = formatPanoramaDateTime(openTime);
+    return {
+      label: '开仓',
+      timeText,
+      displayText: `开仓 ${timeText}`,
+      title: `带单员原始/推导开仓时间：${new Date(openTime).toLocaleString('zh-CN', { hour12: false })}`,
+      source: 'LEAD_OPEN',
+    };
+  }
+  const timeText = isSameLocalDay(openTime, nowTs)
+    ? formatPanoramaTime(openTime)
+    : formatPanoramaDateTime(openTime);
+  return {
+    label: '侦察',
+    timeText,
+    displayText: `侦察 ${timeText}`,
+    title: `接口未提供原始开仓时间，当前为侦察兵首次发现/同步时间：${new Date(openTime).toLocaleString('zh-CN', { hour12: false })}`,
+    source: 'SCOUT_FALLBACK',
+  };
+}
+
 function resolveLiveSymbolPrice(
   symbol: string,
   fallbackMarkPrice: number,
@@ -227,7 +380,7 @@ function computeUnrealizedPnlUsdt(
 
 function findMatchingLiveSlot(
   liveBridgeState: LiveBridgeStateData | null | undefined,
-  storeSlots: VirtualPositionSlot[],
+  liveStoreSlots: VirtualPositionSlot[],
   parentScoutId: string,
   symbol: string,
   positionSide: 'LONG' | 'SHORT',
@@ -249,8 +402,9 @@ function findMatchingLiveSlot(
     return true;
   });
 
-  const matchedStore = storeSlots.find((s) => {
-    if (s.status !== 'ACTIVE') return false;
+  // 严格仅匹配 LIVE 实盘槽位，严禁模拟槽位串入实盘状态
+  const matchedStore = liveStoreSlots.find((s) => {
+    if (s.status !== 'ACTIVE' || s.runMode !== 'LIVE') return false;
     const sParent = parseScoutTargetKey(s.scoutId).parentScoutId;
     if (sParent !== parentScoutId) return false;
     if (s.symbol !== symbol || s.positionSide !== positionSide) return false;
@@ -291,13 +445,54 @@ function findMatchingLiveSlot(
     return {
       status: matchedStore.manualOpen ? '已手动开仓 · 默认随带单平仓' : '已同步主账号',
       tone: 'synced',
-      detail: `主账号槽位 ${matchedStore.lotId || matchedStore.slotId}`,
+      detail: `主账号实盘槽位 ${matchedStore.lotId || matchedStore.slotId}`,
       lotId: matchedStore.lotId || matchedStore.slotId,
       manualOpenedSlot: matchedStore.manualOpen ? matchedStore : undefined,
     };
   }
 
   return null;
+}
+
+function findMatchingSimSlot(
+  simStoreSlots: VirtualPositionSlot[],
+  parentScoutId: string,
+  symbol: string,
+  positionSide: 'LONG' | 'SHORT',
+  traderId?: string
+): {
+  status: string;
+  tone: PanoramaCooperationTone;
+  detail?: string;
+  lotId?: string;
+  manualOpenedSlot?: VirtualPositionSlot;
+} | null {
+  const matchedStore = simStoreSlots.find((s) => {
+    if (s.status !== 'ACTIVE' || (s.runMode ?? 'SIMULATION') !== 'SIMULATION') return false;
+    const sParent = parseScoutTargetKey(s.scoutId).parentScoutId;
+    if (sParent !== parentScoutId) return false;
+    if (s.symbol !== symbol || s.positionSide !== positionSide) return false;
+    if (traderId && s.traderId && s.traderId !== traderId) return false;
+    return true;
+  });
+
+  if (!matchedStore) return null;
+  if (matchedStore.controlOwner === 'RESCUE_TAKEOVER') {
+    return {
+      status: `模拟防爆仓接管${matchedStore.rescueAddCount > 0 ? ` (补仓${matchedStore.rescueAddCount}次)` : ''}`,
+      tone: 'rescue',
+      detail: `模拟槽位 ${matchedStore.lotId || matchedStore.slotId} 演练护航中`,
+      lotId: matchedStore.lotId || matchedStore.slotId,
+      manualOpenedSlot: matchedStore.manualOpen ? matchedStore : undefined,
+    };
+  }
+  return {
+    status: matchedStore.manualOpen ? '已手动开仓(模拟) · 随带单平仓' : '已同步模拟槽位',
+    tone: 'sim',
+    detail: `模拟槽位 ${matchedStore.lotId || matchedStore.slotId}`,
+    lotId: matchedStore.lotId || matchedStore.slotId,
+    manualOpenedSlot: matchedStore.manualOpen ? matchedStore : undefined,
+  };
 }
 
 function resolveCooperationStatus(params: {
@@ -308,7 +503,8 @@ function resolveCooperationStatus(params: {
   traderId?: string;
   task?: MonitorTaskStatusData;
   liveBridgeState?: LiveBridgeStateData | null;
-  storeSlots: VirtualPositionSlot[];
+  liveStoreSlots: VirtualPositionSlot[];
+  simStoreSlots: VirtualPositionSlot[];
   simEngineReport?: SimEngineReportData | null;
   isHistorical?: boolean;
   ignoreHistoricalEffective?: boolean;
@@ -327,22 +523,37 @@ function resolveCooperationStatus(params: {
     traderId,
     task,
     liveBridgeState,
-    storeSlots,
+    liveStoreSlots,
+    simStoreSlots,
     simEngineReport,
     isHistorical,
     ignoreHistoricalEffective,
   } = params;
 
-  const liveMatch = findMatchingLiveSlot(
-    liveBridgeState,
-    storeSlots,
-    parentScoutId,
-    symbol,
-    positionSide,
-    traderId
-  );
-  if (liveMatch) {
-    return liveMatch;
+  // 严格按 runMode 隔离：实盘仅查实盘桥接与 LIVE 槽位，模拟仅查 SIMULATION 槽位与沙盒报告
+  if (runMode === 'LIVE') {
+    const liveMatch = findMatchingLiveSlot(
+      liveBridgeState,
+      liveStoreSlots,
+      parentScoutId,
+      symbol,
+      positionSide,
+      traderId
+    );
+    if (liveMatch) {
+      return liveMatch;
+    }
+  } else {
+    const simSlotMatch = findMatchingSimSlot(
+      simStoreSlots,
+      parentScoutId,
+      symbol,
+      positionSide,
+      traderId
+    );
+    if (simSlotMatch) {
+      return simSlotMatch;
+    }
   }
 
   if (isHistorical) {
@@ -350,13 +561,19 @@ function resolveCooperationStatus(params: {
       return {
         status: '老数据 · 默认不自动跟（可手动开仓）',
         tone: 'pending',
-        detail: '侦察兵接入前已存在的存量仓位，默认不触发主账号自动开仓；如需跟单可点击「手动开仓」',
+        detail:
+          runMode === 'LIVE'
+            ? '侦察兵接入前已存在的存量仓位，默认不触发主账号实盘自动开仓；如需跟单可点击「手动开仓」'
+            : '侦察兵接入前已存在的存量仓位，默认不触发模拟自动开仓；如需演练可点击「手动开仓」',
       };
     }
     return {
       status: '老数据 · 已开启自动补跟',
       tone: 'pending',
-      detail: '已开启「老数据也自动跟」，若通过滑点与仓位门禁将同步主账号开仓',
+      detail:
+        runMode === 'LIVE'
+          ? '已开启「老数据也自动跟」，若通过滑点与仓位门禁将同步主账号实盘开仓'
+          : '已开启「老数据也自动跟」，若通过滑点与仓位门禁将同步模拟跟单池',
     };
   }
 
@@ -541,6 +758,14 @@ export function buildScoutRealtimePanoramaSnapshot(
     }
   }
 
+  // 严格拆分为互不相交的「模拟槽位池」与「实盘槽位池」，防止跨池串扰
+  const simStoreSlots = storeSlots.filter(
+    (s) => s.status === 'ACTIVE' && (s.runMode ?? 'SIMULATION') === 'SIMULATION'
+  );
+  const liveStoreSlots = storeSlots.filter(
+    (s) => s.status === 'ACTIVE' && s.runMode === 'LIVE'
+  );
+
   const workingScouts = scouts.filter((s) => s.enabled);
   const upperItems: ScoutPanoramaPositionItem[] = [];
   const upperTargetStatuses: ScoutPanoramaTargetStatus[] = [];
@@ -670,11 +895,11 @@ export function buildScoutRealtimePanoramaSnapshot(
         channelDiag?.lastReconcileAt ||
         task?.lastSuccessAt;
 
-      // 判定上下框归属：
-      // - 上框：所有处于模拟沙盒或公域免 API 直连的目标（展示带单员公开持仓/模拟数据）
-      // - 下框：所有启用小号只读 API（HIDDEN_API）或实盘模式（LIVE）的 WS 实时直推目标
-      const belongsUpper = runMode === 'SIMULATION' || connMode === 'PUBLIC_DIRECT';
-      const belongsLower = connMode === 'HIDDEN_API' || runMode === 'LIVE';
+      // 🔒 严格互斥分流（严禁同一侦察兵持仓同时进入上框模拟池与下框实盘池）：
+      // - 上框 (UPPER_SIM_PUBLIC)：仅归属模拟跟单模式 (runMode === 'SIMULATION')
+      // - 下框 (LOWER_LIVE_WS)：仅归属实盘跟单模式 (runMode === 'LIVE')
+      const belongsUpper = runMode === 'SIMULATION';
+      const belongsLower = runMode === 'LIVE';
 
       const isTaskPaused = task?.status === 'PAUSED';
       const wsRows = isTaskPaused
@@ -750,14 +975,15 @@ export function buildScoutRealtimePanoramaSnapshot(
                 detail: '带单员已隐藏具体币种，暂不自动/手动开仓，仅实时同步方向/杠杆/保证金/盈亏',
               }
             : resolveCooperationStatus({
-                runMode,
+                runMode: 'SIMULATION',
                 parentScoutId: scout.id,
                 symbol: raw.symbol,
                 positionSide: raw.positionSide,
                 traderId: target.traderId,
                 task,
-                liveBridgeState,
-                storeSlots,
+                liveBridgeState: null,
+                liveStoreSlots: [],
+                simStoreSlots,
                 simEngineReport,
                 isHistorical: itemIsHistorical,
                 ignoreHistoricalEffective,
@@ -794,7 +1020,18 @@ export function buildScoutRealtimePanoramaSnapshot(
             positionSide: raw.positionSide,
             leverage: raw.leverage,
             marginMode: raw.marginMode,
-            openTime: raw.openTime ?? simMirror?.openedAt,
+            ...(() => {
+              const resolvedOpen = resolveLeadPositionOpenTime({
+                openTime: raw.openTime,
+                updateTime: raw.updateTime,
+                fallbackTime: simMirror?.openedAt ?? raw.updateTime,
+                cacheKey: `UP::${taskId}::${k}`,
+              });
+              return {
+                ...(resolvedOpen.timestamp ? { openTime: resolvedOpen.timestamp } : {}),
+                openTimeSource: resolvedOpen.source,
+              };
+            })(),
             updateTime: raw.updateTime,
             entryPrice: raw.entryPrice,
             livePrice,
@@ -878,6 +1115,7 @@ export function buildScoutRealtimePanoramaSnapshot(
             positionSide: sp.positionSide,
             leverage: extra?.leverage,
             openTime: sp.openedAt,
+            openTimeSource: 'SCOUT_FALLBACK',
             updateTime: simRep?.lastUpdatedAt || sp.openedAt,
             entryPrice: sp.avgEntryPrice,
             livePrice,
@@ -1022,7 +1260,14 @@ export function buildScoutRealtimePanoramaSnapshot(
               marginUsdt: existing.marginUsdt ?? tp.marginUsdt,
               notionalUsdt: existing.notionalUsdt ?? tp.notionalUsdt,
               liquidationPrice: existing.liquidationPrice ?? tp.liquidationPrice,
-              openTime: existing.openTime ?? tp.openTime ?? existing.updateTime,
+              openTime: (() => {
+                const exHasReal = Boolean(existing.openTime && existing.openTime > 0 && existing.openTime !== existing.updateTime);
+                const tpHasReal = Boolean(tp.openTime && tp.openTime > 0 && tp.openTime !== tp.updateTime);
+                if (exHasReal && tpHasReal) return Math.min(existing.openTime!, tp.openTime!);
+                if (tpHasReal) return tp.openTime;
+                if (exHasReal) return existing.openTime;
+                return undefined;
+              })(),
               isHistorical: tp.isHistorical ?? existing.isHistorical,
               isPrivacyMasked: tp.isPrivacyMasked !== undefined ? tp.isPrivacyMasked : existing.isPrivacyMasked,
               plaintextRestoredFrom: tp.plaintextRestoredFrom ?? existing.plaintextRestoredFrom,
@@ -1075,15 +1320,16 @@ export function buildScoutRealtimePanoramaSnapshot(
                 detail: '带单员已隐藏具体币种，暂不自动/手动开仓，仅实时同步方向/杠杆/保证金/盈亏',
               }
             : resolveCooperationStatus({
-                runMode,
+                runMode: 'LIVE',
                 parentScoutId: scout.id,
                 symbol: wp.symbol,
                 positionSide: wp.positionSide,
                 traderId: target.traderId,
                 task,
                 liveBridgeState,
-                storeSlots,
-                simEngineReport,
+                liveStoreSlots,
+                simStoreSlots: [],
+                simEngineReport: null,
                 isHistorical: itemIsHistorical,
                 ignoreHistoricalEffective,
               });
@@ -1150,7 +1396,18 @@ export function buildScoutRealtimePanoramaSnapshot(
             positionSide: wp.positionSide,
             leverage: wp.leverage,
             marginMode: wp.marginMode,
-            openTime: wp.openTime ?? wp.updateTime,
+            ...(() => {
+              const resolvedOpen = resolveLeadPositionOpenTime({
+                openTime: wp.openTime,
+                updateTime: wp.updateTime,
+                fallbackTime: wp.updateTime,
+                cacheKey: `LOW::${taskId}::${wp.symbol}_${wp.positionSide}`,
+              });
+              return {
+                ...(resolvedOpen.timestamp ? { openTime: resolvedOpen.timestamp } : {}),
+                openTimeSource: resolvedOpen.source,
+              };
+            })(),
             updateTime: wp.updateTime,
             entryPrice: wp.entryPrice,
             livePrice,
@@ -1184,6 +1441,19 @@ export function buildScoutRealtimePanoramaSnapshot(
 
         lowerItems.push(...builtLowerForTarget);
 
+        const copyWalletUsdt =
+          exchange === 'BINANCE' &&
+          typeof task?.binanceCopyWalletUsdt === 'number' &&
+          task.binanceCopyWalletUsdt > 0
+            ? task.binanceCopyWalletUsdt
+            : null;
+        const isCopyWalletApiRestricted = Boolean(
+          exchange === 'BINANCE' &&
+            connMode === 'HIDDEN_API' &&
+            builtLowerForTarget.length === 0 &&
+            (isBinanceCopyWalletFallback || copyWalletUsdt !== null)
+        );
+
         let stateKind: ScoutPanoramaTargetStatus['stateKind'] = 'EMPTY';
         let stateText =
           task?.okx59263FallbackActive
@@ -1203,6 +1473,11 @@ export function buildScoutRealtimePanoramaSnapshot(
             task?.channelErrorDetail ||
             channelDiag?.errorDetail ||
             '只读 API 鉴权或网络异常，请核对密钥与 IP 白名单';
+        } else if (isCopyWalletApiRestricted) {
+          stateKind = 'COPY_WALLET_RESTRICTED';
+          stateText =
+            task?.channelErrorDetail ||
+            `普通合约 (fapi) 持仓为 0；跟单子钱包 (${copyWalletUsdt !== null ? `${copyWalletUsdt.toFixed(2)} USDT` : '已入金'}) 持仓受币安只读 Open API 限制不可直读`;
         } else if (task?.channelErrorDetail) {
           stateKind = 'EMPTY';
           stateText = task.channelErrorDetail;
@@ -1273,7 +1548,8 @@ export function buildScoutRealtimePanoramaSnapshot(
         qty,
         fallbackSlotUpl
       );
-      const matchedStoreForSlot = storeSlots.find(
+      // 仅匹配 LIVE 实盘槽位池，严禁模拟槽位混入实盘主账号槽位
+      const matchedStoreForSlot = liveStoreSlots.find(
         (st) => st.slotId === slot.slotId || (st.lotId && slot.lotId && st.lotId === slot.lotId)
       );
       const rescueAdds = matchedStoreForSlot?.rescueAddCount ?? 0;
@@ -1301,7 +1577,18 @@ export function buildScoutRealtimePanoramaSnapshot(
         positionSide: slot.positionSide,
         leverage: mainWsMatch?.leverage,
         marginMode: mainWsMatch?.marginMode,
-        openTime: mainWsMatch?.openTime ?? slot.openedAt,
+        ...(() => {
+          const resolvedOpen = resolveLeadPositionOpenTime({
+            openTime: mainWsMatch?.openTime,
+            updateTime: mainWsMatch?.updateTime,
+            fallbackTime: slot.openedAt,
+            cacheKey: `MAIN_SLOT::${slot.slotId}`,
+          });
+          return {
+            ...(resolvedOpen.timestamp ? { openTime: resolvedOpen.timestamp } : {}),
+            openTimeSource: resolvedOpen.source,
+          };
+        })(),
         updateTime: mainWsMatch?.updateTime || liveBridgeState.updatedAt,
         entryPrice: entry,
         livePrice,
@@ -1385,7 +1672,18 @@ export function buildScoutRealtimePanoramaSnapshot(
       positionSide: mPos.positionSide,
       leverage: mPos.leverage,
       marginMode: mPos.marginMode,
-      openTime: mPos.openTime ?? mPos.updateTime,
+      ...(() => {
+        const resolvedOpen = resolveLeadPositionOpenTime({
+          openTime: mPos.openTime,
+          updateTime: mPos.updateTime,
+          fallbackTime: mPos.updateTime,
+          cacheKey: `MAIN_WS::${mk}`,
+        });
+        return {
+          ...(resolvedOpen.timestamp ? { openTime: resolvedOpen.timestamp } : {}),
+          openTimeSource: resolvedOpen.source,
+        };
+      })(),
       updateTime: mPos.updateTime,
       entryPrice: mPos.entryPrice,
       livePrice,

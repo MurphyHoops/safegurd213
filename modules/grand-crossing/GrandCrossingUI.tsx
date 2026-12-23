@@ -6,6 +6,10 @@ import List2_GrandCrossing from './components/List2_GrandCrossing';
 import { normalizeSymbol } from '../../services/symbolUtils';
 import { applyStrictRegimePreset, detectList1RegimeMode } from '../../services/rules/list2_strict_rules';
 import { validateList2GroupedResultAlignment } from '../../services/rules/list2_signal_validation';
+import {
+    applyPatternGridWaitWindowToList2Result,
+    DEFAULT_PATTERN_GRID_WAIT_BARS,
+} from '../../services/rules/patternGridWaitWindow';
 
 interface Props {
     networkStatus?: 'healthy' | 'delayed' | 'disconnected';
@@ -48,6 +52,7 @@ const DEFAULT_CONFIG: List2Config = {
     enableSignalDeviationFilter: false,
     maxSignalDeviationPercent: 50,
     strictFiltering: true,
+    patternGridWaitBars: DEFAULT_PATTERN_GRID_WAIT_BARS,
     strictVolWindow: 3,
     strictMinQuoteVolume: 100000,
     autoScaleTurnoverByTimeframe: true,
@@ -85,7 +90,7 @@ export const GrandCrossingModule: React.FC<Props> = ({
     
     // 🔒 [DATA INTEGRITY]: 列表2直接无缝承接列表1（市场初筛）推送的全部候选币种进行全周期多维穿透扫描
     const { 
-        config, setConfig, list2, status, scanText, countdowns, tfCounts, activeScanTfs, scanningSymbols, lastScanTime, diagnostics, totalScanCount, removeItem, clearItems, removeSignal, diagnoseSingleSymbol
+        config, setConfig, list2, status, scanText, countdowns, tfCounts, activeScanTfs, scanningSymbols, lastScanTime, diagnostics, totalScanCount, scanStats, removeItem, clearItems, removeSignal, diagnoseSingleSymbol
     } = useGrandCrossing(candidates || [], initialConfig || DEFAULT_CONFIG, directMode, onLog, strategyId, scanConfig);
 
     const onRemoveSignalReadyRef = React.useRef(onRemoveSignalReady);
@@ -180,13 +185,17 @@ export const GrandCrossingModule: React.FC<Props> = ({
             .filter(item => item && item.symbol)
             .map(item => {
                 if (!item.groupedResults || item.groupedResults.length === 0) return null;
-                const unexpiredGrouped = item.groupedResults.filter(r => {
-                    const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
-                    const tfM = getTfM(r.tf || '15m');
-                    const rtLag = (sigT > 0 && tfM > 0) ? (now - sigT) / (tfM * 60 * 1000) : (r.lag || 0);
-                    const effLag = Math.max(r.lag || 0, rtLag);
-                    return effLag < retention;
-                });
+                const unexpiredGrouped = item.groupedResults
+                    .filter(r => {
+                        const sigT = r.crossingTimes && r.crossingTimes.length > 0 ? Math.max(...r.crossingTimes) : (r.signalTime ?? 0);
+                        const tfM = getTfM(r.tf || '15m');
+                        const rtLag = (sigT > 0 && tfM > 0) ? (now - sigT) / (tfM * 60 * 1000) : (r.lag || 0);
+                        const effLag = Math.max(r.lag || 0, rtLag);
+                        return effLag < retention;
+                    })
+                    .map(r => applyPatternGridWaitWindowToList2Result(r, config, now))
+                    .filter(ev => ev.keepInList2)
+                    .map(ev => ev.result);
                 if (unexpiredGrouped.length === 0) return null;
                 return {
                     ...item,
@@ -194,7 +203,7 @@ export const GrandCrossingModule: React.FC<Props> = ({
                 };
             })
             .filter(Boolean) as ScannerItem[];
-    }, [list2, config?.newModeRetention]);
+    }, [list2, config?.newModeRetention, config?.patternGridWaitBars, config?.strictFiltering]);
 
     // --- SYNC OUTPUT (All non-pending signals pass to List 3, EXCLUDING open position symbols) ---
     const lastListSigRef = React.useRef<string>('');
@@ -242,7 +251,7 @@ export const GrandCrossingModule: React.FC<Props> = ({
         // 🔒 [STRUCTURAL SIGNATURE]: 仅在结构性标的、周期、方向或待定状态发生实质变更时向下游派发，彻底隔离毫秒级行情报价波动导致的循环重渲染
         const sig = outputList.map(item => {
             const sigs = (item.groupedResults || [])
-                .map(r => `${r.tf}_${r.direction}_${r.isPendingGray ? 1 : 0}_${r.signalTime ?? 0}`)
+                .map(r => `${r.tf}_${r.direction}_${r.isPendingGray ? 1 : 0}_${r.signalTime ?? 0}_${r.crossType || ''}_${(r.triggerSources || []).join('+')}`)
                 .join(';');
             return `${item.symbol}:${item.direction}:${sigs}`;
         }).join('|');
@@ -346,6 +355,7 @@ export const GrandCrossingModule: React.FC<Props> = ({
             scanningSymbols={scanningSymbols}
             diagnostics={diagnostics}
             totalScanCount={totalScanCount}
+            scanStats={scanStats}
             onRemoveItem={removeItem}
             onClearItems={clearItems}
             activePositions={activePositions}

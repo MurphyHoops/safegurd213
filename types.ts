@@ -133,6 +133,7 @@ export interface Position {
     lastDcaExtremePrice?: number; // 🔒 上次补仓生效时的历史极点 (用于二次/多次补仓核验 D < B 突破规则)
     dcaRecords?: DcaRecord[]; // 📜 智能补仓历史记录与信号详情
     exchange?: 'BINANCE' | 'OKX'; // 🌐 持仓所属目标交易所（用于多交易所路由防爆仓）
+    sourceChannel?: 'SCOUT' | 'MANUAL' | 'SCANNER_TERMINAL'; // 🔒 开仓来源通道（用于侦察兵与主账号同币种双向互斥拦截）
 }
 
 export interface DcaRecord {
@@ -429,6 +430,8 @@ export interface StopLossSettings {
     callbackTargetProfit: number;
     callbackRate: number;
     callbackStopLoss: number;
+    staircaseAntiLiqEnabled?: boolean; // 3. 阶梯防爆换仓循环开关（与 1/2/4 互斥）
+    staircaseMaxRounds?: number; // 3. 阶梯防爆换仓循环最大轮次（默认 2）
     amputationEnabled: boolean;
     amputationTriggerProfit: number;
     amputationRatio: number;

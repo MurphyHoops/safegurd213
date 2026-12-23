@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { AppSettings, SimulationSettings, StopLossSettings } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { AppSettings, Position, PositionSide, SimulationSettings, StopLossSettings, TradeLog } from '../types';
 import { Target, Shield, AlertTriangle, RefreshCw, Settings, BookOpen, History } from 'lucide-react';
 import { audioService } from '../services/audioService';
 
@@ -16,6 +16,7 @@ import { Terminal, Radar } from 'lucide-react';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ScoutUnifiedHub } from './ScoutUnifiedHub';
 import { priceRegistry } from '../services/priceRegistry';
+import { detectDirectionFromPositions } from '../services/staircaseHedge/strategyEngine';
 
 import ModuleHeader from './Settings/ModuleHeader';
 import { GlobalProcessGuard } from './Settings/GlobalProcessGuard';
@@ -41,9 +42,12 @@ interface Props {
     onOpenSaviorLab: (tab: 'DNA' | 'BACKTEST') => void;
     onUpdateBinanceRealBalance?: (balance: number, realPositions?: any[]) => void;
     onUpdateOkxRealBalance?: (equity: number, available: number, realPositions?: any[]) => void;
+    activePositions?: Position[];
+    activeTradeLogs?: TradeLog[];
+    realPrices?: Record<string, number>;
 }
 
-const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onFactoryReset, onOpenScanner, onToggleSim, isSimulating, onOpenManual, onRestoreSettings, onOpenSaviorLab, onUpdateBinanceRealBalance, onUpdateOkxRealBalance }) => {
+const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onFactoryReset, onOpenScanner, onToggleSim, isSimulating, onOpenManual, onRestoreSettings, onOpenSaviorLab, onUpdateBinanceRealBalance, onUpdateOkxRealBalance, activePositions, activeTradeLogs, realPrices }) => {
     
     const [expandedModule, setExpandedModule] = useState<number | null>(6); // Default to User Guide
     const [showStrategy43Info, setShowStrategy43Info] = useState(false);
@@ -130,7 +134,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         handleChange(section, subsection, { ...currentSub, [key]: value });
     };
     
-    // Helper: Toggle Exclusive Feature for Rescue Module
+    // Helper: Toggle Exclusive Feature for Rescue Module (1 / 2 / 3 / 4 mutually exclusive)
     const toggleModule3Feature = (feature: keyof StopLossSettings) => {
         const current = settings.stopLoss;
         const willEnable = !current[feature];
@@ -138,18 +142,64 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         if (willEnable) {
             if (feature === 'hedgeProfitClear') {
                 handleChange('stopLoss', 'callbackProfitClear', false);
+                handleChange('stopLoss', 'staircaseAntiLiqEnabled', false);
                 handleChange('stopLoss', 'amputationEnabled', false);
             } else if (feature === 'callbackProfitClear') {
                 handleChange('stopLoss', 'hedgeProfitClear', false);
+                handleChange('stopLoss', 'staircaseAntiLiqEnabled', false);
+                handleChange('stopLoss', 'amputationEnabled', false);
+            } else if (feature === 'staircaseAntiLiqEnabled') {
+                handleChange('stopLoss', 'hedgeProfitClear', false);
+                handleChange('stopLoss', 'callbackProfitClear', false);
                 handleChange('stopLoss', 'amputationEnabled', false);
             } else if (feature === 'amputationEnabled') {
                 handleChange('stopLoss', 'hedgeProfitClear', false);
                 handleChange('stopLoss', 'callbackProfitClear', false);
+                handleChange('stopLoss', 'staircaseAntiLiqEnabled', false);
             }
         }
         
         handleChange('stopLoss', feature as string, willEnable);
     };
+
+    const staircaseSlotSummary = useMemo(() => {
+        const valid = (activePositions || []).filter(
+            (p) => p && Number(p.amount) > 0 && !p.isBeingClosed
+        );
+        const primary = valid.some((p) => !p.isHedge)
+            ? valid.filter((p) => !p.isHedge)
+            : valid;
+        const longPos = primary.filter((p) => p.side === PositionSide.LONG);
+        const shortPos = primary.filter((p) => p.side === PositionSide.SHORT);
+
+        const calcPosU = (p: Position): number => {
+            const u =
+                Number(p.cost_usdt) > 0
+                    ? Number(p.cost_usdt)
+                    : Number(p.initialAmountUsdt) > 0
+                      ? Number(p.initialAmountUsdt)
+                      : Number(p.margin) > 0
+                        ? Number(p.margin)
+                        : Number(p.amount) * Number(p.entryPrice || p.markPrice || 0);
+            return Number.isFinite(u) && u > 0 ? u : 0;
+        };
+
+        const longAmountU = longPos.reduce((sum, p) => sum + calcPosU(p), 0);
+        const shortAmountU = shortPos.reduce((sum, p) => sum + calcPosU(p), 0);
+        const rawTotalU = longAmountU + shortAmountU;
+        const detectedDirection = detectDirectionFromPositions({
+            longCoins: longPos.map((p) => p.symbol),
+            shortCoins: shortPos.map((p) => p.symbol),
+            longAmountU,
+            shortAmountU,
+        });
+
+        return {
+            hasLiveSlotTotal: rawTotalU > 0,
+            slotTotalAmountU: rawTotalU > 0 ? Math.round(rawTotalU * 100) / 100 : 100,
+            detectedDirection,
+        };
+    }, [activePositions]);
 
     // --- GUARD FUNCTIONS ---
     const toggleWakeLock = async () => {
@@ -311,6 +361,9 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                     onChange={(k, v) => handleChange('stopLoss', k, v)} 
                     toggleFeature={toggleModule3Feature}
                     onShowStrategyInfo={() => setShowStrategy43Info(true)}
+                    slotTotalAmountU={staircaseSlotSummary.slotTotalAmountU}
+                    hasLiveSlotTotal={staircaseSlotSummary.hasLiveSlotTotal}
+                    detectedDirection={staircaseSlotSummary.detectedDirection}
                 />
             )}
 
@@ -403,6 +456,9 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                     getMarkPrice={(symbol) => priceRegistry.getPrice(symbol)}
                     systemSettings={settings.system}
                     onUpdateSystemSetting={(key, value) => handleChange('system', key, value)}
+                    activePositions={activePositions}
+                    activeTradeLogs={activeTradeLogs}
+                    realPrices={realPrices}
                 />
             </ErrorBoundary>
         </div>

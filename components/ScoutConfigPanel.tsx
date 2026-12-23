@@ -48,6 +48,7 @@ import {
   getEffectiveSameSymbolMode,
   getEffectiveScoutCooperationMode,
   normalizeFollowTargets,
+  PrivateFollowVerifyStatus,
   resolveLockedMultiTraderScout,
   resolveScoutDisplayById,
   SameSymbolMultiTraderMode,
@@ -225,6 +226,7 @@ export interface MonitorTaskStatusData {
   inviteCode?: string;
   privateDetectReason?: string;
   privateRestricted?: boolean;
+  privateAppFollowUnverified?: boolean;
   status: 'IDLE' | 'CONNECTING' | 'RUNNING' | 'FUSED_DISCONNECTED' | 'PAUSED' | 'ERROR';
   lastSuccessAt?: number;
   lastError?: string;
@@ -244,6 +246,9 @@ export interface MonitorTaskStatusData {
   lastReconcileAt?: number;
   channelErrorDetail?: string;
   binanceCopyWalletOnly?: boolean;
+  binanceCopyWalletUsdt?: number | null;
+  binanceCopyWalletError?: string;
+  binanceSapiStatusNote?: string;
   subAccountAvailableUsdt?: number | null;
   subAccountTotalUsdt?: number | null;
   subAccountFundingUsdt?: number | null;
@@ -386,6 +391,9 @@ export interface ScoutProExtraConfig {
     isPrivate?: boolean;
     inviteCode?: string;
     privateDetectReason?: string;
+    privateVerifyStatus?: PrivateFollowVerifyStatus;
+    privateVerifyMessage?: string;
+    privateVerifiedAt?: number;
   };
   // 版块 2：模拟试运行参数
   virtualCapitalUsdt: number;
@@ -640,17 +648,33 @@ export function buildScoutTaskPayloadHelper(
     globalOpenParams.initialPositionPolicy ?? resolvedMainCtrl.initialPositionPolicy;
   const ignoreHistoricalEffective = effectiveInitialPolicy !== 'MARKET_CATCHUP';
 
+  const boundDisplay = getBoundLeadTraderDisplay(s, ex);
   return {
     scoutId: s.id,
     scoutName: s.name,
     enabled: s.enabled,
-    runMode: ex.runMode || fallbackRunMode || 'SIMULATION',
+    runMode: ex.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION',
     exchange: uiEx,
     connectionMode: connMode,
     leadPortfolioId:
-      s.leadPortfolioId || s.leadTraderId || ex.leadTraderId || ex.boundTrader?.traderId || '',
+      boundDisplay.leadTraderId ||
+      s.leadPortfolioId ||
+      s.leadTraderId ||
+      ex.leadTraderId ||
+      ex.boundTrader?.traderId ||
+      '',
     boundTraderNickname:
-      ex.boundTrader?.nickname || ex.leadTraderName || s.leadTraderName || s.leadInfo?.nickname || undefined,
+      boundDisplay.leadTraderName ||
+      ex.boundTrader?.nickname ||
+      ex.leadTraderName ||
+      s.leadTraderName ||
+      s.leadInfo?.nickname ||
+      undefined,
+    ...(ex.boundTrader?.isPrivate !== undefined ? { isPrivate: ex.boundTrader.isPrivate } : {}),
+    ...(ex.boundTrader?.inviteCode ? { inviteCode: ex.boundTrader.inviteCode } : {}),
+    ...(ex.boundTrader?.privateDetectReason
+      ? { privateDetectReason: ex.boundTrader.privateDetectReason }
+      : {}),
     apiKey: s.apiKey,
     apiSecret: s.apiSecret,
     passphrase: s.passphrase,
@@ -803,6 +827,9 @@ export function buildScoutMonitorSyncBundle(
   return {
     mainControlWithMeta: {
       ...resolvedMainCtrl,
+      oldPositionBetterPriceOnly: Boolean(
+        globalOpenParams.oldPositionBetterPriceOnly ?? resolvedMainCtrl.oldPositionBetterPriceOnly
+      ),
       scoutCooperationMode: effectiveCoopMode,
       lockedMultiScoutId: lockedInfo.lockedScoutId,
       lockedMultiScoutLabel,
@@ -869,20 +896,48 @@ export function resolveHiddenApiChannelDisplay(
     isPrivate: task?.isPrivate,
     inviteCode: task?.inviteCode,
     errorMessage: task?.lastError,
+    probeNotice: task?.channelErrorDetail,
     channelErrorDetail: task?.channelErrorDetail,
     privateDetectReason: task?.privateDetectReason,
   });
+  const copyWalletU =
+    task?.exchange === 'BINANCE' &&
+    typeof task?.binanceCopyWalletUsdt === 'number' &&
+    task.binanceCopyWalletUsdt > 0
+      ? task.binanceCopyWalletUsdt
+      : null;
+  const copyWalletErr =
+    task?.exchange === 'BINANCE' ? String(task?.binanceCopyWalletError || '').trim() : '';
 
-  if (task?.privateRestricted || (privateEval.isRestrictedNotice && task?.channelMode !== 'WS_PUSH')) {
+  if (
+    task?.privateRestricted ||
+    task?.privateAppFollowUnverified ||
+    (privateEval.isRestrictedNotice && task?.channelMode !== 'WS_PUSH')
+  ) {
     const syncTime = fmtTime(task?.lastReconcileAt || task?.lastSuccessAt);
+    const hasFundedCopyWallet = copyWalletU !== null;
+    const isWalletErrOnly = Boolean(!hasFundedCopyWallet && copyWalletErr);
     return {
-      tone: 'PRIVATE',
-      badgeText: privateEval.hasInviteCode
-        ? '🔒 私域带单（已填邀请码）'
-        : '🔑 需邀请码（私域限制）',
-      shortLabel: privateEval.hasInviteCode ? '🔒 私域已填码' : '🔑 需邀请码',
+      tone: hasFundedCopyWallet || isWalletErrOnly ? 'FALLBACK' : 'PRIVATE',
+      badgeText: hasFundedCopyWallet
+        ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U · 持仓只读受限`
+        : isWalletErrOnly
+          ? '🟡 跟单钱包读取受限 · 请核对App'
+          : privateEval.hasInviteCode
+            ? '🔒 私域带单（已填邀请码 · 待App受邀同步）'
+            : '🔑 需邀请码（私域限制）',
+      shortLabel: hasFundedCopyWallet
+        ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U·受限`
+        : isWalletErrOnly
+          ? '🟡 钱包读取受限'
+          : privateEval.hasInviteCode
+            ? '🔒 私域待App同步'
+            : '🔑 需邀请码',
       timestampText: syncTime ? `最近同步 ${syncTime}` : '私域权限提示（非网络故障）',
-      errorDetail: errorDetail || privateEval.reason || '检测到私域带单特征，请确认邀请码与受邀状态',
+      errorDetail:
+        errorDetail ||
+        privateEval.reason ||
+        '检测到私域带单特征：程序仅保存本地监听目标，交易所官方 API 不支持自动代输邀请码跟单，请确保小号已在交易所 App/Web 受邀加入',
       availableUsdt,
       totalUsdt,
       fundingUsdt,
@@ -923,42 +978,65 @@ export function resolveHiddenApiChannelDisplay(
     const broadcastTime = fmtTime(broadcastTs);
     const hbTime = fmtTime(hbTs);
     const is59263 = Boolean(task?.okx59263FallbackActive);
-    const isCopyWalletOnly = Boolean(task?.exchange === 'BINANCE' && task?.binanceCopyWalletOnly);
+    const isCopyWalletOnly = Boolean(
+      task?.exchange === 'BINANCE' && (task?.binanceCopyWalletOnly || copyWalletU !== null)
+    );
+    const isCopyWalletApiRestricted = Boolean(
+      isCopyWalletOnly && copyWalletU !== null && (task?.activeTrackedCount ?? 0) === 0
+    );
+    const isCopyWalletBalanceBlocked = Boolean(
+      task?.exchange === 'BINANCE' &&
+        !isCopyWalletOnly &&
+        Boolean(copyWalletErr) &&
+        (task?.activeTrackedCount ?? 0) === 0
+    );
     const isFallbackCooldown = Boolean(task?.exchange === 'BINANCE' && task?.fallbackRateLimited);
     const fallbackCdSec = task?.fallbackCooldownRemainingMs
       ? Math.max(1, Math.ceil(task.fallbackCooldownRemainingMs / 1000))
       : 0;
     return {
-      tone: isCopyWalletOnly ? 'FALLBACK' : 'WS',
+      tone: isCopyWalletOnly || isCopyWalletBalanceBlocked ? 'FALLBACK' : 'WS',
       badgeText: isCopyWalletOnly
         ? isFallbackCooldown
           ? `🟡 带单兜底冷却${fallbackCdSec > 0 ? `(${fallbackCdSec}s)` : ''} · 小号WS在线`
-          : '🟡 跟单子钱包补充对账'
-        : is59263
-          ? '🟢 私有WS实时广播中 · 59263明文融合'
-          : privateEval.isPrivate
-            ? `🟢 私有WS实时广播中 · ${privateEval.shortBadgeText}`
-            : '🟢 私有WS实时广播中',
+          : isCopyWalletApiRestricted
+            ? `💼 跟单子钱包 ${copyWalletU!.toFixed(2)}U · 持仓只读受限`
+            : '🟡 跟单子钱包补充对账'
+        : isCopyWalletBalanceBlocked
+          ? '🟡 跟单钱包读取受限 · fapi WS在线'
+          : is59263
+            ? '🟢 私有WS实时广播中 · 59263明文融合'
+            : privateEval.isPrivate
+              ? `🟢 私有WS实时广播中 · ${privateEval.shortBadgeText}`
+              : '🟢 私有WS实时广播中',
       shortLabel: isCopyWalletOnly
         ? isFallbackCooldown
           ? '🟡 兜底冷却·WS在线'
-          : '🟡 跟单子钱包对账'
-        : is59263
-          ? '🟢 私有WS·59263'
-          : '🟢 私有WS广播中',
+          : isCopyWalletApiRestricted
+            ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U·受限`
+            : '🟡 跟单子钱包对账'
+        : isCopyWalletBalanceBlocked
+          ? '🟡 钱包读取受限·WS在线'
+          : is59263
+            ? '🟢 私有WS·59263'
+            : '🟢 私有WS广播中',
       timestampText: isCopyWalletOnly
-        ? broadcastTime
-          ? `fapi WS在线 · 最新广播 ${broadcastTime}`
-          : hbTime
-            ? `fapi WS在线 · 最新心跳 ${hbTime}`
-            : isFallbackCooldown
-              ? 'fapi WS在线 · 带单兜底冷却中（小号开平仓不受影响）'
-              : 'fapi WS在线 · 跟单子钱包补充对账中'
-        : broadcastTime
-          ? `最新广播 ${broadcastTime}`
-          : hbTime
-            ? `最新心跳 ${hbTime}`
-            : '实时毫秒广播在线',
+        ? isCopyWalletApiRestricted
+          ? 'fapi WS在线 · 普通合约0仓（跟单子钱包持仓受币安只读API限制不可直读）'
+          : broadcastTime
+            ? `fapi WS在线 · 最新广播 ${broadcastTime}`
+            : hbTime
+              ? `fapi WS在线 · 最新心跳 ${hbTime}`
+              : isFallbackCooldown
+                ? 'fapi WS在线 · 带单兜底冷却中（小号开平仓不受影响）'
+                : 'fapi WS在线 · 跟单子钱包补充对账中'
+        : isCopyWalletBalanceBlocked
+          ? `fapi WS在线 · 普通合约0仓（跟单子钱包余额查询受限：${copyWalletErr.slice(0, 40)}）`
+          : broadcastTime
+            ? `最新广播 ${broadcastTime}`
+            : hbTime
+              ? `最新心跳 ${hbTime}`
+              : '实时毫秒广播在线',
       errorDetail,
       availableUsdt,
       totalUsdt,
@@ -1644,10 +1722,18 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
         winRate: trader.winRate,
         maxDrawdown: trader.maxDrawdown,
         scoutScore: trader.scoutScore,
+        ...(trader.isPrivate ? { isPrivate: true } : {}),
+        ...(trader.inviteCode?.trim() ? { inviteCode: trader.inviteCode.trim() } : {}),
+        ...(trader.privateDetectReason ? { privateDetectReason: trader.privateDetectReason } : {}),
       },
     });
 
-    if (trader.isPositionPublic) {
+    if (trader.isPrivate) {
+      showToast(
+        'warn',
+        `已挂载私域带单【${trader.nickname}】，但交易所 App 不会自动跟上：请点击「输入邀请码」记录邀请码并在 ${trader.exchange === 'OKX' ? '欧易' : '币安'} App/Web 用该小号受邀加入`
+      );
+    } else if (trader.isPositionPublic) {
       showToast(
         'success',
         `已为「${formatScoutDisplayLabel(activeScout)}」绑定公开持仓带单员【${trader.nickname}】，已自动切换为免 API 直连模式`
@@ -1708,7 +1794,7 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
 
   // 版块 2：单路侦察兵 模拟 vs 实盘 一键毕业转实盘校验
   const activeRunMode: 'SIMULATION' | 'LIVE' =
-    activeExtra.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+    activeExtra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
 
   const handleRunModeSwitch = async (mode: 'SIMULATION' | 'LIVE') => {
     if (!activeScout) return;
@@ -2120,12 +2206,12 @@ export const ScoutConfigPanel: React.FC<ScoutConfigPanelProps> = ({ isOpen, onCl
                   </span>
                   <span
                     className={`text-[10px] px-1.5 py-0.2 rounded font-bold ${
-                      (extra?.runMode || storeState.globalConfig.runMode) === 'LIVE'
+                      extra?.runMode === 'LIVE'
                         ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
                         : 'bg-cyan-500/15 text-cyan-300'
                     }`}
                   >
-                    {(extra?.runMode || storeState.globalConfig.runMode) === 'LIVE' ? '实盘' : '模拟'}
+                    {extra?.runMode === 'LIVE' ? '实盘' : '模拟'}
                   </span>
                   <span
                     className={`text-[10px] px-1.5 py-0.2 rounded ${
@@ -2586,6 +2672,9 @@ export function ScoutConfigWorkbenchBody({
                             : activeScout.accountBalance || null,
                         lastError: activeMonitorTask.lastError,
                         channelErrorDetail: activeMonitorTask.channelErrorDetail,
+                        binanceCopyWalletOnly: activeMonitorTask.binanceCopyWalletOnly,
+                        binanceCopyWalletUsdt: activeMonitorTask.binanceCopyWalletUsdt,
+                        binanceSapiStatusNote: activeMonitorTask.binanceSapiStatusNote,
                         positions: Array.isArray(activeMonitorTask.detectedPositions)
                           ? activeMonitorTask.detectedPositions
                           : [],

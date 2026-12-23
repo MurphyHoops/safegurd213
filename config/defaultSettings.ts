@@ -104,6 +104,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
         callbackTargetProfit: 10,
         callbackRate: 2,
         callbackStopLoss: 2,
+        staircaseAntiLiqEnabled: false,
+        staircaseMaxRounds: 2,
         amputationEnabled: false,
         amputationTriggerProfit: 2,
         amputationRatio: 50,

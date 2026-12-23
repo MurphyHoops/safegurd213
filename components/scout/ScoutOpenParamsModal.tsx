@@ -28,6 +28,10 @@ import {
   ScoutOpenSizingMode,
 } from './scoutOpenParamsStorage';
 import { ScoutTermTooltip } from './ScoutTermTooltip';
+import {
+  LeadTraderProfileLink,
+  resolveScoutBoundTraderProfileUrl,
+} from './LeadTraderProfileLink';
 
 export interface ScoutOpenParamsModalProps {
   isOpen: boolean;
@@ -165,8 +169,14 @@ export const ScoutOpenParamsModal: React.FC<ScoutOpenParamsModalProps> = ({
               >
                 {mode === 'LIVE_CONFIRM' ? '💰 实盘跟单确认与参数微调' : '⚙️ 单人独立开仓参数'}
               </span>
-              <h3 className="text-sm sm:text-base font-black text-white truncate">
-                {formatScoutDisplayLabel(scout)} · {leadTraderName || (leadTraderId ? `ID:${leadTraderId}` : '已绑定信号源')}
+              <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-1.5 min-w-0 flex-wrap">
+                <span className="shrink-0">{formatScoutDisplayLabel(scout)} ·</span>
+                <LeadTraderProfileLink
+                  label={leadTraderName || (leadTraderId ? `ID:${leadTraderId}` : '已绑定信号源')}
+                  url={resolveScoutBoundTraderProfileUrl(scout, extra)}
+                  className="text-cyan-200 max-w-[260px]"
+                  iconSize={12}
+                />
               </h3>
               <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono font-bold">
                 {sourceExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}

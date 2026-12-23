@@ -1,9 +1,10 @@
 
-import { AccountData, Position, AppSettings } from '../../types';
+import { AccountData, Position, AppSettings, TradeLog } from '../../types';
 
 export interface FinanceMonitorProps {
     account: AccountData;
     positions: Position[];
+    tradeLogs?: TradeLog[];
     realPrices: Record<string, number>;
     isSimulating: boolean;
     onToggleSimulation: () => void;

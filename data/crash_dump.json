@@ -1,5 +1,14 @@
 [
   {
+    "id": "rej_mxx30vtw",
+    "timestamp": 1797845891108,
+    "timeStr": "2026/12/21 17:38:11",
+    "module": "PROMISE_REJECTION",
+    "message": "请求失败 (HTTP 502)",
+    "stack": "Error: 请求失败 (HTTP 502)\n    at https://ais-dev-7w4dskdrrnmxapg347q56s-17578442727.asia-northeast1.run.app/components/LeadTraderSearchModal.tsx:2403:27",
+    "type": "UNHANDLED_REJECTION"
+  },
+  {
     "id": "timeout_mwozce3x_sv1n",
     "timestamp": 1795179197805,
     "timeStr": "11/20/2026, 12:53:17 PM",

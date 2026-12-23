@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1797333999713,
+  "updatedAt": 1797847233229,
   "mainControl": {
     "bufferMode": "PERCENT",
     "bufferValue": 30,
@@ -9,6 +9,7 @@
     "conflictMode": "FIRST_EXCLUSIVE",
     "reverseSignalPolicy": "ALLOW_HEDGE",
     "initialPositionPolicy": "IGNORE_OLD",
+    "oldPositionBetterPriceOnly": false,
     "addPositionPolicy": "FIRST_ENTRY_ONLY",
     "signalTimeoutSeconds": 5,
     "maxSlippagePct": 0.5,
@@ -19,45 +20,52 @@
     "lockedMultiScoutId": null,
     "lockedMultiScoutLabel": "",
     "scoutTargetCounts": {
-      "SCOUT_mxbt2trc_aqs": 1,
-      "SCOUT_mxbxkh72_b7w": 1,
-      "SCOUT_mxbxkkkz_buh": 0,
-      "SCOUT_mxbxkl5l_8oe": 0,
-      "SCOUT_mxbxklxw_y1t": 0,
-      "SCOUT_mxbxkmfz_4nx": 0,
-      "SCOUT_mxbxkmzl_ma3": 0,
-      "SCOUT_mxbxknn1_86z": 0
+      "SCOUT_mxbt2trc_aqs": 0,
+      "SCOUT_mxbxkh72_b7w": 0,
+      "SCOUT_mxbxkkkz_buh": 0
     },
     "scoutSameSymbolModes": {
       "SCOUT_mxbt2trc_aqs": "FIRST_ONLY",
       "SCOUT_mxbxkh72_b7w": "FIRST_ONLY",
-      "SCOUT_mxbxkkkz_buh": "FIRST_ONLY",
-      "SCOUT_mxbxkl5l_8oe": "FIRST_ONLY",
-      "SCOUT_mxbxklxw_y1t": "FIRST_ONLY",
-      "SCOUT_mxbxkmfz_4nx": "FIRST_ONLY",
-      "SCOUT_mxbxkmzl_ma3": "FIRST_ONLY",
-      "SCOUT_mxbxknn1_86z": "FIRST_ONLY"
+      "SCOUT_mxbxkkkz_buh": "FIRST_ONLY"
     },
-    "scoutTargetMetaMap": {
-      "SCOUT_mxbt2trc_aqs": {
-        "parentScoutId": "SCOUT_mxbt2trc_aqs",
-        "traderId": "C09B95C6F6477540",
-        "traderNickname": "Blind-Moon-Brakes",
-        "exchange": "OKX",
-        "status": "ACTIVE",
-        "isPrivate": false
-      },
-      "SCOUT_mxbxkh72_b7w": {
-        "parentScoutId": "SCOUT_mxbxkh72_b7w",
-        "traderId": "5150593587398540544",
-        "traderNickname": "带百万赚千万",
-        "exchange": "BINANCE",
-        "status": "ACTIVE",
-        "isPrivate": false
-      }
+    "scoutTargetMetaMap": {}
+  },
+  "graduatedScouts": {
+    "SCOUT_mxbxkkkz_buh": {
+      "scoutId": "SCOUT_mxbxkkkz_buh",
+      "scoutName": "侦察兵3",
+      "exchange": "OKX",
+      "connectionMode": "HIDDEN_API",
+      "leadPortfolioId": "",
+      "sizingMode": "FIXED_NOTIONAL",
+      "sizeRatio": 1,
+      "notionalUsdt": 10,
+      "maxNotionalUsdt": 300,
+      "maxTotalCapitalUsdt": 300,
+      "leverageMode": "FIXED",
+      "leverage": 10,
+      "maxSlippagePct": 0.5,
+      "onlyFirstEntryPerSymbol": true,
+      "followOpen": true,
+      "followAdd": false,
+      "followClose": true,
+      "ignoreHistoricalPositions": true,
+      "debounceSeconds": 3,
+      "directionFilter": "BOTH",
+      "symbolAllowlist": [],
+      "symbolBlacklist": [],
+      "maxConcurrentPositions": 30,
+      "exitStrategy": "ASYMMETRIC_RESCUE",
+      "antiLiqTakeoverEnabled": true,
+      "rescueTriggerLossPct": -8,
+      "disconnectFuseSeconds": 30,
+      "abnormalDrawdownFusePct": 15,
+      "graduatedAt": 1797645482654,
+      "graduatedFromSimRoiPct": 0,
+      "active": true
     }
   },
-  "graduatedScouts": {},
   "slots": [
     {
       "slotId": "LSLOT_mxom8iuu_440w",
@@ -411,6 +419,17 @@
     }
   ],
   "logs": [
+    {
+      "id": "LBG_mxtrpfoe_eftx",
+      "timestamp": 1797645482654,
+      "scoutId": "SCOUT_mxbxkkkz_buh",
+      "parentScoutId": "SCOUT_mxbxkkkz_buh",
+      "scoutName": "侦察兵3",
+      "symbol": "GRADUATE",
+      "action": "一键毕业转实盘",
+      "level": "SUCCESS",
+      "detail": "已无缝继承全部模拟参数切换为实盘 (已开通防爆仓联动保护)"
+    },
     {
       "id": "LBG_mxom95wl_2cd6",
       "timestamp": 1797333994533,

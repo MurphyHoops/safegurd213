@@ -41,6 +41,12 @@ import { LeadTraderModeConfig } from './scoutInfraStorage';
 import { ScoutTermTooltip, TermWithTooltip } from './ScoutTermTooltip';
 import { DualExchangeWsDiagnosticsBar } from './DualExchangeWsDiagnosticsBar';
 import { OkxWhitelistIpAlert } from './OkxWhitelistIpAlert';
+import {
+  buildLeadTraderProfileUrl,
+  LeadTraderProfileLink,
+  resolveScoutBoundTraderProfileUrl,
+} from './LeadTraderProfileLink';
+import { ScoutOwnRecordsSection } from './ScoutOwnRecordsSection';
 
 export type MonitorSubTab =
   | 'LEADERBOARD'
@@ -735,7 +741,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'
               }`}
             >
-              <ListOrdered size={13} /> 模拟/实盘持仓与成交明细 (
+              <ListOrdered size={13} /> 跟单号自身记录 · 持仓与成交明细 (
               {activeVirtualSlots.length + activeLiveSlots.length + simOpenPositionsList.length})
             </button>
 
@@ -829,8 +835,22 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                                   <span className="text-white">{resolvedDisplay.name}</span>
                                 )}
                               </div>
-                              <div className="text-[10px] text-slate-400">
-                                {row.exchange} · 带单员：{displayTraderName || '未绑定'}
+                              <div className="text-[10px] text-slate-400 flex items-center gap-1 min-w-0">
+                                <span className="shrink-0">{row.exchange} · 带单员：</span>
+                                {displayTraderName ? (
+                                  <LeadTraderProfileLink
+                                    label={displayTraderName}
+                                    url={
+                                      localScout
+                                        ? resolveScoutBoundTraderProfileUrl(localScout, rowExtra)
+                                        : null
+                                    }
+                                    className="text-cyan-300/90 font-semibold max-w-[140px]"
+                                    iconSize={9}
+                                  />
+                                ) : (
+                                  <span>未绑定</span>
+                                )}
                               </div>
                             </td>
                             <td
@@ -916,6 +936,13 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   </div>
                 )}
 
+              {/* 0. 侦察兵跟单号自身交易数据记录（独立台账 · 不依赖带单员数据） */}
+              <ScoutOwnRecordsSection
+                activeScout={activeScout}
+                activeExtra={activeExtra}
+                primaryMonitorTask={primaryMonitorTask}
+              />
+
               {/* 多带单员归属盈亏汇总条（展示每个带单员独立开平仓归属明细） */}
               {(traderAttributionRows.length > 0 || activeScoutFollowTargets.length > 1) && (
                 <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
@@ -939,9 +966,17 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                           className="px-2.5 py-2 rounded-lg bg-slate-950/85 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
                         >
                           <div className="min-w-0">
-                            <div className="font-bold text-white truncate">
-                              {row.traderNickname}
-                              <span className="text-[10px] font-mono text-slate-500 ml-1">
+                            <div className="font-bold text-white truncate flex items-center gap-1 min-w-0">
+                              <LeadTraderProfileLink
+                                label={row.traderNickname}
+                                url={buildLeadTraderProfileUrl({
+                                  exchange: row.exchange,
+                                  traderId: row.traderId,
+                                })}
+                                className="text-cyan-200 max-w-[150px]"
+                                iconSize={10}
+                              />
+                              <span className="text-[10px] font-mono text-slate-500 shrink-0">
                                 ({row.traderId.slice(0, 10)})
                               </span>
                             </div>
@@ -1047,7 +1082,20 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                               </td>
                               <td className="py-2 px-2.5 font-sans">
                                 <div className="font-bold text-cyan-200 truncate max-w-[150px]">
-                                  {pos.traderNickname || pos.traderId || resolvedBoundLeadName || '--'}
+                                  <LeadTraderProfileLink
+                                    label={pos.traderNickname || pos.traderId || resolvedBoundLeadName || '--'}
+                                    url={buildLeadTraderProfileUrl({
+                                      exchange:
+                                        pos.exchange ||
+                                        proExtrasMap[sId]?.boundTrader?.exchange ||
+                                        proExtrasMap[sId]?.uiExchange ||
+                                        storeState.scouts.find((s) => s.id === sId)?.lockedExchange ||
+                                        storeState.scouts.find((s) => s.id === sId)?.exchange,
+                                      traderId: pos.traderId,
+                                    })}
+                                    className="max-w-[146px]"
+                                    iconSize={9}
+                                  />
                                 </div>
                                 <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={pos.isolationKey || pos.lotId}>
                                   {pos.lotId || pos.posId}
@@ -1118,7 +1166,15 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                             </td>
                             <td className="py-2 px-2.5 font-sans">
                               <div className="font-bold text-cyan-200 truncate max-w-[150px]">
-                                {slot.traderNickname || slot.boundTraderNickname || slot.traderId || '--'}
+                                <LeadTraderProfileLink
+                                  label={slot.traderNickname || slot.boundTraderNickname || slot.traderId || '--'}
+                                  url={buildLeadTraderProfileUrl({
+                                    exchange: slot.exchange,
+                                    traderId: slot.traderId,
+                                  })}
+                                  className="max-w-[146px]"
+                                  iconSize={9}
+                                />
                               </div>
                               <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={slot.isolationKey || slot.tagId}>
                                 {slot.lotId || slot.tagId || slot.slotId}
@@ -1198,7 +1254,18 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                               </td>
                               <td className="py-2 px-2.5 font-sans">
                                 <div className="font-bold text-cyan-200 truncate max-w-[150px]">
-                                  {slot.traderNickname || slot.traderId || '--'}
+                                  <LeadTraderProfileLink
+                                    label={slot.traderNickname || slot.traderId || '--'}
+                                    url={buildLeadTraderProfileUrl({
+                                      exchange:
+                                        slot.exchange ||
+                                        proExtrasMap[slot.scoutId]?.boundTrader?.exchange ||
+                                        proExtrasMap[slot.scoutId]?.uiExchange,
+                                      traderId: slot.traderId,
+                                    })}
+                                    className="max-w-[146px]"
+                                    iconSize={9}
+                                  />
                                 </div>
                                 <div className="text-[10px] font-mono text-slate-500 truncate max-w-[165px]" title={slot.isolationKey || slot.lotId}>
                                   {slot.lotId || slot.slotId}
@@ -1382,7 +1449,19 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                             </td>
                             <td className="py-1.5 px-2 font-sans">
                               <div className="font-bold text-cyan-200 truncate max-w-[130px]">
-                                {t.traderNickname || t.traderId || '--'}
+                                <LeadTraderProfileLink
+                                  label={t.traderNickname || t.traderId || '--'}
+                                  url={buildLeadTraderProfileUrl({
+                                    exchange:
+                                      activeExtra.boundTrader?.exchange ||
+                                      activeExtra.uiExchange ||
+                                      activeScout.lockedExchange ||
+                                      activeScout.exchange,
+                                    traderId: t.traderId,
+                                  })}
+                                  className="max-w-[126px]"
+                                  iconSize={9}
+                                />
                               </div>
                               {t.lotId && (
                                 <div className="text-[9.5px] font-mono text-slate-500 truncate max-w-[140px]">
@@ -1488,7 +1567,19 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   <div className="space-y-1 max-h-52 overflow-y-auto custom-scrollbar">
                     {activeMonitorTask.recentFilterLogs.length === 0 ? (
                       <div className="text-slate-500 text-center py-3">
-                        监听正常（追踪持仓 {activeMonitorTask.activeTrackedCount} 个），等待新信号异动...
+                        {activeMonitorTask.exchange === 'BINANCE' &&
+                        activeMonitorTask.connectionMode === 'HIDDEN_API' &&
+                        activeMonitorTask.activeTrackedCount === 0 &&
+                        (activeMonitorTask.binanceCopyWalletOnly ||
+                          (activeMonitorTask.binanceCopyWalletUsdt ?? 0) > 0 ||
+                          activeMonitorTask.binanceCopyWalletError)
+                          ? activeMonitorTask.channelErrorDetail ||
+                            `fapi 监听正常（普通合约 0 仓）；${
+                              (activeMonitorTask.binanceCopyWalletUsdt ?? 0) > 0
+                                ? `已检测到跟单子钱包 ${activeMonitorTask.binanceCopyWalletUsdt!.toFixed(2)} USDT，`
+                                : ''
+                            }币安只读 API 不返回跟随者跟单子钱包持仓明细`
+                          : `监听正常（追踪持仓 ${activeMonitorTask.activeTrackedCount} 个），等待新信号异动...`}
                       </div>
                     ) : (
                       activeMonitorTask.recentFilterLogs.slice(0, 20).map((log) => (

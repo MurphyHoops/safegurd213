@@ -4,7 +4,7 @@ import { binanceWs } from '../../../services/binanceWs';
 import { priceRegistry } from '../../../services/priceRegistry';
 import { audioService } from '../../../services/audioService';
 import { NetworkWidget } from '../../../components/NetworkWidget';
-import { AppSettings } from '../../../types';
+import { AppSettings, Position, TradeLog } from '../../../types';
 import { ScoutLauncherButton } from '../../../src/copySignal/CopySignalPanel';
 import { ScoutUnifiedHub } from '../../../components/ScoutUnifiedHub';
 import {
@@ -23,10 +23,13 @@ interface Props {
     settings?: AppSettings;
     onOpenScanner?: () => void;
     onUpdateSettings?: (section: keyof AppSettings, key: string, value: any) => void;
+    positions?: Position[];
+    tradeLogs?: TradeLog[];
+    realPrices?: Record<string, number>;
 }
 
 export const GlobalActionsPanel: React.FC<Props> = ({
-    networkStatus, isOnline, realPricesCount, isSimulating, onToggleSimulation, settings, onOpenScanner, onUpdateSettings
+    networkStatus, isOnline, realPricesCount, isSimulating, onToggleSimulation, settings, onOpenScanner, onUpdateSettings, positions, tradeLogs, realPrices
 }) => {
     const [serverIp, setServerIp] = useState<string>('');
     const [isFetchingIp, setIsFetchingIp] = useState<boolean>(false);
@@ -227,6 +230,9 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                     getMarkPrice={(symbol) => priceRegistry.getPrice(symbol)}
                     systemSettings={settings?.system}
                     onUpdateSystemSetting={(key, value) => onUpdateSettings?.('system', key, value)}
+                    activePositions={positions}
+                    activeTradeLogs={tradeLogs}
+                    realPrices={realPrices}
                 />
 
                 {/* 右侧：紧凑控制区 (抓取/重连 + 模拟/实盘状态) */}

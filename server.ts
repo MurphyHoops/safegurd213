@@ -27,6 +27,10 @@ import { sendScoutActivationRequestEmail } from './services/scoutActivationMaile
 import { scoutSignalMonitor, ScoutMonitorTaskConfig } from './services/scoutSignalMonitor';
 import { scoutSimulationEngine } from './services/scoutSimulationEngine';
 import { scoutLiveBridge } from './services/scoutLiveBridge';
+import {
+  scoutAccountLedger,
+  type ScoutAccountRecordCategory,
+} from './services/scoutAccountLedger';
 import { getReferralConfig, updateReferralConfig } from './services/scoutReferralConfig';
 import {
   getConfiguredProxyUrl,
@@ -3908,11 +3912,34 @@ async function startServer() {
             }
 
             let walletBalanceRaw: any = null;
-            if (walletRes.status === "fulfilled" && walletRes.value.ok) {
+            let walletBalanceError: { code?: number; msg: string } | null = null;
+            if (walletRes.status === "fulfilled") {
                 const wText = await walletRes.value.text().catch(() => "");
                 try {
-                    walletBalanceRaw = JSON.parse(wText);
-                } catch {}
+                    const parsedWallet = JSON.parse(wText);
+                    if (Array.isArray(parsedWallet)) {
+                        walletBalanceRaw = parsedWallet;
+                    } else if (parsedWallet && typeof parsedWallet.code === "number" && parsedWallet.code < 0) {
+                        walletBalanceError = {
+                            code: parsedWallet.code,
+                            msg: String(parsedWallet.msg || wText || `HTTP ${walletRes.value.status}`),
+                        };
+                    } else if (!walletRes.value.ok) {
+                        walletBalanceError = {
+                            msg: String(parsedWallet?.msg || wText || `HTTP ${walletRes.value.status}`),
+                        };
+                    } else {
+                        walletBalanceRaw = parsedWallet;
+                    }
+                } catch {
+                    if (!walletRes.value.ok) {
+                        walletBalanceError = { msg: wText || `HTTP ${walletRes.value.status}` };
+                    }
+                }
+            } else {
+                walletBalanceError = {
+                    msg: String(walletRes.reason?.message || walletRes.reason || "wallet/balance 请求失败"),
+                };
             }
 
             let binanceAccountBalance: {
@@ -4045,6 +4072,29 @@ async function startServer() {
                 } catch {}
             }
 
+            let copyWalletUsdt: number | null = null;
+            if (Array.isArray(walletBalanceRaw)) {
+                const copyEntry = walletBalanceRaw.find((w: any) =>
+                    String(w?.walletName || w?.wallet || "").toLowerCase().includes("copy")
+                );
+                if (copyEntry) {
+                    const n = parseFloat(String(copyEntry.balance ?? copyEntry.amount ?? ""));
+                    if (Number.isFinite(n)) copyWalletUsdt = Math.round(n * 100) / 100;
+                } else {
+                    copyWalletUsdt = 0;
+                }
+            }
+
+            const sapiIsLeadTrader =
+                typeof (userStatusRaw?.data?.isLeadTrader ?? userStatusRaw?.isLeadTrader) === "boolean"
+                    ? Boolean(userStatusRaw?.data?.isLeadTrader ?? userStatusRaw?.isLeadTrader)
+                    : null;
+            const sapiUserStatusNote = sapiAuthError
+                ? `GET /sapi/v1/copyTrading/futures/userStatus 返回错误 (${sapiAuthError.code})：该接口仅开放给带单/TRADE权限，不返回跟随者跟单子钱包持仓`
+                : sapiIsLeadTrader !== null
+                ? `GET /sapi/v1/copyTrading/futures/userStatus 返回正常 (isLeadTrader=${sapiIsLeadTrader})，但该官方接口仅校验带单身份，不返回跟随者私域项目列表或跟单子钱包持仓`
+                : "GET /sapi/v1/copyTrading/futures/userStatus 未返回跟随者跟单子钱包持仓";
+
             // 仅当 FAPI 持仓查询与 SAPI 跟单状态全部因 API Key / IP 权限失败 (-2015 等) 时，才返回友好提示（使用 HTTP 200 避免触发系统级异常告警）
             if (!fapiPosSuccess && (fapiAuthError || dualAuthError) && sapiAuthError) {
                 const errObj = fapiAuthError || dualAuthError || sapiAuthError!;
@@ -4069,6 +4119,21 @@ async function startServer() {
                 dualSidePosition,
                 userStatus: userStatusRaw?.data ?? userStatusRaw,
                 walletBalances: walletBalanceRaw,
+                copyWalletUsdt,
+                walletBalanceError,
+                sapiAuthError,
+                binanceCopyDiagnostics: {
+                    copyWalletUsdt,
+                    walletBalanceError,
+                    fapiPositionCount: normalizedPositions.length,
+                    sapiUserStatus: {
+                        errorCode: sapiAuthError?.code ?? null,
+                        errorMsg: sapiAuthError?.msg ?? null,
+                        isLeadTrader: sapiIsLeadTrader,
+                        note: sapiUserStatusNote,
+                    },
+                    followerPositionApiRestricted: true,
+                },
                 accountBalance: binanceAccountBalance,
                 positions: normalizedPositions,
                 timestamp: Date.now(),
@@ -7842,6 +7907,11 @@ async function startServer() {
       connectionMode: connMode,
       leadPortfolioId: item.leadPortfolioId ? String(item.leadPortfolioId).trim() : '',
       boundTraderNickname: item.boundTraderNickname ? String(item.boundTraderNickname).trim() : undefined,
+      isPrivate: Boolean(item.isPrivate),
+      inviteCode: item.inviteCode ? String(item.inviteCode).trim().slice(0, 64) : undefined,
+      privateDetectReason: item.privateDetectReason
+        ? String(item.privateDetectReason).trim().slice(0, 240)
+        : undefined,
       apiKey: item.apiKey ? String(item.apiKey).trim() : '',
       apiSecret: item.apiSecret ? String(item.apiSecret).trim() : '',
       passphrase: item.passphrase ? String(item.passphrase).trim() : '',
@@ -7923,6 +7993,640 @@ async function startServer() {
     }
   });
 
+  // 🔎 [私域带单邀请码与实际跟单状态核验]: 根据交易所真实 API 核查跟单绑定、钱包与持仓状态，严禁虚假成功
+  app.post('/api/scout/verify-private-follow', async (req, res) => {
+    const checkedAt = Date.now();
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const rawExchange = String(body.exchange || '').trim().toUpperCase();
+      if (rawExchange !== 'BINANCE' && rawExchange !== 'OKX') {
+        return res.status(400).json({
+          success: false,
+          error: 'exchange 参数必须为 BINANCE 或 OKX',
+        });
+      }
+      const exchange: 'BINANCE' | 'OKX' = rawExchange;
+
+      const rawTraderId = String(body.traderId || body.leadPortfolioId || '').trim();
+      const extractedBinanceId =
+        exchange === 'BINANCE' ? (rawTraderId.match(/(\d{6,25})/)?.[1] || '') : '';
+      const cleanTraderId =
+        exchange === 'BINANCE'
+          ? extractedBinanceId
+          : /^[A-Za-z0-9_-]{4,64}$/.test(rawTraderId)
+            ? rawTraderId
+            : '';
+
+      if (!cleanTraderId || !/^[A-Za-z0-9_-]{4,64}$/.test(cleanTraderId)) {
+        return res.status(400).json({
+          success: false,
+          error: '带单员 ID 格式无效，无法执行跟单状态核验',
+        });
+      }
+
+      const rawInvite = String(body.inviteCode || '').replace(/[\r\n\t\x00-\x1f]/g, '').trim().slice(0, 64);
+      const hasInviteCode = Boolean(rawInvite);
+      const connectionMode: 'PUBLIC_DIRECT' | 'HIDDEN_API' =
+        body.connectionMode === 'HIDDEN_API' ? 'HIDDEN_API' : 'PUBLIC_DIRECT';
+
+      const apiKey = sanitizeApiCredential(body.apiKey);
+      const apiSecret = sanitizeApiCredential(body.apiSecret);
+      const passphrase = typeof body.passphrase === 'string' ? body.passphrase.trim() : '';
+
+      // 1. 先检查带单员公开详情（币安查 portfolioType / positionShow；欧易查 uniqueCode 公开详情）
+      let portfolioType: string | undefined;
+      let positionShow: boolean | undefined;
+      let okxPublicNick: string | undefined;
+      if (exchange === 'BINANCE') {
+        try {
+          const detail = await fetchBinanceLeadPortfolioDetailDirect(cleanTraderId, { timeoutMs: 6000 });
+          if (detail.success) {
+            portfolioType = detail.portfolioType;
+            positionShow = detail.positionShow;
+          } else if (
+            detail.status === 404 ||
+            /not\s*found|不存在|无效/i.test(String(detail.error || ''))
+          ) {
+            return res.status(200).json({
+              success: true,
+              status: 'NOT_EFFECTIVE',
+              headline: '未生效 · 未找到带单项目',
+              message: `币安未查到带单项目 portfolioId (${cleanTraderId})：${detail.error || '请核对带单 ID 是否准确'}`,
+              checkedAt,
+              details: {
+                exchange,
+                traderId: cleanTraderId,
+                hasInviteCode,
+              },
+            });
+          }
+        } catch {}
+      } else {
+        try {
+          const okxStatRes = await axios.request({
+            url: `https://www.okx.com/api/v5/copytrading/public-stats?instType=SWAP&uniqueCode=${encodeURIComponent(cleanTraderId)}&lastDays=2`,
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            timeout: 4500,
+            httpsAgent: getOkxTransportAgent(),
+            proxy: false,
+            validateStatus: () => true,
+          });
+          const statPayload = okxStatRes?.data;
+          if (String(statPayload?.code || '') === '51000') {
+            return res.status(200).json({
+              success: true,
+              status: 'NOT_EFFECTIVE',
+              headline: '未生效 · 欧易未查到该 uniqueCode',
+              message: `欧易公开接口未查到带单员 uniqueCode (${cleanTraderId})，请核对欧易带单主页链接中的 uniqueCode 是否准确（注意区分 16 位带单码与账户 UID）。`,
+              checkedAt,
+              details: {
+                exchange,
+                traderId: cleanTraderId,
+                hasInviteCode,
+              },
+            });
+          }
+          if (String(statPayload?.code || '') === '0' && Array.isArray(statPayload?.data) && statPayload.data[0]) {
+            const st = statPayload.data[0];
+            if (st?.copyMode) portfolioType = String(st.copyMode).toUpperCase();
+            if (st?.nickName) okxPublicNick = String(st.nickName).trim();
+          }
+        } catch {}
+      }
+
+      // 2. 免 API 模式无法核验或拉取私域/非公开跟单关系
+      if (connectionMode !== 'HIDDEN_API') {
+        const idLabel = exchange === 'OKX' ? `uniqueCode (${cleanTraderId})` : `portfolioId (${cleanTraderId})`;
+        const exCn = exchange === 'OKX' ? '欧易 OKX' : '币安 Binance';
+        if (!hasInviteCode) {
+          return res.status(200).json({
+            success: true,
+            status: 'NEEDS_INVITE_CODE',
+            headline: '待填邀请码 · 未接入小号 API',
+            message:
+              `该${exCn}目标 (${idLabel}) 属于私域/受限带单，且当前侦察兵通道为「公开免 API 直连」。受限于交易所接口规则，外部程序无法直接代您的小号提交私域邀请码，请先保存并复制邀请码在${exCn} App/Web 受邀跟单，再于「① 账户与基建」切换并配置小号只读 API 后验证。`,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode,
+              portfolioType,
+              positionShow,
+            },
+          });
+        }
+        return res.status(200).json({
+          success: true,
+          status: 'NOT_EFFECTIVE',
+          headline: '未生效 · 需切换小号只读 API',
+          message:
+            `已记录邀请码，但当前${exCn}侦察兵 (${idLabel}) 仍处于「公开免 API 直连」模式；外部程序无法代提交邀请码，也无法通过公开接口核验小号真实跟单关系，请先在「① 账户与基建」切换并配置${exCn}小号只读 API。`,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            portfolioType,
+            positionShow,
+          },
+        });
+      }
+
+      // 3. 隐藏/私域只读模式必须先具备完整小号 API 凭证
+      if (!apiKey || !apiSecret || (exchange === 'OKX' && !passphrase)) {
+        return res.status(200).json({
+          success: true,
+          status: 'NOT_EFFECTIVE',
+          headline: '未生效 · 缺少小号 API 密钥',
+          message:
+            `已切至「小号只读 API」，但尚未完整保存 ${exchange === 'OKX' ? '欧易 API Key / Secret / Passphrase' : '币安 API Key / Secret'}。请先在「① 账户与基建」补全并保存小号只读密钥后再核验。`,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            portfolioType,
+            positionShow,
+          },
+        });
+      }
+
+      // 4A. 币安真实签名核验：userStatus + wallet/balance + fapi/v2/positionRisk
+      if (exchange === 'BINANCE') {
+        const signQuery = (qs: string) =>
+          crypto.createHmac('sha256', apiSecret).update(qs).digest('hex');
+        const offset = await syncBinanceServerTime();
+        const getTs = () => Date.now() + offset - 300;
+
+        const statusQs = `timestamp=${getTs()}&recvWindow=60000`;
+        const walletQs = `timestamp=${getTs()}&recvWindow=60000`;
+        const posQs = `timestamp=${getTs()}&recvWindow=60000`;
+        const balQs = `timestamp=${getTs()}&recvWindow=60000`;
+
+        const [statusSettled, walletSettled, posSettled, fapiBalSettled] = await Promise.allSettled([
+          fetchWithFallback(
+            `https://api.binance.com/sapi/v1/copyTrading/futures/userStatus?${statusQs}&signature=${signQuery(statusQs)}`,
+            { headers: { 'X-MBX-APIKEY': apiKey }, isCoreOrder: true },
+            8000
+          ),
+          fetchWithFallback(
+            `https://api.binance.com/sapi/v1/asset/wallet/balance?${walletQs}&signature=${signQuery(walletQs)}`,
+            { headers: { 'X-MBX-APIKEY': apiKey }, isCoreOrder: true },
+            8000
+          ),
+          fetchWithFallback(
+            `https://fapi.binance.com/fapi/v2/positionRisk?${posQs}&signature=${signQuery(posQs)}`,
+            { headers: { 'X-MBX-APIKEY': apiKey }, isCoreOrder: true },
+            8000
+          ),
+          fetchWithFallback(
+            `https://fapi.binance.com/fapi/v2/balance?${balQs}&signature=${signQuery(balQs)}`,
+            { headers: { 'X-MBX-APIKEY': apiKey }, isCoreOrder: true },
+            6000
+          ),
+        ]);
+
+        let sapiJson: any = null;
+        let sapiErr: { code: number; msg: string } | null = null;
+        if (statusSettled.status === 'fulfilled') {
+          const text = await statusSettled.value.text().catch(() => '');
+          try {
+            sapiJson = JSON.parse(text);
+            if (sapiJson && typeof sapiJson.code === 'number' && sapiJson.code < 0) {
+              sapiErr = { code: sapiJson.code, msg: String(sapiJson.msg || text) };
+            }
+          } catch {}
+        }
+
+        let fapiPosOk = false;
+        let fapiActiveCount = 0;
+        let fapiErr: { code: number; msg: string } | null = null;
+        if (posSettled.status === 'fulfilled') {
+          const text = await posSettled.value.text().catch(() => '');
+          try {
+            const parsed = JSON.parse(text);
+            if (Array.isArray(parsed)) {
+              fapiPosOk = true;
+              fapiActiveCount = parsed.filter((p: any) => Math.abs(parseFloat(p?.positionAmt || '0')) > 0).length;
+            } else if (parsed && typeof parsed.code === 'number' && parsed.code < 0) {
+              fapiErr = { code: parsed.code, msg: String(parsed.msg || text) };
+            }
+          } catch {}
+        }
+
+        let copyWalletUsdt: number | null = null;
+        let walletErr: { code?: number; msg: string } | null = null;
+        if (walletSettled.status === 'fulfilled') {
+          const text = await walletSettled.value.text().catch(() => '');
+          try {
+            const parsed = JSON.parse(text);
+            if (Array.isArray(parsed)) {
+              const copyEntry = parsed.find((w: any) =>
+                String(w?.walletName || w?.wallet || '').toLowerCase().includes('copy')
+              );
+              if (copyEntry) {
+                const n = Number(copyEntry.balance ?? copyEntry.amount ?? 0);
+                if (Number.isFinite(n)) copyWalletUsdt = n;
+              } else {
+                copyWalletUsdt = 0;
+              }
+            } else if (parsed && typeof parsed.code === 'number' && parsed.code < 0) {
+              walletErr = {
+                code: parsed.code,
+                msg: String(parsed.msg || text || `HTTP ${walletSettled.value.status}`),
+              };
+            } else if (!walletSettled.value.ok) {
+              walletErr = { msg: String(parsed?.msg || text || `HTTP ${walletSettled.value.status}`) };
+            }
+          } catch {
+            if (!walletSettled.value.ok) {
+              walletErr = { msg: text || `HTTP ${walletSettled.value.status}` };
+            }
+          }
+        } else {
+          walletErr = {
+            msg: String(walletSettled.reason?.message || walletSettled.reason || 'wallet/balance 请求异常'),
+          };
+        }
+
+        let fapiAvailUsdt: number | null = null;
+        if (fapiBalSettled.status === 'fulfilled' && fapiBalSettled.value.ok) {
+          const text = await fapiBalSettled.value.text().catch(() => '');
+          try {
+            const list = JSON.parse(text);
+            if (Array.isArray(list)) {
+              const usdt = list.find((b: any) => String(b?.asset || '').toUpperCase() === 'USDT');
+              const n = Number(usdt?.availableBalance ?? 0);
+              if (Number.isFinite(n)) fapiAvailUsdt = n;
+            }
+          } catch {}
+        }
+
+        const primaryAuthErr = fapiErr || sapiErr;
+        if (!fapiPosOk && primaryAuthErr) {
+          const blockedIp = extractBinanceRequestIp(primaryAuthErr.msg) || cachedServerIp || '';
+          const msg = isBinance2015AuthError(primaryAuthErr.code, primaryAuthErr.msg)
+            ? `小号 API Key 权限或 IP 白名单受限 (-2015)${blockedIp ? `，请求出口 IP: ${blockedIp}` : ''}；请核对币安 API 只读/合约读取权限与白名单后再验证。`
+            : `币安小号 API 鉴权失败 (${primaryAuthErr.code}): ${primaryAuthErr.msg}`;
+          return res.status(200).json({
+            success: true,
+            status: 'NOT_EFFECTIVE',
+            headline: '未生效 · 小号 API 鉴权失败',
+            message: msg,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode,
+              portfolioType,
+              positionShow,
+              copyWalletUsdt,
+              fapiAvailUsdt,
+            },
+          });
+        }
+
+        const sapiLeadIdRaw = String(
+          sapiJson?.leadPortfolioId ?? sapiJson?.data?.leadPortfolioId ?? ''
+        ).trim();
+        const sapiLeadMatch = sapiLeadIdRaw.match(/(\d{6,25})/)?.[1] || '';
+        const sapiCopyLists = [
+          sapiJson?.positions,
+          sapiJson?.positionList,
+          sapiJson?.copyPositions,
+          sapiJson?.data?.positions,
+          sapiJson?.data?.copyPositions,
+        ];
+        let sapiActiveCopyCount = 0;
+        for (const lst of sapiCopyLists) {
+          if (Array.isArray(lst)) {
+            sapiActiveCopyCount += lst.filter((p: any) => {
+              const amt = parseFloat(p?.positionAmt ?? p?.amount ?? p?.qty ?? p?.size ?? '0');
+              return Number.isFinite(amt) && Math.abs(amt) > 0;
+            }).length;
+          }
+        }
+
+        if ((sapiLeadMatch && sapiLeadMatch === cleanTraderId) || sapiActiveCopyCount > 0) {
+          const matchedBy =
+            sapiLeadMatch === cleanTraderId ? 'SAPI_LEAD_ID' : 'SAPI_COPY_POSITIONS';
+          return res.status(200).json({
+            success: true,
+            status: 'VERIFIED_FOLLOWING',
+            headline: '已确认跟单生效',
+            message:
+              sapiLeadMatch === cleanTraderId
+                ? `币安 SAPI 已确认关联带单 ID ${cleanTraderId}${sapiActiveCopyCount > 0 ? `，且检测到 ${sapiActiveCopyCount} 笔活跃跟单持仓` : ''}。`
+                : `币安 SAPI 已检测到 ${sapiActiveCopyCount} 笔活跃跟单持仓（跟单通道在线）。`,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode,
+              portfolioType,
+              positionShow,
+              copyWalletUsdt,
+              fapiAvailUsdt,
+              matchedBy,
+              activePositionCount: Math.max(sapiActiveCopyCount, fapiActiveCount),
+            },
+          });
+        }
+
+        const sapiLeadFlag =
+          typeof (sapiJson?.data?.isLeadTrader ?? sapiJson?.isLeadTrader) === 'boolean'
+            ? Boolean(sapiJson?.data?.isLeadTrader ?? sapiJson?.isLeadTrader)
+            : null;
+        const userStatusDiagText = sapiErr
+          ? `/sapi/v1/copyTrading/futures/userStatus 返回 ${sapiErr.code}（该接口要求 TRADE 权限且仅用于查询带单身份）`
+          : sapiLeadFlag !== null
+            ? `/sapi/v1/copyTrading/futures/userStatus 仅返回 isLeadTrader=${sapiLeadFlag}，不返回跟随者跟单 ID/持仓`
+            : '/sapi/v1/copyTrading/futures/userStatus 不返回跟随者跟单持仓';
+
+        const hasCopyWalletFunds = copyWalletUsdt !== null && copyWalletUsdt > 0;
+        const walletErrDesc = walletErr
+          ? `${walletErr.code !== undefined ? `${walletErr.code}: ` : ''}${walletErr.msg}`
+          : '';
+
+        if (!hasInviteCode && !hasCopyWalletFunds) {
+          return res.status(200).json({
+            success: true,
+            status: 'NEEDS_INVITE_CODE',
+            headline: walletErr
+              ? '待填邀请码 · 跟单钱包受只读权限限制未查出'
+              : '待填邀请码 · 未检测到跟单仓位',
+            message: walletErr
+              ? `普通合约 (/fapi/v2/positionRisk) 为 0；查询 /sapi/v1/asset/wallet/balance 时返回 (${walletErrDesc})，若小号仅勾选合约权限未开「现货/杠杆只读 (Enable Reading)」则无法读取跟单钱包余额。尚未填写私域邀请码，请先输入邀请码并在币安 App 受邀加入。`
+              : `小号 API 连接正常（跟单钱包余额 ${copyWalletUsdt !== null ? `${copyWalletUsdt.toFixed(2)} U` : '0.00 U'}），普通合约 (/fapi/v2/positionRisk) 为 0；尚未填写私域邀请码，请先输入邀请码并在币安 App 受邀加入。`,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode: false,
+              portfolioType,
+              positionShow,
+              copyWalletUsdt,
+              walletBalanceError: walletErrDesc || null,
+              fapiAvailUsdt,
+              activePositionCount: fapiActiveCount,
+            },
+          });
+        }
+
+        if (copyWalletUsdt === null && walletErr && fapiActiveCount === 0) {
+          return res.status(200).json({
+            success: true,
+            status: 'CANNOT_AUTO_VERIFY',
+            headline: '无法自动核验 · 跟单钱包接口受限',
+            message:
+              `普通合约 (/fapi/v2/positionRisk) 连接正常（持仓 0），但查询「跟单子钱包余额 (/sapi/v1/asset/wallet/balance)」返回 (${walletErrDesc})；且 ${userStatusDiagText}。若小号只读 Key 仅开启了合约读取而未勾选「允许读取 (Enable Reading)」或被 SAPI 限流，程序无法确认跟单子钱包余额与 App 内跟单仓位（并非确认未跟单）。请在币安 App 查看实际跟单，或开启小号只读 Spot/Wallet 读取权限后重试。`,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode,
+              portfolioType,
+              positionShow,
+              copyWalletUsdt: null,
+              walletBalanceError: walletErrDesc,
+              fapiAvailUsdt,
+              activePositionCount: 0,
+              matchedBy: walletErr.code ? `WALLET_ERR_${walletErr.code}` : 'WALLET_API_ERROR',
+            },
+          });
+        }
+
+        if (copyWalletUsdt !== null && copyWalletUsdt <= 0 && fapiActiveCount === 0) {
+          return res.status(200).json({
+            success: true,
+            status: 'NOT_EFFECTIVE',
+            headline: '未生效 · 跟单钱包余额为 0',
+            message:
+              `小号 API 鉴权正常，但检测到币安「跟单钱包 (Copy Trading)」余额为 ${copyWalletUsdt.toFixed(2)} USDT 且普通合约持仓为 0。请在币安 App 使用邀请码「${rawInvite}」加入私域跟单并划入跟单资金后再次核验。`,
+            checkedAt,
+            details: {
+              exchange,
+              traderId: cleanTraderId,
+              hasInviteCode: true,
+              portfolioType,
+              positionShow,
+              copyWalletUsdt,
+              fapiAvailUsdt,
+              activePositionCount: 0,
+            },
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          status: 'CANNOT_AUTO_VERIFY',
+          headline: hasCopyWalletFunds
+            ? `跟单钱包 ${copyWalletUsdt!.toFixed(2)} USDT · 持仓受只读 API 限制不可直读`
+            : '暂无法自动核验 · 请核对币安 App',
+          message:
+            `已通过 /sapi/v1/asset/wallet/balance 检测到币安「跟单子钱包 (Copy Trading)」余额 ${copyWalletUsdt !== null ? `${copyWalletUsdt.toFixed(2)} USDT` : '--'}，普通合约 (/fapi/v2/positionRisk) 持仓 ${fapiActiveCount} 笔。由于币安跟单开仓独立运行在「跟单子钱包」而非普通合约账户，且 ${userStatusDiagText}，币安官方 Open API 目前未向跟随者开放跟单子钱包持仓及私域绑定只读接口，因此程序无法直读 App 内跟单仓位（并非空仓${hasInviteCode ? `，本地已保存邀请码「${rawInvite}」` : '；如需补录可填写私域邀请码'}）。`,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            portfolioType,
+            positionShow,
+            copyWalletUsdt,
+            ...(walletErrDesc ? { walletBalanceError: walletErrDesc } : {}),
+            fapiAvailUsdt,
+            activePositionCount: fapiActiveCount,
+            matchedBy: sapiErr ? `SAPI_ERR_${sapiErr.code}` : 'COPY_WALLET_API_RESTRICTED',
+          },
+        });
+      }
+
+      // 4B. 欧易 OKX 真实签名核验：/api/v5/copytrading/current-lead-traders + current-subpositions
+      const fetchOkxSignedJson = async (
+        requestPath: string,
+        timeoutMs = 7000
+      ): Promise<{ ok: boolean; status: number; data: any }> => {
+        const timestamp = new Date().toISOString();
+        const sign = crypto
+          .createHmac('sha256', apiSecret)
+          .update(`${timestamp}GET${requestPath}`)
+          .digest('base64');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const okxRes = await axios.request({
+            url: `https://www.okx.com${requestPath}`,
+            method: 'GET',
+            headers: {
+              'OK-ACCESS-KEY': apiKey,
+              'OK-ACCESS-SIGN': sign,
+              'OK-ACCESS-TIMESTAMP': timestamp,
+              'OK-ACCESS-PASSPHRASE': passphrase,
+              'Content-Type': 'application/json',
+            },
+            timeout: timeoutMs,
+            signal: controller.signal,
+            httpsAgent: getOkxTransportAgent(),
+            proxy: false,
+            validateStatus: () => true,
+          });
+          let data: any = okxRes.data ?? null;
+          if (typeof data === 'string') {
+            try {
+              data = JSON.parse(data);
+            } catch {}
+          }
+          return { ok: okxRes.status >= 200 && okxRes.status < 300, status: okxRes.status, data };
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const [leadRes, subRes, accRes] = await Promise.allSettled([
+        fetchOkxSignedJson('/api/v5/copytrading/current-lead-traders?instType=SWAP'),
+        fetchOkxSignedJson('/api/v5/copytrading/current-subpositions?instType=SWAP&subPosType=copy'),
+        fetchOkxSignedJson('/api/v5/account/positions?instType=SWAP'),
+      ]);
+
+      let leadData = leadRes.status === 'fulfilled' ? leadRes.value.data : null;
+      let leadOk = Boolean(leadData && String(leadData.code) === '0' && Array.isArray(leadData.data));
+      let leadList: any[] = leadOk ? leadData.data : [];
+
+      if (leadOk && leadList.length === 0) {
+        try {
+          const leadAll = await fetchOkxSignedJson('/api/v5/copytrading/current-lead-traders');
+          if (leadAll.data && String(leadAll.data.code) === '0' && Array.isArray(leadAll.data.data)) {
+            leadList = leadAll.data.data;
+          }
+        } catch {}
+      }
+
+      const subData = subRes.status === 'fulfilled' ? subRes.value.data : null;
+      const subOk = Boolean(subData && String(subData.code) === '0' && Array.isArray(subData.data));
+      const subRows: any[] = subOk ? subData.data : [];
+
+      const accData = accRes.status === 'fulfilled' ? accRes.value.data : null;
+      const accOk = Boolean(accData && String(accData.code) === '0');
+      const accCode = String(accData?.code || leadData?.code || subData?.code || '');
+      const accMsg = String(accData?.msg || leadData?.msg || subData?.msg || '');
+
+      const isPermanentAuthErr = (code: string, msg: string) =>
+        ['50110', '50111', '50113', '50101', '50103', '50119', '50120', '50105'].includes(code) ||
+        isOkxIpWhitelistError(code, msg);
+
+      if (!accOk && !leadOk && isPermanentAuthErr(accCode, accMsg)) {
+        const ipInfo = await resolveOkxExpectedEgressIp(false).catch(() => null);
+        const expectedIp = ipInfo?.expectedIp || cachedServerIp || null;
+        const seenIp = extractIpFromOkxError(accMsg) || null;
+        const msg = isOkxIpWhitelistError(accCode, accMsg)
+          ? formatOkxIpWhitelistMessage({
+              prefix: '欧易小号 API IP 白名单或权限受限',
+              errCode: accCode,
+              rawMessage: accMsg,
+              okxSeenIp: seenIp,
+              expectedEgressIp: expectedIp,
+              proxyConfigured: ipInfo?.proxyConfigured,
+              proxyHost: ipInfo?.proxyHost,
+            })
+          : `欧易小号 API 鉴权失败 (${accCode}): ${accMsg}`;
+        return res.status(200).json({
+          success: true,
+          status: 'NOT_EFFECTIVE',
+          headline: '未生效 · 欧易小号 API 鉴权/IP 异常',
+          message: msg,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            okxSeenIp: seenIp,
+            expectedEgressIp: expectedIp,
+          },
+        });
+      }
+
+      const normClean = cleanTraderId.toLowerCase();
+      const matchOkxLeadObj = (obj: any) => {
+        const candidates = [
+          obj?.uniqueCode,
+          obj?.uniqueName,
+          obj?.traderUniqueCode,
+          obj?.leadTraderId,
+        ]
+          .map((v) => String(v || '').trim().toLowerCase())
+          .filter(Boolean);
+        return candidates.includes(normClean);
+      };
+      const matchedLead = leadList.find(matchOkxLeadObj);
+      const matchedSubs = subRows.filter(matchOkxLeadObj);
+
+      if (matchedLead || matchedSubs.length > 0) {
+        const displayNick = matchedLead?.nickName || okxPublicNick;
+        return res.status(200).json({
+          success: true,
+          status: 'VERIFIED_FOLLOWING',
+          headline: '已确认跟单生效',
+          message: `已通过欧易小号官方接口核验：当前正跟随带单员 uniqueCode: ${cleanTraderId}${displayNick ? `（${displayNick}）` : ''}${matchedSubs.length > 0 ? `，且检测到 ${matchedSubs.length} 笔跟单子仓位` : ''}。`,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            portfolioType,
+            matchedBy: matchedLead ? 'OKX_CURRENT_LEAD_TRADERS' : 'OKX_COPY_SUBPOSITIONS',
+            activePositionCount: matchedSubs.length,
+            followedLeadsCount: leadList.length,
+          },
+        });
+      }
+
+      if (leadOk) {
+        return res.status(200).json({
+          success: true,
+          status: hasInviteCode ? 'NOT_EFFECTIVE' : 'NEEDS_INVITE_CODE',
+          headline: hasInviteCode ? '未生效 · 欧易小号尚未跟随该 uniqueCode' : '待填邀请码 · 小号尚未加入',
+          message: hasInviteCode
+            ? `已真实查询欧易小号「当前跟随带单员列表 (current-lead-traders)」（共 ${leadList.length} 人），未发现 uniqueCode「${cleanTraderId}」。外部程序无法代提交私域邀请码，请复制邀请码「${rawInvite}」并打开欧易带单主页在 App/Web 受邀加入后重新验证。`
+            : `已查询欧易小号「当前跟随带单员列表」（共 ${leadList.length} 人），尚未跟随 uniqueCode「${cleanTraderId}」；请先填写邀请码并在欧易 App/Web 用该小号受邀加入。`,
+          checkedAt,
+          details: {
+            exchange,
+            traderId: cleanTraderId,
+            hasInviteCode,
+            portfolioType,
+            followedLeadsCount: leadList.length,
+            activePositionCount: subRows.length,
+          },
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        status: 'CANNOT_AUTO_VERIFY',
+        headline: '暂无法自动核验 · 欧易接口受限',
+        message:
+          `欧易小号跟单列表接口返回 (${leadData?.code || accCode || 'ERR'}${leadData?.msg ? `: ${leadData.msg}` : ''})，暂无法自动核验 uniqueCode「${cleanTraderId}」的跟随状态；如提示 59263/allowlist 限制（仅限跟单员账号类型限制），请在欧易 App 确认已通过邀请码跟上。`,
+        checkedAt,
+        details: {
+          exchange,
+          traderId: cleanTraderId,
+          hasInviteCode,
+          portfolioType,
+          activePositionCount: subRows.length,
+        },
+      });
+    } catch (err: any) {
+      return res.status(200).json({
+        success: true,
+        status: 'CANNOT_AUTO_VERIFY',
+        headline: '暂无法自动核验 · 网络或上游超时',
+        message: `核验请求异常：${err?.message || '请稍后重试并在交易所 App 核对跟单状态'}`,
+        checkedAt,
+      });
+    }
+  });
+
   app.post('/api/scout/monitor/reconcile', async (_req, res) => {
     try {
       const monitor = await scoutSignalMonitor.reconcileActiveTasksNow();
@@ -7991,7 +8695,17 @@ async function startServer() {
     res.flushHeaders?.();
 
     let closed = false;
-    const sendEvent = (kind: 'connected' | 'monitor' | 'live' | 'sim' | 'main_binance' | 'main_okx', data?: any) => {
+    const sendEvent = (
+      kind:
+        | 'connected'
+        | 'monitor'
+        | 'live'
+        | 'sim'
+        | 'scout_records'
+        | 'main_binance'
+        | 'main_okx',
+      data?: any
+    ) => {
       if (closed || res.writableEnded) return;
       try {
         res.write(`data: ${JSON.stringify({ kind, ts: Date.now(), ...(data !== undefined ? { data } : {}) })}\n\n`);
@@ -8004,6 +8718,7 @@ async function startServer() {
     });
     const unsubLive = scoutLiveBridge.onChange(() => sendEvent('live'));
     const unsubSim = scoutSimulationEngine.onChange(() => sendEvent('sim'));
+    const unsubRecords = scoutAccountLedger.onChange(() => sendEvent('scout_records'));
     const mainSseCb = (kind: 'main_binance' | 'main_okx', payload?: any) => sendEvent(kind, payload);
     mainAccountSseListeners.add(mainSseCb);
     const keepaliveTimer = setInterval(() => {
@@ -8022,10 +8737,78 @@ async function startServer() {
       unsubMonitor();
       unsubLive();
       unsubSim();
+      unsubRecords();
     };
 
     req.on('close', cleanup);
     res.on('close', cleanup);
+  });
+
+  // 📒 侦察兵跟单号自身交易数据记录接口（严格独立，绝不读取/混入带单员数据）
+  app.get('/api/scout/account-records', (req, res) => {
+    try {
+      const scoutId = req.query?.scoutId ? String(req.query.scoutId).trim() : '';
+      if (!scoutId) {
+        return res.status(400).json({ success: false, error: '缺少侦察兵参数 scoutId' });
+      }
+      const rawCat = req.query?.category ? String(req.query.category).trim().toUpperCase() : 'ALL';
+      const validCats = new Set(['ALL', 'FILL', 'POSITION_CHANGE', 'INCOME_PNL', 'BALANCE_CHANGE']);
+      const category = (validCats.has(rawCat) ? rawCat : 'ALL') as ScoutAccountRecordCategory | 'ALL';
+      return res.json({
+        success: true,
+        ...scoutAccountLedger.getRecordsForScout(scoutId, category),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '获取侦察兵自身交易记录失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/account-records/sync', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const scoutId = body.scoutId ? String(body.scoutId).trim() : '';
+      if (!scoutId) {
+        return res.status(400).json({ success: false, error: '缺少侦察兵参数 scoutId' });
+      }
+      const rawEx = body.exchange ? String(body.exchange).trim().toUpperCase() : '';
+      const exchange = rawEx === 'BINANCE' || rawEx === 'OKX' ? rawEx : undefined;
+      const result = await scoutSignalMonitor.syncScoutOwnAccountRecords({
+        scoutId,
+        scoutName: body.scoutName ? String(body.scoutName).trim() : undefined,
+        exchange,
+        apiKey: typeof body.apiKey === 'string' ? sanitizeApiCredential(body.apiKey) : undefined,
+        apiSecret: typeof body.apiSecret === 'string' ? sanitizeApiCredential(body.apiSecret) : undefined,
+        passphrase: typeof body.passphrase === 'string' ? String(body.passphrase).trim() : undefined,
+      });
+      return res.json({ success: true, ...result });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        error: err?.message || '同步侦察兵自身交易记录失败',
+      });
+    }
+  });
+
+  app.post('/api/scout/account-records/clear', (req, res) => {
+    try {
+      const scoutId = req.body?.scoutId ? String(req.body.scoutId).trim() : '';
+      if (!scoutId) {
+        return res.status(400).json({ success: false, error: '缺少侦察兵参数 scoutId' });
+      }
+      scoutAccountLedger.clearScoutRecords(scoutId);
+      return res.json({
+        success: true,
+        ...scoutAccountLedger.getRecordsForScout(scoutId),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || '清空侦察兵交易记录失败',
+      });
+    }
   });
 
   app.get('/api/scout/simulation/report', (req, res) => {

@@ -1891,36 +1891,56 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                 );
                                             })() : (
                                                 <>
-                                                    <div className="font-bold text-slate-200">
-                                                        <span className="text-[10px] font-sans font-normal text-cyan-300/90 mr-1">
-                                                            {isRefill ? '加仓价值' : '开仓价值'}
-                                                        </span>
-                                                        {(() => {
-                                                            // 1. 补仓/子单记录：优先展示本次订单实际发生的真实 USDT 价值
-                                                            if (isRefill || isCut || !!log.parent_entry_id) {
-                                                                if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
-                                                                    return `${log.cost_usdt.toFixed(2)} U`;
-                                                                }
-                                                                if (log.current_amount !== undefined && log.entry_price) {
-                                                                    return `${(log.current_amount * log.entry_price).toFixed(2)} U`;
-                                                                }
-                                                                return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
-                                                            }
-                                                            // 2. 主新开仓位条目：优先展示初始开仓成本 cost_usdt
-                                                            if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
-                                                                return `${log.cost_usdt.toFixed(2)} U`;
-                                                            }
-                                                            if (activePos && log.status === 'OPEN') {
-                                                                const remainingCost = (activePos.amount ?? 0) * (activePos.entryPrice || log.entry_price || 1);
-                                                                return `${remainingCost.toFixed(2)} U`;
-                                                            }
-                                                            if (log.status === 'OPEN' && log.current_amount !== undefined && log.entry_price) {
-                                                                const remainingCost = log.current_amount * log.entry_price;
-                                                                return `${remainingCost.toFixed(2)} U`;
-                                                            }
-                                                            return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
-                                                        })()}
-                                                    </div>
+                                                    {(() => {
+                                                        const legRemaining = (!isRefill && !isCut && !log.parent_entry_id)
+                                                            ? classified?.hedgeRemainingDisplay
+                                                            : undefined;
+                                                        if (legRemaining?.hasPartialCutWithRemaining) {
+                                                            return (
+                                                                <div className="font-bold text-slate-200">
+                                                                    <span className="text-[10px] font-sans font-normal text-amber-300/90 mr-1">
+                                                                        剩余仓位
+                                                                    </span>
+                                                                    <span>{legRemaining.primaryText}</span>
+                                                                    <span className="text-[10px] font-sans font-normal text-orange-300/90 ml-1">
+                                                                        （{legRemaining.cutNoteText}）
+                                                                    </span>
+                                                                </div>
+                                                            );
+                                                        }
+                                                        return (
+                                                            <div className="font-bold text-slate-200">
+                                                                <span className="text-[10px] font-sans font-normal text-cyan-300/90 mr-1">
+                                                                    {isRefill ? '加仓价值' : '开仓价值'}
+                                                                </span>
+                                                                {(() => {
+                                                                    // 1. 补仓/子单记录：优先展示本次订单实际发生的真实 USDT 价值
+                                                                    if (isRefill || isCut || !!log.parent_entry_id) {
+                                                                        if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
+                                                                            return `${log.cost_usdt.toFixed(2)} U`;
+                                                                        }
+                                                                        if (log.current_amount !== undefined && log.entry_price) {
+                                                                            return `${(log.current_amount * log.entry_price).toFixed(2)} U`;
+                                                                        }
+                                                                        return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
+                                                                    }
+                                                                    // 2. 主新开仓位条目：优先展示初始开仓成本 cost_usdt
+                                                                    if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
+                                                                        return `${log.cost_usdt.toFixed(2)} U`;
+                                                                    }
+                                                                    if (activePos && log.status === 'OPEN') {
+                                                                        const remainingCost = (activePos.amount ?? 0) * (activePos.entryPrice || log.entry_price || 1);
+                                                                        return `${remainingCost.toFixed(2)} U`;
+                                                                    }
+                                                                    if (log.status === 'OPEN' && log.current_amount !== undefined && log.entry_price) {
+                                                                        const remainingCost = log.current_amount * log.entry_price;
+                                                                        return `${remainingCost.toFixed(2)} U`;
+                                                                    }
+                                                                    return `${(log.cost_usdt ?? 0).toFixed(2)} U`;
+                                                                })()}
+                                                            </div>
+                                                        );
+                                                    })()}
                                                     {(() => {
                                                         if (isRefill || isCut || !!log.parent_entry_id) {
                                                             if (log.current_amount !== undefined && log.current_amount !== null) {
@@ -2407,7 +2427,9 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     <span>
                                                         {subLog.status === 'CLOSED'
                                                             ? `平仓成交额 ${getCloseTurnoverUsdt(subLog).toFixed(2)} U (开仓成本 ${getEffectiveSliceCostUsdt(subLog).toFixed(2)} U) | 均价 ${(subLog.entry_price || 0).toFixed(6)} → ${(subLog.exit_price || 0).toFixed(6)}`
-                                                            : `开仓价值 ${(subLog.cost_usdt || 0).toFixed(2)} U | 开仓价 ${(subLog.entry_price || 0).toFixed(6)}`}
+                                                            : (subCls?.hedgeRemainingDisplay?.hasPartialCutWithRemaining
+                                                                ? `剩余仓位 ${subCls.hedgeRemainingDisplay.combinedText} | 开仓价 ${(subLog.entry_price || 0).toFixed(6)}`
+                                                                : `开仓价值 ${(subLog.cost_usdt || 0).toFixed(2)} U | 开仓价 ${(subLog.entry_price || 0).toFixed(6)}`)}
                                                     </span>
                                                     <span className="text-slate-500">
                                                         {subLog.binance_order_id ? `订单号: ${subLog.binance_order_id}` : `ID: ${String(subLog.entry_id).slice(-8)}`}
@@ -2695,20 +2717,37 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                              <div><span className="text-xs text-slate-500">开仓均价</span><p className="font-mono text-white">{(selectedLog.entry_price ?? 0).toFixed(8)}</p></div>
                              <div><span className="text-xs text-slate-500">平仓价</span><p className="font-mono text-white">{selectedLog.exit_price?.toFixed(8) || '-'}</p></div>
                         </div>
-                        {selectedLog.status !== 'CLOSED' && (
-                            <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
-                                <div>
-                                    <span className="text-xs text-slate-500">开仓价值</span>
-                                    <p className="font-mono font-bold text-slate-200">{(selectedLog.cost_usdt || 0).toFixed(2)} U</p>
-                                </div>
-                                {selectedLog.current_amount !== undefined && selectedLog.current_amount > 0 && (
+                        {selectedLog.status !== 'CLOSED' && (() => {
+                            const selectedCls = getLogClassification(selectedLog);
+                            const selectedRemaining = !selectedLifecycle ? selectedCls?.hedgeRemainingDisplay : undefined;
+                            const showPartialCut = Boolean(selectedRemaining?.hasPartialCutWithRemaining);
+                            const displayQty = selectedCls?.matchedLivePosition?.amount ?? selectedLog.current_amount;
+                            return (
+                                <div className="grid grid-cols-2 gap-4 bg-slate-800/50 p-2 rounded border border-slate-700">
                                     <div>
-                                        <span className="text-xs text-slate-500">持仓/变动数量</span>
-                                        <p className="font-mono text-slate-300">{selectedLog.current_amount.toFixed(4)}</p>
+                                        <span className="text-xs text-slate-500">
+                                            {showPartialCut ? '剩余仓位价值' : '开仓价值'}
+                                        </span>
+                                        {showPartialCut && selectedRemaining ? (
+                                            <p className="font-mono font-bold text-slate-200">
+                                                {selectedRemaining.primaryText}
+                                                <span className="text-xs font-sans font-normal text-orange-300/90 ml-1">
+                                                    （{selectedRemaining.cutNoteText}）
+                                                </span>
+                                            </p>
+                                        ) : (
+                                            <p className="font-mono font-bold text-slate-200">{(selectedLog.cost_usdt || 0).toFixed(2)} U</p>
+                                        )}
                                     </div>
-                                )}
-                            </div>
-                        )}
+                                    {displayQty !== undefined && displayQty > 0 && (
+                                        <div>
+                                            <span className="text-xs text-slate-500">持仓/变动数量</span>
+                                            <p className="font-mono text-slate-300">{displayQty.toFixed(4)}</p>
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })()}
                         {selectedLog.status === 'CLOSED' && (() => {
                             const effectiveCost = getEffectiveSliceCostUsdt(selectedLog);
                             const closeTurnover = getCloseTurnoverUsdt(selectedLog);

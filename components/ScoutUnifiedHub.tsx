@@ -38,6 +38,8 @@ import {
   normalizeFollowTargets,
   normalizeScoutRemark,
   parseScoutTargetKey,
+  PrivateFollowVerifyResult,
+  PrivateFollowVerifyStatus,
   resolveLockedMultiTraderScout,
   resolveScoutLockedExchange,
   SameSymbolMultiTraderMode,
@@ -46,7 +48,7 @@ import {
   ScoutExchangeType,
   ScoutLeadInfo,
 } from '../src/copySignal/copySignalTypes';
-import { SystemSettings } from '../types';
+import { Position, SystemSettings, TradeLog } from '../types';
 import {
   LeadTraderSearchModal,
   RadarScoutSlotOption,
@@ -141,11 +143,50 @@ export interface ScoutUnifiedHubProps {
   systemSettings?: SystemSettings;
   onUpdateSystemSetting?: (key: keyof SystemSettings, value: any) => void;
   allowMinimize?: boolean;
+  activePositions?: Position[];
+  activeTradeLogs?: TradeLog[];
+  realPrices?: Record<string, number>;
 }
 
 const SCOUT_MINIMIZED_KEY = 'SCOUT_MODAL_MINIMIZED';
 const SCOUT_SELECTED_ID_KEY = 'SAVIOR_SCOUT_SELECTED_ID_V1';
 const SCOUT_SELECTED_ID_UPDATED_EVENT = 'SCOUT_SELECTED_ID_UPDATED';
+
+const SYNC_MIN_INTERVAL_MS = 2500;
+const SYNC_DEBOUNCE_MS = 900;
+const SYNC_TIMEOUT_MS = 18000;
+const SYNC_RECONCILE_TIMEOUT_MS = 22000;
+const SYNC_429_BASE_COOLDOWN_MS = 10000;
+const SYNC_429_MAX_COOLDOWN_MS = 60000;
+const SYNC_TRANSIENT_BASE_BACKOFF_MS = 5000;
+const SYNC_TRANSIENT_MAX_BACKOFF_MS = 30000;
+const SYNC_BANNER_FAIL_THRESHOLD = 2;
+const SYNC_ERROR_THROTTLE_MS = 8000;
+const REPORT_MIN_INTERVAL_MS = 4000;
+const REPORT_TIMEOUT_MS = 18000;
+const REPORT_429_BASE_COOLDOWN_MS = 10000;
+const REPORT_429_MAX_COOLDOWN_MS = 60000;
+const REPORT_TRANSIENT_BASE_BACKOFF_MS = 5000;
+const REPORT_TRANSIENT_MAX_BACKOFF_MS = 25000;
+const REPORT_BANNER_FAIL_THRESHOLD = 2;
+const REPORT_POLL_INTERVAL_MS = 10000;
+const SSE_FRESH_SKIP_POLL_MS = 12000;
+
+function parseRetryAfterMs(resp: Response): number | null {
+  const raw = resp.headers?.get?.('Retry-After');
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(SYNC_429_MAX_COOLDOWN_MS, Math.ceil(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(SYNC_429_MAX_COOLDOWN_MS, delta);
+  }
+  return null;
+}
 
 function broadcastScoutMinimized(minimized: boolean): void {
   try {
@@ -189,6 +230,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   systemSettings,
   onUpdateSystemSetting,
   allowMinimize = false,
+  activePositions,
+  activeTradeLogs,
+  realPrices,
 }) => {
   const instanceId = useId();
   const [activeZone, setActiveZone] = useState<ScoutWorkflowZone>(() =>
@@ -281,6 +325,28 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const pendingExtrasSaveRef = useRef<boolean>(false);
   const pendingSelectedSaveRef = useRef<boolean>(false);
 
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const lastSyncAttemptAtRef = useRef<number>(0);
+  const lastSyncedSignatureRef = useRef<string>('');
+  const syncPendingTimerRef = useRef<number | null>(null);
+  const syncQueuedForceRef = useRef<boolean>(false);
+  const syncRateLimitUntilRef = useRef<number>(0);
+  const syncConsecutive429Ref = useRef<number>(0);
+  const syncTransientBackoffUntilRef = useRef<number>(0);
+  const syncConsecutiveFailRef = useRef<number>(0);
+  const lastSyncErrorTextRef = useRef<string>('');
+  const lastSyncErrorShownAtRef = useRef<number>(0);
+
+  const reportInFlightRef = useRef<Promise<void> | null>(null);
+  const lastReportAtRef = useRef<number>(0);
+  const reportRateLimitUntilRef = useRef<number>(0);
+  const reportConsecutive429Ref = useRef<number>(0);
+  const reportTransientBackoffUntilRef = useRef<number>(0);
+  const reportConsecutiveFailRef = useRef<number>(0);
+  const lastMonitorSnapshotAtRef = useRef<number>(0);
+  const reportPendingTimerRef = useRef<number | null>(null);
+  const lastOpenFetchedScoutIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
@@ -288,6 +354,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       }
       if (inviteTimerRef.current !== null) {
         window.clearTimeout(inviteTimerRef.current);
+      }
+      if (syncPendingTimerRef.current !== null) {
+        window.clearTimeout(syncPendingTimerRef.current);
+        syncPendingTimerRef.current = null;
+      }
+      if (reportPendingTimerRef.current !== null) {
+        window.clearTimeout(reportPendingTimerRef.current);
+        reportPendingTimerRef.current = null;
       }
     };
   }, []);
@@ -474,10 +548,34 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const [monitorSyncError, setMonitorSyncError] = useState<string | null>(null);
 
+  const reportSyncErrorThrottled = useCallback((text: string, force = false) => {
+    const now = Date.now();
+    if (
+      !force &&
+      text === lastSyncErrorTextRef.current &&
+      now - lastSyncErrorShownAtRef.current < SYNC_ERROR_THROTTLE_MS
+    ) {
+      return;
+    }
+    lastSyncErrorTextRef.current = text;
+    lastSyncErrorShownAtRef.current = now;
+    setMonitorSyncError(text);
+  }, []);
+
   const applyMonitorSnapshotPayload = useCallback((monJson: any) => {
     if (!monJson) return;
+    lastMonitorSnapshotAtRef.current = Date.now();
+    reportConsecutiveFailRef.current = 0;
+    reportTransientBackoffUntilRef.current = 0;
     setMonitorSnapshot(monJson);
-    setMonitorSyncError(null);
+    // 同步接口处于 HTTP 429 退避冷却期或连续同步失败期间，不提前清掉告警提示，避免报错条反复闪烁
+    if (
+      Date.now() >= syncRateLimitUntilRef.current &&
+      syncConsecutiveFailRef.current < SYNC_BANNER_FAIL_THRESHOLD
+    ) {
+      setMonitorSyncError(null);
+      lastSyncErrorTextRef.current = '';
+    }
     dualExchangeWsClient.ingestBackendSnapshot(monJson);
     // 将后台 HIDDEN_API 探测到的最新余额、资金账户余额、探测轨迹与实时持仓回写至前端 store，避免界面停留旧持仓或旧 0.00
     if (Array.isArray(monJson.tasks)) {
@@ -626,58 +724,192 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     }
   }, []);
 
-  const fetchMonitorAndSimReport = useCallback(async (targetScoutId: string) => {
-    try {
-      const [monSettled, simSettled, liveSettled] = await Promise.allSettled([
-        resilientFetch('/api/scout/monitor/state', { timeoutMs: 10000, retries: 2 }),
-        resilientFetch(
-          `/api/scout/simulation/report${
-            targetScoutId ? `?scoutId=${encodeURIComponent(targetScoutId)}` : ''
-          }`,
-          { timeoutMs: 10000, retries: 1, skipHealthProbeOnFail: true }
-        ),
-        resilientFetch('/api/scout/live/state', {
-          timeoutMs: 10000,
-          retries: 1,
-          skipHealthProbeOnFail: true,
-        }),
-      ]);
-
-      if (monSettled.status === 'fulfilled') {
-        const monResp = monSettled.value;
-        const monJson = await monResp.json().catch(() => null);
-        if (monResp.ok && monJson?.success) {
-          applyMonitorSnapshotPayload(monJson);
-        } else {
-          setMonitorSyncError(monJson?.error || `获取采集器状态失败 (HTTP ${monResp.status})`);
+  const fetchMonitorAndSimReport = useCallback(
+    async (targetScoutId: string, options?: { manual?: boolean }) => {
+      const isManual = Boolean(options?.manual);
+      const now = Date.now();
+      if (now < reportRateLimitUntilRef.current) {
+        return;
+      }
+      if (!isManual && now < reportTransientBackoffUntilRef.current) {
+        return;
+      }
+      if (isManual) {
+        reportTransientBackoffUntilRef.current = 0;
+      }
+      if (reportInFlightRef.current) {
+        return reportInFlightRef.current;
+      }
+      const elapsed = now - lastReportAtRef.current;
+      if (!isManual && elapsed < REPORT_MIN_INTERVAL_MS) {
+        if (reportPendingTimerRef.current === null) {
+          const waitMs = Math.max(200, REPORT_MIN_INTERVAL_MS - elapsed);
+          reportPendingTimerRef.current = window.setTimeout(() => {
+            reportPendingTimerRef.current = null;
+            void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+          }, waitMs);
         }
-      } else {
-        setMonitorSyncError(
-          formatFetchErrorMessage(monSettled.reason, '轮询后台侦察兵监控状态网络异常')
-        );
+        return;
+      }
+      if (reportPendingTimerRef.current !== null) {
+        window.clearTimeout(reportPendingTimerRef.current);
+        reportPendingTimerRef.current = null;
       }
 
-      if (simSettled.status === 'fulfilled') {
-        const simResp = simSettled.value;
-        const simJson = await simResp.json().catch(() => null);
-        if (simResp.ok && simJson?.success) {
-          setSimEngineReport(simJson);
-        }
-      }
-      if (liveSettled.status === 'fulfilled') {
-        const liveResp = liveSettled.value;
-        const liveJson = await liveResp.json().catch(() => null);
-        if (liveResp.ok && liveJson?.success) {
-          setLiveBridgeState(liveJson);
-        }
-      }
-    } catch (err: any) {
-      setMonitorSyncError(formatFetchErrorMessage(err, '轮询后台侦察兵监控状态网络异常'));
-    }
-  }, [applyMonitorSnapshotPayload]);
+      lastReportAtRef.current = Date.now();
+      // SSE 近 12s 内已直推最新采集快照时，自动轮询跳过 monitor/state GET，降低后台并发压力
+      const skipMonitorHttp =
+        !isManual &&
+        lastMonitorSnapshotAtRef.current > 0 &&
+        Date.now() - lastMonitorSnapshotAtRef.current < SSE_FRESH_SKIP_POLL_MS;
 
-  const syncTasksToBackend = useCallback(async (forceReconcile = false) => {
-    try {
+      const task = (async () => {
+        try {
+          const [monSettled, simSettled, liveSettled] = await Promise.allSettled([
+            skipMonitorHttp
+              ? Promise.resolve(null)
+              : resilientFetch('/api/scout/monitor/state', {
+                  timeoutMs: REPORT_TIMEOUT_MS,
+                  retries: isManual ? 1 : 0,
+                  skipHealthProbeOnFail: !isManual,
+                }),
+            resilientFetch(
+              `/api/scout/simulation/report${
+                targetScoutId ? `?scoutId=${encodeURIComponent(targetScoutId)}` : ''
+              }`,
+              { timeoutMs: REPORT_TIMEOUT_MS, retries: 0, skipHealthProbeOnFail: true }
+            ),
+            resilientFetch('/api/scout/live/state', {
+              timeoutMs: REPORT_TIMEOUT_MS,
+              retries: 0,
+              skipHealthProbeOnFail: true,
+            }),
+          ]);
+
+          let hit429 = false;
+          let maxRetryAfterMs: number | null = null;
+          const recordIf429 = (resp: Response) => {
+            if (resp.status === 429) {
+              hit429 = true;
+              const parsed = parseRetryAfterMs(resp);
+              if (parsed !== null) {
+                maxRetryAfterMs = maxRetryAfterMs === null ? parsed : Math.max(maxRetryAfterMs, parsed);
+              }
+            }
+          };
+
+          let monOk = skipMonitorHttp;
+          if (!skipMonitorHttp) {
+            if (monSettled.status === 'fulfilled' && monSettled.value) {
+              const monResp = monSettled.value;
+              recordIf429(monResp);
+              const monJson = await monResp.json().catch(() => null);
+              if (monResp.ok && monJson?.success) {
+                monOk = true;
+                applyMonitorSnapshotPayload(monJson);
+              } else if (monResp.status !== 429 && Date.now() >= syncRateLimitUntilRef.current) {
+                reportConsecutiveFailRef.current += 1;
+                const backoffMs = Math.min(
+                  REPORT_TRANSIENT_MAX_BACKOFF_MS,
+                  REPORT_TRANSIENT_BASE_BACKOFF_MS *
+                    Math.pow(2, Math.max(0, reportConsecutiveFailRef.current - 1))
+                );
+                reportTransientBackoffUntilRef.current = Date.now() + backoffMs;
+                if (isManual || reportConsecutiveFailRef.current >= REPORT_BANNER_FAIL_THRESHOLD) {
+                  reportSyncErrorThrottled(
+                    monJson?.error || `获取采集器状态失败 (HTTP ${monResp.status})`,
+                    isManual
+                  );
+                }
+              }
+            } else if (
+              monSettled.status === 'rejected' &&
+              Date.now() >= syncRateLimitUntilRef.current
+            ) {
+              reportConsecutiveFailRef.current += 1;
+              const backoffMs = Math.min(
+                REPORT_TRANSIENT_MAX_BACKOFF_MS,
+                REPORT_TRANSIENT_BASE_BACKOFF_MS *
+                  Math.pow(2, Math.max(0, reportConsecutiveFailRef.current - 1))
+              );
+              reportTransientBackoffUntilRef.current = Date.now() + backoffMs;
+              const sseRecentlyFresh =
+                lastMonitorSnapshotAtRef.current > 0 &&
+                Date.now() - lastMonitorSnapshotAtRef.current < SSE_FRESH_SKIP_POLL_MS;
+              if (
+                isManual ||
+                (reportConsecutiveFailRef.current >= REPORT_BANNER_FAIL_THRESHOLD &&
+                  !sseRecentlyFresh)
+              ) {
+                reportSyncErrorThrottled(
+                  formatFetchErrorMessage(monSettled.reason, '轮询后台侦察兵监控状态网络异常'),
+                  isManual
+                );
+              }
+            }
+          }
+
+          if (simSettled.status === 'fulfilled' && simSettled.value) {
+            const simResp = simSettled.value;
+            recordIf429(simResp);
+            const simJson = await simResp.json().catch(() => null);
+            if (simResp.ok && simJson?.success) {
+              setSimEngineReport(simJson);
+            }
+          }
+          if (liveSettled.status === 'fulfilled' && liveSettled.value) {
+            const liveResp = liveSettled.value;
+            recordIf429(liveResp);
+            const liveJson = await liveResp.json().catch(() => null);
+            if (liveResp.ok && liveJson?.success) {
+              setLiveBridgeState(liveJson);
+            }
+          }
+
+          if (hit429) {
+            reportConsecutive429Ref.current += 1;
+            const expCooldown = Math.min(
+              REPORT_429_MAX_COOLDOWN_MS,
+              REPORT_429_BASE_COOLDOWN_MS * Math.pow(2, Math.max(0, reportConsecutive429Ref.current - 1))
+            );
+            const cooldownMs = Math.max(expCooldown, maxRetryAfterMs ?? 0);
+            reportRateLimitUntilRef.current = Date.now() + cooldownMs;
+            reportSyncErrorThrottled(
+              `获取后台监控状态触发限流 (HTTP 429)，已自动退避 ${Math.ceil(cooldownMs / 1000)}s 后恢复`
+            );
+          } else if (monOk) {
+            reportConsecutive429Ref.current = 0;
+            reportRateLimitUntilRef.current = 0;
+            if (!skipMonitorHttp) {
+              reportConsecutiveFailRef.current = 0;
+              reportTransientBackoffUntilRef.current = 0;
+            }
+          }
+        } catch (err: any) {
+          reportConsecutiveFailRef.current += 1;
+          if (
+            Date.now() >= syncRateLimitUntilRef.current &&
+            (isManual || reportConsecutiveFailRef.current >= REPORT_BANNER_FAIL_THRESHOLD)
+          ) {
+            reportSyncErrorThrottled(
+              formatFetchErrorMessage(err, '轮询后台侦察兵监控状态网络异常'),
+              isManual
+            );
+          }
+        } finally {
+          reportInFlightRef.current = null;
+        }
+      })();
+
+      reportInFlightRef.current = task;
+      return task;
+    },
+    [applyMonitorSnapshotPayload, reportSyncErrorThrottled]
+  );
+
+  const syncTasksToBackend = useCallback(
+    async (forceReconcile = false, options?: { manual?: boolean }) => {
+      const isManual = Boolean(options?.manual);
       const state = copySignalStore.getState();
       const extras = loadProExtrasMap();
       const latestMainCtrl = loadMainAccountControl();
@@ -689,47 +921,201 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         latestMainCtrl
       );
 
-      const postSync = (withReconcile: boolean) =>
-        resilientFetch('/api/scout/monitor/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            runMode: state.globalConfig.runMode,
-            globalBlacklist: state.globalConfig.symbolBlacklist || [],
-            activeScoutId: selectedScoutIdRef.current,
-            mainControl: syncBundle.mainControlWithMeta,
-            scouts: syncBundle.taskPayloads,
-            ...(withReconcile ? { forceReconcile: true } : {}),
-          }),
-          timeoutMs: withReconcile ? 16000 : 10000,
-          retries: withReconcile ? 1 : 2,
-        });
+      // 仅对配置字段生成签名（排除运行态余额/持仓/探测轨迹与 activeScoutId），彻底阻断 SSE/快照回写导致的无限自触发循环
+      const payloadSignature = JSON.stringify({
+        runMode: state.globalConfig.runMode,
+        globalBlacklist: state.globalConfig.symbolBlacklist || [],
+        mainControl: syncBundle.mainControlWithMeta,
+        scouts: syncBundle.taskPayloads,
+      });
 
-      let resp: Response;
-      try {
-        resp = await postSync(forceReconcile);
-      } catch (firstErr) {
-        if (!forceReconcile) throw firstErr;
-        resp = await postSync(false);
-      }
-
-      const data = await resp.json().catch(() => null);
-      if (resp.ok && data?.success) {
-        if (data.monitor) {
-          applyMonitorSnapshotPayload(data.monitor);
+      const scheduleTrailingSync = (delayMs: number, withForce = false) => {
+        if (withForce) {
+          syncQueuedForceRef.current = true;
         }
-        if (data.simulation) setSimEngineReport(data.simulation);
-        setMonitorSyncError(null);
-      } else {
-        setMonitorSyncError(data?.error || `同步后台采集任务失败 (HTTP ${resp.status})`);
+        if (syncPendingTimerRef.current !== null) return;
+        syncPendingTimerRef.current = window.setTimeout(() => {
+          syncPendingTimerRef.current = null;
+          const queuedForce = syncQueuedForceRef.current;
+          syncQueuedForceRef.current = false;
+          void syncTasksToBackend(queuedForce);
+        }, Math.max(200, delayMs));
+      };
+
+      // 配置无变化且非强行对账/非手动重试时直接跳过，避免重复 POST 引发 HTTP 429
+      if (
+        !forceReconcile &&
+        !isManual &&
+        payloadSignature === lastSyncedSignatureRef.current
+      ) {
+        return;
       }
-    } catch (err: any) {
-      setMonitorSyncError(formatFetchErrorMessage(err, '同步后台采集任务网络异常'));
-    }
-  }, [applyMonitorSnapshotPayload]);
+
+      const now = Date.now();
+      // 处于 HTTP 429 冷却退避期内时拦截请求并确保冷却结束后单次自动恢复
+      if (now < syncRateLimitUntilRef.current) {
+        const remainMs = syncRateLimitUntilRef.current - now;
+        const remainSec = Math.max(1, Math.ceil(remainMs / 1000));
+        if (forceReconcile) syncQueuedForceRef.current = true;
+        scheduleTrailingSync(remainMs + 150, forceReconcile);
+        if (isManual) {
+          reportSyncErrorThrottled(
+            `同步后台采集任务处于限流冷却中 (HTTP 429)，请约 ${remainSec}s 后自动重试`,
+            true
+          );
+        }
+        return;
+      }
+
+      // 处于瞬时超时/网络异常退避期时，自动同步延后重试；手动「重试同步」立即放行
+      if (!isManual && now < syncTransientBackoffUntilRef.current) {
+        const remainMs = syncTransientBackoffUntilRef.current - now;
+        scheduleTrailingSync(remainMs + 150, forceReconcile);
+        return;
+      }
+      if (isManual) {
+        syncTransientBackoffUntilRef.current = 0;
+      }
+
+      // 正在请求中时合并并发调用，避免重复触发
+      if (syncInFlightRef.current) {
+        if (forceReconcile) syncQueuedForceRef.current = true;
+        return syncInFlightRef.current;
+      }
+
+      // 最小请求间隔节流
+      const elapsed = now - lastSyncAttemptAtRef.current;
+      if (!isManual && elapsed < SYNC_MIN_INTERVAL_MS) {
+        scheduleTrailingSync(SYNC_MIN_INTERVAL_MS - elapsed, forceReconcile);
+        return;
+      }
+
+      if (syncPendingTimerRef.current !== null) {
+        window.clearTimeout(syncPendingTimerRef.current);
+        syncPendingTimerRef.current = null;
+      }
+
+      lastSyncAttemptAtRef.current = Date.now();
+      const bodyPayload = {
+        runMode: state.globalConfig.runMode,
+        globalBlacklist: state.globalConfig.symbolBlacklist || [],
+        activeScoutId: selectedScoutIdRef.current,
+        mainControl: syncBundle.mainControlWithMeta,
+        scouts: syncBundle.taskPayloads,
+      };
+
+      const task = (async () => {
+        try {
+          const postSync = (withReconcile: boolean, retriesOverride?: number) =>
+            resilientFetch('/api/scout/monitor/sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...bodyPayload,
+                ...(withReconcile ? { forceReconcile: true } : {}),
+              }),
+              timeoutMs: withReconcile ? SYNC_RECONCILE_TIMEOUT_MS : SYNC_TIMEOUT_MS,
+              retries:
+                typeof retriesOverride === 'number'
+                  ? retriesOverride
+                  : withReconcile
+                    ? 0
+                    : 1,
+            });
+
+          let resp: Response;
+          try {
+            resp = await postSync(forceReconcile);
+          } catch (firstErr) {
+            if (!forceReconcile || Date.now() < syncRateLimitUntilRef.current) {
+              throw firstErr;
+            }
+            // 降级为非强制对账时仅做单次快速补发，避免叠加重试导致 60s+ 阻塞
+            resp = await postSync(false, 0);
+          }
+
+          const data = await resp.json().catch(() => null);
+          if (resp.ok && data?.success) {
+            syncConsecutive429Ref.current = 0;
+            syncRateLimitUntilRef.current = 0;
+            syncConsecutiveFailRef.current = 0;
+            syncTransientBackoffUntilRef.current = 0;
+            lastSyncedSignatureRef.current = payloadSignature;
+            lastSyncErrorTextRef.current = '';
+            setMonitorSyncError(null);
+            if (data.monitor) {
+              applyMonitorSnapshotPayload(data.monitor);
+            }
+            if (data.simulation) setSimEngineReport(data.simulation);
+          } else if (resp.status === 429) {
+            syncConsecutive429Ref.current += 1;
+            const retryAfterMs = parseRetryAfterMs(resp);
+            const expCooldown = Math.min(
+              SYNC_429_MAX_COOLDOWN_MS,
+              SYNC_429_BASE_COOLDOWN_MS * Math.pow(2, Math.max(0, syncConsecutive429Ref.current - 1))
+            );
+            const cooldownMs = Math.max(expCooldown, retryAfterMs ?? 0);
+            syncRateLimitUntilRef.current = Date.now() + cooldownMs;
+            reportSyncErrorThrottled(
+              `同步后台采集任务触发限流 (HTTP 429)，已自动退避 ${Math.ceil(cooldownMs / 1000)}s 后重试`,
+              true
+            );
+            scheduleTrailingSync(cooldownMs + 150, forceReconcile);
+          } else {
+            syncConsecutiveFailRef.current += 1;
+            const backoffMs = Math.min(
+              SYNC_TRANSIENT_MAX_BACKOFF_MS,
+              SYNC_TRANSIENT_BASE_BACKOFF_MS *
+                Math.pow(2, Math.max(0, syncConsecutiveFailRef.current - 1))
+            );
+            syncTransientBackoffUntilRef.current = Date.now() + backoffMs;
+            if (isManual || syncConsecutiveFailRef.current >= SYNC_BANNER_FAIL_THRESHOLD) {
+              reportSyncErrorThrottled(
+                data?.error || `同步后台采集任务失败 (HTTP ${resp.status})`,
+                isManual
+              );
+            }
+            scheduleTrailingSync(backoffMs + 150, forceReconcile);
+          }
+        } catch (err: any) {
+          syncConsecutiveFailRef.current += 1;
+          const backoffMs = Math.min(
+            SYNC_TRANSIENT_MAX_BACKOFF_MS,
+            SYNC_TRANSIENT_BASE_BACKOFF_MS *
+              Math.pow(2, Math.max(0, syncConsecutiveFailRef.current - 1))
+          );
+          syncTransientBackoffUntilRef.current = Date.now() + backoffMs;
+          if (isManual || syncConsecutiveFailRef.current >= SYNC_BANNER_FAIL_THRESHOLD) {
+            reportSyncErrorThrottled(
+              formatFetchErrorMessage(err, '同步后台采集任务网络异常'),
+              isManual
+            );
+          }
+          scheduleTrailingSync(backoffMs + 150, forceReconcile);
+        } finally {
+          syncInFlightRef.current = null;
+          if (
+            syncQueuedForceRef.current &&
+            Date.now() >= syncRateLimitUntilRef.current &&
+            Date.now() >= syncTransientBackoffUntilRef.current
+          ) {
+            scheduleTrailingSync(SYNC_MIN_INTERVAL_MS, true);
+          }
+        }
+      })();
+
+      syncInFlightRef.current = task;
+      return task;
+    },
+    [applyMonitorSnapshotPayload, reportSyncErrorThrottled]
+  );
 
   useEffect(() => {
-    if (!isVisible) return;
+    if (!isVisible) {
+      lastOpenFetchedScoutIdRef.current = null;
+      return;
+    }
+    lastOpenFetchedScoutIdRef.current = selectedScoutIdRef.current || '';
     void fetchLicenseStatus();
     void fetchReferralConfig();
     void syncTasksToBackend();
@@ -744,6 +1130,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   useEffect(() => {
     if (!isVisible || !selectedScoutId) return;
+    // 打开首帧已由上方 effect 拉取，避免挂载瞬间并发重复请求
+    if (lastOpenFetchedScoutIdRef.current === selectedScoutId) return;
+    lastOpenFetchedScoutIdRef.current = selectedScoutId;
     void fetchMonitorAndSimReport(selectedScoutId);
   }, [isVisible, selectedScoutId, fetchMonitorAndSimReport]);
 
@@ -751,7 +1140,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     if (!isVisible) return;
     const timer = window.setTimeout(() => {
       void syncTasksToBackend();
-    }, 350);
+    }, SYNC_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [
     isVisible,
@@ -814,7 +1203,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     });
     const interval = window.setInterval(() => {
       void fetchMonitorAndSimReport(selectedScoutIdRef.current);
-    }, 3000);
+    }, REPORT_POLL_INTERVAL_MS);
     return () => {
       unsubBus();
       unsubSse();
@@ -861,6 +1250,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         ...prev,
         [defaultId]: {
           ...DEFAULT_EXTRA_CONFIG,
+          runMode: 'SIMULATION',
           connectionMode: 'PUBLIC_DIRECT',
           uiExchange: 'OKX',
           lockedExchange: null,
@@ -1009,6 +1399,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       ...prev,
       [newId]: {
         ...DEFAULT_EXTRA_CONFIG,
+        runMode: 'SIMULATION',
         connectionMode: 'PUBLIC_DIRECT',
         uiExchange: 'OKX',
         lockedExchange: null,
@@ -1207,6 +1598,189 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     []
   );
 
+  // 🔎 [私域带单邀请码与实际跟单状态核验]: 调用后端真实交易所核验接口，同步持久化状态，严禁虚假成功
+  const handleVerifyPrivateFollowTarget = useCallback(
+    async (
+      scout: ScoutAccountConfig,
+      targetPayload: {
+        targetId?: string;
+        traderId: string;
+        nickname: string;
+        exchange: 'BINANCE' | 'OKX';
+        inviteCode?: string;
+        isPrivate?: boolean;
+        isPositionPublic?: boolean;
+      },
+      options?: { silentToast?: boolean; overrideConnectionMode?: ConnectionMode }
+    ): Promise<PrivateFollowVerifyResult | null> => {
+      const cleanTraderId = String(targetPayload.traderId || '').trim();
+      if (!cleanTraderId) return null;
+
+      const latestScout =
+        copySignalStore.getState().scouts.find((s) => s.id === scout.id) || scout;
+      const savedExtra = proExtrasMap[scout.id];
+      const connMode: ConnectionMode =
+        options?.overrideConnectionMode ||
+        savedExtra?.connectionMode ||
+        (latestScout.exchange === 'BINANCE_LEAD' ||
+        (!latestScout.apiKey && !latestScout.apiSecret)
+          ? 'PUBLIC_DIRECT'
+          : 'HIDDEN_API');
+      const cleanInviteCode = String(targetPayload.inviteCode || '').trim() || undefined;
+      const nickname = String(targetPayload.nickname || '').trim() || cleanTraderId;
+
+      const patchTargetVerifyState = (
+        verifyStatus: PrivateFollowVerifyStatus,
+        verifyMessage: string,
+        verifiedAt?: number,
+        matchedBy?: string
+      ) => {
+        const currentScout =
+          copySignalStore.getState().scouts.find((s) => s.id === scout.id) || latestScout;
+        const currentTargets = getScoutNormalizedTargets(currentScout, proExtrasMap[scout.id]);
+        const matchIdx = currentTargets.findIndex(
+          (t) =>
+            (targetPayload.targetId && t.targetId === targetPayload.targetId) ||
+            t.traderId === cleanTraderId
+        );
+        if (matchIdx < 0) return;
+
+        const updatedTargets = currentTargets.map((t, idx) =>
+          idx === matchIdx
+            ? {
+                ...t,
+                ...(cleanInviteCode ? { inviteCode: cleanInviteCode, isPrivate: true } : {}),
+                privateVerifyStatus: verifyStatus,
+                privateVerifyMessage: verifyMessage,
+                ...(verifiedAt ? { privateVerifiedAt: verifiedAt } : {}),
+                ...(matchedBy ? { privateVerifyMatchedBy: matchedBy } : {}),
+              }
+            : t
+        );
+
+        copySignalStore.updateScoutPatch(scout.id, {
+          followTargets: updatedTargets,
+        });
+
+        pendingExtrasSaveRef.current = true;
+        setProExtrasMap((prev) => {
+          const prevExtra = {
+            ...DEFAULT_EXTRA_CONFIG,
+            uiExchange:
+              currentScout.exchange === 'OKX' ? ('OKX' as const) : ('BINANCE' as const),
+            ...prev[scout.id],
+          };
+          const primaryActive =
+            updatedTargets.find((t) => t.status === 'ACTIVE') || updatedTargets[0];
+          return {
+            ...prev,
+            [scout.id]: {
+              ...prevExtra,
+              followTargets: updatedTargets,
+              ...(prevExtra.boundTrader &&
+              primaryActive &&
+              prevExtra.boundTrader.traderId === primaryActive.traderId
+                ? {
+                    boundTrader: {
+                      ...prevExtra.boundTrader,
+                      ...(cleanInviteCode ? { inviteCode: cleanInviteCode, isPrivate: true } : {}),
+                      privateVerifyStatus: primaryActive.privateVerifyStatus,
+                      privateVerifyMessage: primaryActive.privateVerifyMessage,
+                      ...(primaryActive.privateVerifiedAt
+                        ? { privateVerifiedAt: primaryActive.privateVerifiedAt }
+                        : {}),
+                    },
+                  }
+                : {}),
+            },
+          };
+        });
+      };
+
+      patchTargetVerifyState(
+        'VERIFYING',
+        '正在向交易所接口核验小号 API 通道与真实跟单状态...'
+      );
+
+      try {
+        const resp = await resilientFetch('/api/scout/verify-private-follow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            exchange: targetPayload.exchange,
+            traderId: cleanTraderId,
+            inviteCode: cleanInviteCode || '',
+            connectionMode: connMode,
+            apiKey: latestScout.apiKey,
+            apiSecret: latestScout.apiSecret,
+            passphrase: latestScout.passphrase,
+          }),
+          timeoutMs: 14000,
+          retries: 0,
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data?.success) {
+          const errMsg = data?.error || `核验请求失败 (HTTP ${resp.status})`;
+          const fallbackRes: PrivateFollowVerifyResult = {
+            status: 'CANNOT_AUTO_VERIFY',
+            headline: '暂无法自动核验',
+            message: errMsg,
+            checkedAt: Date.now(),
+          };
+          patchTargetVerifyState('CANNOT_AUTO_VERIFY', errMsg, fallbackRes.checkedAt);
+          if (!options?.silentToast) {
+            showToast('warn', `「${nickname}」${errMsg}`);
+          }
+          return fallbackRes;
+        }
+
+        const result: PrivateFollowVerifyResult = {
+          status: data.status || 'CANNOT_AUTO_VERIFY',
+          headline: String(data.headline || ''),
+          message: String(data.message || ''),
+          checkedAt: Number(data.checkedAt || Date.now()),
+          details: data.details,
+        };
+        patchTargetVerifyState(
+          result.status,
+          result.message,
+          result.checkedAt,
+          result.details?.matchedBy
+        );
+
+        if (!options?.silentToast) {
+          if (result.status === 'VERIFIED_FOLLOWING') {
+            showToast('success', `「${nickname}」${result.headline}：${result.message}`);
+          } else if (result.status === 'NOT_EFFECTIVE') {
+            showToast(
+              result.details?.okxSeenIp || /鉴权|-2015|501/.test(result.message)
+                ? 'error'
+                : 'warn',
+              `「${nickname}」${result.headline}：${result.message}`
+            );
+          } else {
+            showToast('warn', `「${nickname}」${result.headline}：${result.message}`);
+          }
+        }
+        return result;
+      } catch (err: any) {
+        const msg = formatFetchErrorMessage(err, '核验跟单状态网络异常');
+        const fallbackRes: PrivateFollowVerifyResult = {
+          status: 'CANNOT_AUTO_VERIFY',
+          headline: '暂无法自动核验 · 网络异常',
+          message: msg,
+          checkedAt: Date.now(),
+        };
+        patchTargetVerifyState('CANNOT_AUTO_VERIFY', msg, fallbackRes.checkedAt);
+        if (!options?.silentToast) {
+          showToast('warn', `「${nickname}」${msg}`);
+        }
+        return fallbackRes;
+      }
+    },
+    [proExtrasMap, getScoutNormalizedTargets, showToast]
+  );
+
   const commitBindTraderToScout = useCallback(
     (
       targetScout: ScoutAccountConfig,
@@ -1257,6 +1831,16 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         isPrivate: privateEval.isPrivate,
         ...(trader.inviteCode?.trim() ? { inviteCode: trader.inviteCode.trim() } : {}),
         ...(privateEval.reason ? { privateDetectReason: privateEval.reason } : {}),
+        ...(privateEval.isPrivate
+          ? {
+              privateVerifyStatus: privateEval.hasInviteCode
+                ? ('VERIFYING' as const)
+                : ('NEEDS_INVITE_CODE' as const),
+              privateVerifyMessage: privateEval.hasInviteCode
+                ? '已记录邀请码，正在自动核验实际跟单状态...'
+                : '私域带单待填邀请码；请点击「输入邀请码」并在交易所 App 受邀加入后再核验',
+            }
+          : {}),
       };
 
       let nextTargets: FollowTargetConfig[] = [];
@@ -1385,6 +1969,15 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           ...(primaryActive.privateDetectReason
             ? { privateDetectReason: primaryActive.privateDetectReason }
             : {}),
+          ...(primaryActive.privateVerifyStatus
+            ? { privateVerifyStatus: primaryActive.privateVerifyStatus }
+            : {}),
+          ...(primaryActive.privateVerifyMessage
+            ? { privateVerifyMessage: primaryActive.privateVerifyMessage }
+            : {}),
+          ...(primaryActive.privateVerifiedAt
+            ? { privateVerifiedAt: primaryActive.privateVerifiedAt }
+            : {}),
         },
       });
 
@@ -1392,10 +1985,38 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       setSearchAssignmentIntent({ mode: 'DEFAULT' });
 
       const activeCount = nextTargets.filter((t) => t.status === 'ACTIVE').length;
-      if (targetMode === 'HIDDEN_API' && !targetScout.apiKey.trim()) {
+      const exNameCn = trader.exchange === 'OKX' ? '欧易' : '币安';
+      if (privateEval.isPrivate && privateEval.hasInviteCode) {
+        void handleVerifyPrivateFollowTarget(
+          targetScout,
+          {
+            targetId: newTarget.targetId,
+            traderId: newTarget.traderId,
+            nickname: newTarget.nickname,
+            exchange: newTarget.exchange,
+            inviteCode: newTarget.inviteCode,
+            isPrivate: true,
+            isPositionPublic: newTarget.isPositionPublic,
+          },
+          { overrideConnectionMode: targetMode }
+        );
+      } else if (targetMode === 'HIDDEN_API' && !targetScout.apiKey.trim()) {
         showToast(
           'warn',
-          `已将【${trader.nickname}】挂载至「${formatScoutDisplayLabel(targetScout)}」，请前往 ① 账户与基建补全 ${trader.exchange} 小号只读 API 密钥`
+          privateEval.isPrivate
+            ? `已挂载私域带单【${trader.nickname}】至「${formatScoutDisplayLabel(targetScout)}」，请补全 ${trader.exchange} 小号只读 API，并${
+                privateEval.hasInviteCode
+                  ? `确认小号已在${exNameCn} App/Web 使用邀请码（${primaryActive.inviteCode}）加入跟单`
+                  : `点击「输入邀请码」后在${exNameCn} App/Web 受邀加入跟单`
+              }`
+            : `已将【${trader.nickname}】挂载至「${formatScoutDisplayLabel(targetScout)}」，请前往 ① 账户与基建补全 ${trader.exchange} 小号只读 API 密钥`
+        );
+      } else if (privateEval.isPrivate) {
+        showToast(
+          'warn',
+          privateEval.hasInviteCode
+            ? `已本地挂载私域带单【${trader.nickname}】（邀请码 ${primaryActive.inviteCode}）；注意：受限于${exNameCn}官方接口权限，程序不会自动在${exNameCn} App 中代为跟单，请确认小号已在${exNameCn} App/Web 受邀加入`
+            : `已本地挂载私域带单【${trader.nickname}】至「${formatScoutDisplayLabel(targetScout)}」，但${exNameCn} App 不会自动跟上！请先点击「输入邀请码」记录邀请码，并在${exNameCn} App/Web 用该小号受邀加入`
         );
       } else if (opts.action === 'ADD') {
         showToast(
@@ -1423,6 +2044,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       setSelectedScoutId,
       showToast,
       syncTasksToBackend,
+      handleVerifyPrivateFollowTarget,
     ]
   );
 
@@ -1576,6 +2198,16 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         isPrivate: privateEval.isPrivate,
         ...(trader.inviteCode?.trim() ? { inviteCode: trader.inviteCode.trim() } : {}),
         ...(privateEval.reason ? { privateDetectReason: privateEval.reason } : {}),
+        ...(privateEval.isPrivate
+          ? {
+              privateVerifyStatus: privateEval.hasInviteCode
+                ? ('VERIFYING' as const)
+                : ('NEEDS_INVITE_CODE' as const),
+              privateVerifyMessage: privateEval.hasInviteCode
+                ? '已记录邀请码，正在自动核验实际跟单状态...'
+                : '私域带单待填邀请码；请点击「输入邀请码」并在交易所 App 受邀加入后再核验',
+            }
+          : {}),
       };
 
       const newScout: ScoutAccountConfig = {
@@ -1612,12 +2244,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         wsStatus: 'DISCONNECTED',
       };
 
+      const newConnMode: ConnectionMode = trader.isPositionPublic ? 'PUBLIC_DIRECT' : 'HIDDEN_API';
       pendingExtrasSaveRef.current = true;
       setProExtrasMap((prev) => ({
         ...prev,
         [newId]: {
           ...DEFAULT_EXTRA_CONFIG,
-          connectionMode: trader.isPositionPublic ? 'PUBLIC_DIRECT' : 'HIDDEN_API',
+          runMode: 'SIMULATION',
+          connectionMode: newConnMode,
           uiExchange: trader.exchange,
           lockedExchange: trader.exchange,
           sameSymbolMultiTraderMode: sameMode,
@@ -1638,6 +2272,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             ...(targetItem.privateDetectReason
               ? { privateDetectReason: targetItem.privateDetectReason }
               : {}),
+            ...(targetItem.privateVerifyStatus
+              ? { privateVerifyStatus: targetItem.privateVerifyStatus }
+              : {}),
+            ...(targetItem.privateVerifyMessage
+              ? { privateVerifyMessage: targetItem.privateVerifyMessage }
+              : {}),
           },
           virtualCapitalUsdt: getDefaultVirtualCapitalByExchange(trader.exchange),
           virtualCapitalCustomized: false,
@@ -1651,10 +2291,32 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       setSelectedScoutId(newId);
       setPlatformConflictModal(null);
       setSearchAssignmentIntent({ mode: 'DEFAULT' });
-      showToast(
-        'success',
-        `已新建「${formatScoutDisplayLabel(newScout)}」并锁定 ${exLabel} 平台，成功挂载【${trader.nickname}】`
-      );
+      if (privateEval.isPrivate && privateEval.hasInviteCode) {
+        void handleVerifyPrivateFollowTarget(
+          newScout,
+          {
+            targetId: targetItem.targetId,
+            traderId: targetItem.traderId,
+            nickname: targetItem.nickname,
+            exchange: targetItem.exchange,
+            inviteCode: targetItem.inviteCode,
+            isPrivate: true,
+            isPositionPublic: targetItem.isPositionPublic,
+          },
+          { overrideConnectionMode: newConnMode }
+        );
+      } else {
+        showToast(
+          privateEval.isPrivate ? 'warn' : 'success',
+          privateEval.isPrivate
+            ? `已新建「${formatScoutDisplayLabel(newScout)}」并本地挂载私域带单【${trader.nickname}】；受限于${exLabel}官方 API 权限，请${
+                privateEval.hasInviteCode
+                  ? `确认小号已在${exLabel} App/Web 使用邀请码（${targetItem.inviteCode}）加入跟单`
+                  : `点击「输入邀请码」并在${exLabel} App/Web 受邀加入`
+              }`
+            : `已新建「${formatScoutDisplayLabel(newScout)}」并锁定 ${exLabel} 平台，成功挂载【${trader.nickname}】`
+        );
+      }
     },
     [
       storeState.scouts,
@@ -1663,6 +2325,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       openTierModal,
       setSelectedScoutId,
       showToast,
+      handleVerifyPrivateFollowTarget,
     ]
   );
 
@@ -1757,6 +2420,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         privateDetectReason: payload.privateDetectReason,
       });
 
+      const isPrivateTarget = Boolean(payload.isPrivate || privateEval.isPrivate);
       const nextTarget: FollowTargetConfig = {
         ...(existingMatch || {}),
         targetId: existingMatch?.targetId || `TRG_${cleanTraderId}`,
@@ -1770,9 +2434,19 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         status: existingMatch?.status || 'ACTIVE',
         addedAt: existingMatch?.addedAt || now,
         updatedAt: now,
-        isPrivate: payload.isPrivate || privateEval.isPrivate,
+        isPrivate: isPrivateTarget,
         inviteCode: cleanInviteCode,
         privateDetectReason: payload.isPrivate ? privateEval.reason : undefined,
+        ...(isPrivateTarget
+          ? {
+              privateVerifyStatus: cleanInviteCode
+                ? ('VERIFYING' as const)
+                : ('NEEDS_INVITE_CODE' as const),
+              privateVerifyMessage: cleanInviteCode
+                ? '已保存邀请码，正在自动核验实际跟单状态...'
+                : '尚未填写私域邀请码，请输入邀请码并在交易所 App 受邀加入后验证',
+            }
+          : {}),
       };
 
       let nextTargets: FollowTargetConfig[];
@@ -1830,21 +2504,53 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           ...(primaryActive.privateDetectReason
             ? { privateDetectReason: primaryActive.privateDetectReason }
             : {}),
+          ...(primaryActive.privateVerifyStatus
+            ? { privateVerifyStatus: primaryActive.privateVerifyStatus }
+            : {}),
+          ...(primaryActive.privateVerifyMessage
+            ? { privateVerifyMessage: primaryActive.privateVerifyMessage }
+            : {}),
+          ...(primaryActive.privateVerifiedAt
+            ? { privateVerifiedAt: primaryActive.privateVerifiedAt }
+            : {}),
         },
       });
 
-      if (nextTarget.isPrivate) {
+      if (nextTarget.isPrivate && nextTarget.inviteCode) {
+        void handleVerifyPrivateFollowTarget(
+          scout,
+          {
+            targetId: nextTarget.targetId,
+            traderId: nextTarget.traderId,
+            nickname: nextTarget.nickname,
+            exchange: nextTarget.exchange,
+            inviteCode: nextTarget.inviteCode,
+            isPrivate: true,
+            isPositionPublic: nextTarget.isPositionPublic,
+          },
+          { overrideConnectionMode: targetMode }
+        );
+      } else if (nextTarget.isPrivate) {
+        const exNameCn = payload.exchange === 'OKX' ? '欧易' : '币安';
         showToast(
-          nextTarget.inviteCode ? 'success' : 'warn',
-          nextTarget.inviteCode
-            ? `已保存私域带单【${cleanNickname}】并绑定邀请码（${nextTarget.inviteCode}），请确认小号已在交易所端受邀加入`
-            : `已将【${cleanNickname}】设为「私域带单」，当前暂未填写邀请码，建议补充邀请码或确认受邀状态`
+          'warn',
+          `已将【${cleanNickname}】设为「私域带单」，尚未填写邀请码，请点击「输入邀请码」填写并在${exNameCn} App/Web 受邀加入后验证`
         );
       } else {
         showToast('success', `已保存公域带单【${cleanNickname}】（${payload.exchange}）`);
       }
+      window.setTimeout(() => {
+        void syncTasksToBackend();
+      }, 60);
     },
-    [proExtrasMap, getScoutNormalizedTargets, updateScoutExtraById, showToast]
+    [
+      proExtrasMap,
+      getScoutNormalizedTargets,
+      updateScoutExtraById,
+      showToast,
+      syncTasksToBackend,
+      handleVerifyPrivateFollowTarget,
+    ]
   );
 
   const handleStopFollowTarget = useCallback(
@@ -2141,7 +2847,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   );
 
   const activeRunMode: 'SIMULATION' | 'LIVE' =
-    activeExtra.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+    activeExtra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
 
   const activeSimReport: SimScoutReportData | null = useMemo(() => {
     if (!activeScout || !simEngineReport) return null;
@@ -2243,6 +2949,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       const effectiveInitialPolicy: InitialPositionPolicy =
         saved.initialPositionPolicy === 'MARKET_CATCHUP' ? 'MARKET_CATCHUP' : 'IGNORE_OLD';
       const ignoreOld = effectiveInitialPolicy !== 'MARKET_CATCHUP';
+      const effectiveOldBetterPriceOnly = Boolean(saved.oldPositionBetterPriceOnly);
       const currentScouts = copySignalStore.getState().scouts;
       const lockedInfo = resolveLockedMultiTraderScout(currentScouts, proExtrasMap);
       const savedMainWithCoop = saveMainAccountControl(
@@ -2250,6 +2957,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           ...mainControl,
           scoutCooperationMode: effectiveCoopMode,
           initialPositionPolicy: effectiveInitialPolicy,
+          oldPositionBetterPriceOnly: effectiveOldBetterPriceOnly,
           lockedMultiScoutId: lockedInfo.lockedScoutId,
           lockedMultiScoutLabel: lockedInfo.lockedScout
             ? formatScoutDisplayLabel(lockedInfo.lockedScout)
@@ -2300,7 +3008,11 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       showToast(
         'success',
         `已保存「跟单号实盘开仓设置」（老数据策略：${
-          ignoreOld ? '仅跟新开仓 · 老数据不自动跟' : '老数据也自动跟'
+          ignoreOld
+            ? '仅跟新开仓 · 老数据不自动跟'
+            : effectiveOldBetterPriceOnly
+              ? '老数据也自动跟 · 仅更优价格跟进'
+              : '老数据也自动跟'
         }）`
       );
     },
@@ -2317,6 +3029,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         {
           ...globalOpenParams,
           initialPositionPolicy: saved.initialPositionPolicy,
+          oldPositionBetterPriceOnly: Boolean(
+            saved.oldPositionBetterPriceOnly ?? globalOpenParams.oldPositionBetterPriceOnly
+          ),
         },
         instanceId
       );
@@ -2718,20 +3433,35 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const handleRunModeSwitch = async (mode: 'SIMULATION' | 'LIVE') => {
     if (!activeScout) return;
+    const targetScout = activeScout;
+    const targetExtra = proExtrasMap[targetScout.id] || activeExtra;
     if (mode === 'SIMULATION') {
-      updateActiveExtra({ runMode: 'SIMULATION' });
+      const isTargetCurrentlyLive =
+        targetExtra.runMode === 'LIVE' ||
+        Boolean(
+          liveBridgeState?.graduatedScouts?.some(
+            (g) => g.scoutId === targetScout.id && g.active
+          )
+        );
+      if (!isTargetCurrentlyLive) {
+        if (targetExtra.runMode !== 'SIMULATION') {
+          updateScoutExtraById(targetScout, { runMode: 'SIMULATION' });
+        }
+        return;
+      }
+      updateScoutExtraById(targetScout, { runMode: 'SIMULATION' });
       try {
         const resp = await fetch('/api/scout/live/demote', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scoutId: activeScout.id }),
+          body: JSON.stringify({ scoutId: targetScout.id }),
         });
         const data = await resp.json().catch(() => null);
         if (resp.ok && data?.state) setLiveBridgeState(data.state);
       } catch {}
       showToast(
         'success',
-        `已将「${formatScoutDisplayLabel(activeScout)}」切回【模拟沙盒试运行】（存量实盘仓位仍保留独立风控保护）`
+        `已将「${formatScoutDisplayLabel(targetScout)}」切回【模拟沙盒试运行】（存量实盘仓位仍保留独立风控保护）`
       );
       return;
     }
@@ -2860,7 +3590,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       const extra = proExtrasMap[scout.id] || DEFAULT_EXTRA_CONFIG;
       const isPublic = extra.connectionMode === 'PUBLIC_DIRECT';
       const uiExchange = extra.uiExchange || (scout.exchange === 'OKX' ? 'OKX' : 'BINANCE');
+      const boundDisplay = getBoundLeadTraderDisplay(scout, extra);
       const leadPortfolioId = (
+        boundDisplay.leadTraderId ||
         scout.leadPortfolioId ||
         scout.leadTraderId ||
         extra.leadTraderId ||
@@ -3030,6 +3762,31 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               [scout.id]: { testing: false, ok: false, text: warnText },
             }));
             showToast('warn', warnText);
+          } else if (!isPublic && uiExchange === 'BINANCE' && posCount === 0) {
+            const copyBal =
+              typeof data.copyWalletUsdt === 'number' && Number.isFinite(data.copyWalletUsdt)
+                ? data.copyWalletUsdt
+                : null;
+            const rawWalletErr = data.walletBalanceError || data.binanceCopyDiagnostics?.walletBalanceError;
+            const walletErrStr = rawWalletErr
+              ? typeof rawWalletErr === 'string'
+                ? rawWalletErr
+                : `${rawWalletErr.code !== undefined ? `${rawWalletErr.code}: ` : ''}${String(rawWalletErr.msg || '')}`
+              : '';
+            let okText = `连接通畅 (${latencyMs}ms · 当前识别持仓 0 个)`;
+            let toastLevel: 'success' | 'warn' = 'success';
+            if (copyBal !== null && copyBal > 0) {
+              okText = `连接通畅 (${latencyMs}ms · 跟单子钱包 ${copyBal.toFixed(2)}U，普通合约 0 仓；币安只读 API 不返回跟单子钱包持仓)`;
+              toastLevel = 'warn';
+            } else if (walletErrStr) {
+              okText = `fapi 连接通畅 (${latencyMs}ms · 普通合约 0 仓；跟单子钱包查询受限: ${walletErrStr})`;
+              toastLevel = 'warn';
+            }
+            setVerifyStateMap((prev) => ({
+              ...prev,
+              [scout.id]: { testing: false, ok: true, text: okText },
+            }));
+            showToast(toastLevel, `「${formatScoutDisplayLabel(scout)}」${okText}`);
           } else {
             const okText = `连接通畅 (${latencyMs}ms · 当前识别持仓 ${posCount} 个)`;
             setVerifyStateMap((prev) => ({
@@ -3070,7 +3827,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     let skippedUnbound = 0;
     for (const s of storeState.scouts) {
       const ex = proExtrasMap[s.id] || DEFAULT_EXTRA_CONFIG;
-      const runMode = ex.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+      const runMode: 'SIMULATION' | 'LIVE' = ex.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
       if (runMode === 'LIVE') continue;
 
       const hasBinding = Boolean(
@@ -3109,7 +3866,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     } else {
       showToast('success', '所有已绑定的模拟侦察兵均已在运行中');
     }
-  }, [storeState.scouts, storeState.globalConfig.runMode, proExtrasMap, showToast]);
+  }, [storeState.scouts, proExtrasMap, showToast]);
 
   const handlePauseAll = useCallback(() => {
     let paused = 0;
@@ -3274,14 +4031,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const enabledScoutsCount = storeState.scouts.filter((s) => s.enabled).length;
   const simRunningCount = storeState.scouts.filter((s) => {
     const ex = proExtrasMap[s.id];
-    const rm = ex?.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+    const rm = ex?.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
     return s.enabled && rm === 'SIMULATION';
   }).length;
   const liveRunningCount =
     liveBridgeState?.usedLiveSlots ??
     storeState.scouts.filter((s) => {
       const ex = proExtrasMap[s.id];
-      const rm = ex?.runMode || storeState.globalConfig.runMode || 'SIMULATION';
+      const rm = ex?.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
       return s.enabled && rm === 'LIVE';
     }).length;
 
@@ -3636,8 +4393,8 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  void syncTasksToBackend();
-                  void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+                  void syncTasksToBackend(false, { manual: true });
+                  void fetchMonitorAndSimReport(selectedScoutIdRef.current, { manual: true });
                 }}
                 className="px-2.5 py-1 rounded-lg bg-rose-600/40 hover:bg-rose-600/60 text-white font-bold cursor-pointer"
               >
@@ -3758,8 +4515,33 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onDrainFollowTarget={handleDrainFollowTarget}
             onClearScoutPlatformTargets={handleClearScoutPlatformTargets}
             onUpsertFollowTarget={handleUpsertFollowTarget}
+            onVerifyPrivateFollowTarget={handleVerifyPrivateFollowTarget}
             onUpdateScoutSameSymbolMode={handleUpdateScoutSameSymbolMode}
             onUpdateScoutCooperationMode={handleUpdateScoutCooperationMode}
+            liveBridgeState={liveBridgeState}
+            simEngineReport={simEngineReport}
+            getMarkPrice={getMarkPrice}
+            onShowToast={showToast}
+            onRetrySync={() => {
+              void syncTasksToBackend(true, { manual: true });
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current, { manual: true });
+            }}
+            readOnlyPool={readOnlyPool}
+            activeMonitorTask={activeMonitorTask}
+            maxHiddenReadOnlyScouts={maxHiddenReadOnlyScouts}
+            hiddenApiScoutCount={hiddenApiScoutCount}
+            onConnectionModeSwitch={handleConnectionModeSwitch}
+            onSelectPoolAccount={handleSelectPoolAccountById}
+            onExchangeSwitch={handleExchangeSwitch}
+            updateActiveScout={updateActiveScout}
+            activeScoutIndex={activeScoutIndex}
+            activeRunMode={activeRunMode}
+            onBatchStartSimulation={handleBatchStartSimulation}
+            onPauseAll={handlePauseAll}
+            onApplyPreset={handleApplyPreset}
+            updateActiveExtra={updateActiveExtra}
+            activeLiveSlotsCount={liveBridgeState?.activeSlots.length ?? 0}
+            onEmergencyCloseAllLive={handleEmergencyCloseAllLive}
           />
         )}
 
@@ -3775,11 +4557,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             monitorSnapshot={monitorSnapshot}
             activeRunMode={activeRunMode}
             licenseStatus={licenseStatus}
-            maxLiveScouts={maxLiveScouts}
             maxHiddenReadOnlyScouts={maxHiddenReadOnlyScouts}
             hiddenApiScoutCount={hiddenApiScoutCount}
             antiLiqUnlocked={antiLiqUnlocked}
-            isGraduating={isGraduating}
             verifyState={verifyStateMap[activeScout.id]}
             onSelectScoutId={setSelectedScoutId}
             onBatchStartSimulation={handleBatchStartSimulation}
@@ -3787,7 +4567,6 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onConnectionModeSwitch={handleConnectionModeSwitch}
             onSelectPoolAccount={handleSelectPoolAccountById}
             onExchangeSwitch={handleExchangeSwitch}
-            onRunModeSwitch={handleRunModeSwitch}
             onApplyPreset={handleApplyPreset}
             onVerifyConnection={(scout) => void handleVerifyScoutConnection(scout)}
             onToggleRun={handleMasterToggleRun}
@@ -3801,10 +4580,67 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             liveBridgeState={liveBridgeState}
             simEngineReport={simEngineReport}
             getMarkPrice={getMarkPrice}
+            activePositions={activePositions}
+            activeTradeLogs={activeTradeLogs}
+            realPrices={realPrices}
             onShowToast={showToast}
+            systemSettings={systemSettings}
+            onUpdateSystemSetting={onUpdateSystemSetting}
+            mainControl={mainControl}
+            onSaveMainControl={handleSaveMainControl}
+            mainScoutSignalSource={mainControl.mainScoutSignalSource ?? 'LIVE_ONLY'}
+            onChangeMainScoutSignalSource={(mode) => {
+              const saved = saveMainAccountControl(
+                {
+                  ...mainControl,
+                  mainScoutSignalSource: mode,
+                },
+                instanceId
+              );
+              setMainControl(saved);
+              showToast(
+                'success',
+                mode === 'SIMULATION_ONLY'
+                  ? '主账号信号源已切换为【仅侦察兵模拟数据】（未改动主账号模式或 ② 区侦察兵状态）'
+                  : '主账号信号源已切换为【仅侦察兵实盘跟单数据】（未改动主账号模式或 ② 区侦察兵状态）'
+              );
+            }}
+            mainSimAllowedScoutIds={mainControl.mainSimAllowedScoutIds ?? []}
+            mainLiveAllowedScoutIds={mainControl.mainLiveAllowedScoutIds ?? []}
+            onChangeMainAllowedScoutIds={(mode, scoutIds) => {
+              const key = mode === 'LIVE' ? 'mainLiveAllowedScoutIds' : 'mainSimAllowedScoutIds';
+              const saved = saveMainAccountControl(
+                {
+                  ...mainControl,
+                  [key]: scoutIds,
+                },
+                instanceId
+              );
+              setMainControl(saved);
+              const modeLabel = mode === 'LIVE' ? '主账号实盘' : '主账号模拟';
+              showToast(
+                'success',
+                scoutIds.length === 0
+                  ? `${modeLabel}已恢复为【默认跟随全部侦察兵】（未暂停任何侦察兵）`
+                  : `${modeLabel}已指定仅跟随勾选的 ${scoutIds.length} 个侦察兵（其他侦察兵继续正常运行，不暂停）`
+              );
+            }}
+            mainSimScoutTypeMode={mainControl.mainSimScoutTypeMode ?? 'SINGLE'}
+            mainLiveScoutTypeMode={mainControl.mainLiveScoutTypeMode ?? 'SINGLE'}
+            onChangeMainScoutTypeMode={(mode, typeMode) => {
+              const key = mode === 'LIVE' ? 'mainLiveScoutTypeMode' : 'mainSimScoutTypeMode';
+              const saved = saveMainAccountControl(
+                {
+                  ...mainControl,
+                  [key]: typeMode,
+                },
+                instanceId
+              );
+              setMainControl(saved);
+            }}
             onRetrySync={() => {
-              void syncTasksToBackend(true);
-              void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+              void syncTasksToBackend(true, { manual: true });
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current, { manual: true });
             }}
           />
         )}
@@ -3834,8 +4670,8 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             getMarkPrice={getMarkPrice}
             monitorSyncError={monitorSyncError}
             onRetrySync={() => {
-              void syncTasksToBackend(true);
-              void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+              void syncTasksToBackend(true, { manual: true });
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current, { manual: true });
             }}
             onSelectScoutId={setSelectedScoutId}
             onRunModeSwitch={handleRunModeSwitch}
@@ -3933,6 +4769,19 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         initialViewTab={searchModalInitialTab}
         assignmentIntent={searchAssignmentIntent}
         onSelectTrader={handleSelectLeadTrader}
+        onVerifyPrivateFollow={(scoutId, trader, inviteCode) => {
+          const targetScout =
+            storeState.scouts.find((s) => s.id === scoutId) || activeScout;
+          if (!targetScout) return Promise.resolve(null);
+          return handleVerifyPrivateFollowTarget(targetScout, {
+            traderId: trader.traderId,
+            nickname: trader.nickname,
+            exchange: trader.exchange,
+            inviteCode,
+            isPrivate: Boolean(trader.isPrivate || inviteCode),
+            isPositionPublic: trader.isPositionPublic,
+          });
+        }}
         scoutSlots={radarScoutSlots}
         selectedScoutId={
           searchAssignmentIntent.mode !== 'DEFAULT' && searchAssignmentIntent.scoutId
