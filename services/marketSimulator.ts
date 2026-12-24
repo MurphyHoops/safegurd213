@@ -16,6 +16,16 @@ import { checkAutoReopenRules } from './rules/reopen_rules';
 import { ActionConfig } from '../components/Scanner/scannerTypes';
 import { debtManager } from './debtManager';
 import { recordFlightActionThrottled } from './flightRecorder';
+import {
+    StaircaseSimBridge,
+    SEVEN_NODE_LEG_B_PREFIX,
+    SEVEN_NODE_LEG_B_TAG,
+    type StaircaseLiveOrderRequest,
+    type StaircaseLiveOrderResult,
+} from './staircaseHedge/simBridge';
+import type { HedgeCycleState } from './staircaseHedge/strategyEngine';
+import { buildNodeThresholdsFromStartPct } from './staircaseHedge/sevenNodeCycle';
+import { normalizeFourTierVolatilityConfig } from './staircaseHedge/fourTierVolatility';
 
 export class MarketSimulator {
     private account: AccountData;
@@ -36,7 +46,10 @@ export class MarketSimulator {
     public onRealClose?: (position: Position, reason: string, customAmount?: number, ratio?: number) => Promise<void>;
     public onRealOpen?: (position: Position, quantity: number, reason: string) => Promise<void>;
     public onRealReopen?: (symbol: string, side: PositionSide, amountUsdt: number, reason: string, extraProps?: Partial<Position>) => Promise<void>;
+    public onRealStaircaseOrder?: (req: StaircaseLiveOrderRequest) => Promise<StaircaseLiveOrderResult>;
+    public onStaircaseStateSynced?: (symbol: string, state: HedgeCycleState) => void;
     public onLog?: (type: 'INFO' | 'SUCCESS' | 'WARNING' | 'DANGER', message: string, immediate?: boolean) => void;
+    public readonly staircaseSimBridge: StaircaseSimBridge = new StaircaseSimBridge();
     
     private lastHeartbeatTime: number = 0;
     private lastEmaCheckTime: number = 0;
@@ -1386,8 +1399,14 @@ export class MarketSimulator {
 
     public updateSettings(settings: AppSettings) {
         const oldRealTrading = this.settings.system?.realTrading;
+        const oldStaircaseEnabled = Boolean(this.settings.stopLoss?.staircaseAntiLiqEnabled);
         this.settings = this.deepMerge(this.settings, settings);
         const newRealTrading = this.settings.system?.realTrading;
+        const newStaircaseEnabled = Boolean(this.settings.stopLoss?.staircaseAntiLiqEnabled);
+
+        if (oldStaircaseEnabled && !newStaircaseEnabled) {
+            this.staircaseSimBridge.resetAll();
+        }
         
         if (oldRealTrading !== newRealTrading) {
             if (newRealTrading) {
@@ -1771,7 +1790,9 @@ export class MarketSimulator {
         }
 
         const currentCostUsdt = currentQty * (mainPosition.entryPrice || executionPrice);
-        const exactUsdtAmount = currentCostUsdt * (activeHedgeRatio / 100);
+        const exactUsdtAmount = (slSettings.staircaseAntiLiqEnabled && amount > 0 && reason?.includes('阶梯防爆'))
+            ? amount
+            : currentCostUsdt * (activeHedgeRatio / 100);
         const exactQty = executionPrice > 0 ? (exactUsdtAmount / executionPrice) : (currentQty * (activeHedgeRatio / 100));
 
         if (this.shouldDispatchExchangeOrder(mainPosition) && this.onRealHedge) {
@@ -1813,7 +1834,9 @@ export class MarketSimulator {
         };
         
         mainPosition.isHedged = true;
-        mainPosition.triggerReason = reason;
+        if (!(slSettings.staircaseAntiLiqEnabled && reason?.includes('阶梯防爆'))) {
+            mainPosition.triggerReason = reason;
+        }
         delete mainPosition.isUnshackled;
         mainPosition.hedgeRetries = (mainPosition.hedgeRetries || 0) + 1;
         // 🔒 清空对冲发生前的主仓历史波峰与旧断臂触发标记
@@ -2195,7 +2218,7 @@ export class MarketSimulator {
             // 必须且仅在防爆对冲开启、【对冲仓位盈利解套】（对冲浮盈覆盖总亏损）平仓出局且仓位已清空的条件下，才允许将原仓位复开！
             // 原主仓自身盈利（isMainProfitable）或对冲未盈利时，绝对严禁触发任何形式的复开！
             // -------------------------------------------------------------
-            if (isHedgeProfitable && !isMainProfitable) {
+            if (isHedgeProfitable && !isMainProfitable && !this.settings.stopLoss?.staircaseAntiLiqEnabled) {
                 if (this.settings.stopLoss.amputationReopenEnabled) {
                     const reopenReason = isAmputationProfitExit
                         ? `断臂求生对冲仓盈利解套自动复开`
@@ -3237,6 +3260,267 @@ export class MarketSimulator {
             }
             this.emitUpdate(true);
         }
+    }
+
+    /**
+     * 阶梯防爆解套还原专用：按精确数量部分减仓主仓（保留初始数量），结算对应比例盈亏并还原普通标记。
+     */
+    private trimMainPositionQuantity(
+        mainPos: Position,
+        closeQty: number,
+        execPrice: number,
+        reason: string
+    ): { filledQty: number; avgPrice: number; filledAmountU: number } | null {
+        const liveMain = this.positions.find(p => p.entryId === mainPos.entryId);
+        if (!liveMain || !(liveMain.amount > 0) || !(closeQty > 0) || !(execPrice > 0)) {
+            return null;
+        }
+        const safeKeepMin = 0.0001;
+        const actualCloseQty = Math.min(closeQty, Math.max(0, liveMain.amount - safeKeepMin));
+        if (!(actualCloseQty > 0)) {
+            return null;
+        }
+
+        const priceDelta = liveMain.side === PositionSide.LONG
+            ? execPrice - liveMain.entryPrice
+            : liveMain.entryPrice - execPrice;
+        const realizedPnl = priceDelta * actualCloseQty;
+        this.account.marginBalance += realizedPnl;
+        this.account.totalBalance = this.account.marginBalance;
+
+        liveMain.amount = Math.max(safeKeepMin, liveMain.amount - actualCloseQty);
+        liveMain.cost_usdt = Math.round(liveMain.amount * liveMain.entryPrice * 100) / 100;
+        liveMain.markPrice = execPrice;
+        liveMain.unrealizedPnL = priceDelta * liveMain.amount;
+        liveMain.unrealizedPnLPercentage = liveMain.entryPrice > 0
+            ? (priceDelta / liveMain.entryPrice) * 100
+            : 0;
+        liveMain.isHedged = false;
+        liveMain.isUnshackled = true;
+        delete liveMain.hedgeSignalTriggered;
+
+        const filledAmountU = Math.round(actualCloseQty * execPrice * 100) / 100;
+        this.addTradeEvent(
+            liveMain,
+            realizedPnl >= 0 ? '盈利平仓' : '止损平仓',
+            execPrice,
+            actualCloseQty,
+            reason,
+            realizedPnl
+        );
+        this.addLog(
+            realizedPnl >= 0 ? 'SUCCESS' : 'INFO',
+            `[阶梯防爆解套还原] ${liveMain.symbol} 部分清退新增主仓 ${actualCloseQty.toFixed(6)}，保留 ${liveMain.amount.toFixed(6)}，已实现 ${realizedPnl.toFixed(4)}U`
+        );
+        this.emitUpdate(true);
+        return { filledQty: actualCloseQty, avgPrice: execPrice, filledAmountU };
+    }
+
+    /**
+     * 阶梯防爆 7 节点专用：按金额砍仓原 A（节点 7 允许归零），精确扣减 qty 并结算实际亏损。
+     */
+    private cutMainAForSevenNode(
+        mainPos: Position,
+        cutAmountU: number,
+        execPrice: number,
+        reason: string
+    ): { filledQty: number; avgPrice: number; filledAmountU: number } | null {
+        const liveMain = this.positions.find(p => p.entryId === mainPos.entryId);
+        if (!liveMain || !(liveMain.amount > 0) || !(cutAmountU > 0) || !(execPrice > 0)) {
+            return null;
+        }
+        const curCostU = Number(liveMain.cost_usdt) > 0
+            ? Number(liveMain.cost_usdt)
+            : liveMain.amount * (liveMain.entryPrice || execPrice);
+        const actualCutU = Math.min(cutAmountU, curCostU);
+        const ratio = curCostU > 0 ? actualCutU / curCostU : 0;
+        const cutQty = ratio >= 0.9999 ? liveMain.amount : liveMain.amount * ratio;
+        if (!(cutQty > 0)) return null;
+
+        const priceDelta = liveMain.side === PositionSide.LONG
+            ? execPrice - liveMain.entryPrice
+            : liveMain.entryPrice - execPrice;
+        const realizedPnl = priceDelta * cutQty;
+        this.account.marginBalance += realizedPnl;
+        this.account.totalBalance = this.account.marginBalance;
+
+        const remainingQty = Math.max(0, liveMain.amount - cutQty);
+        this.addTradeEvent(
+            liveMain,
+            realizedPnl >= 0 ? '盈利平仓' : '止损平仓',
+            execPrice,
+            cutQty,
+            reason,
+            realizedPnl
+        );
+        if (remainingQty <= 0.0001) {
+            this.positions = this.positions.filter(p => p.entryId !== liveMain.entryId);
+        } else {
+            liveMain.amount = remainingQty;
+            liveMain.cost_usdt = Math.max(0, Math.round((curCostU - actualCutU) * 100) / 100);
+            liveMain.markPrice = execPrice;
+            liveMain.unrealizedPnL = priceDelta * remainingQty;
+            liveMain.unrealizedPnLPercentage = liveMain.entryPrice > 0
+                ? (priceDelta / liveMain.entryPrice) * 100
+                : 0;
+            liveMain.isHedged = true;
+        }
+        this.addLog('INFO', `[阶梯防爆7节点] ${liveMain.symbol} 砍仓原A ${actualCutU.toFixed(2)}U（剩余 ${remainingQty.toFixed(6)}），已实现 ${realizedPnl.toFixed(4)}U`);
+        this.emitUpdate(true);
+        return { filledQty: cutQty, avgPrice: execPrice, filledAmountU: Math.round(actualCutU * 100) / 100 };
+    }
+
+    /**
+     * 阶梯防爆 7 节点专用：独立子账本原 B 开仓/加仓（严禁与原 A 合并，直到触发合并/晋升条件）。
+     */
+    private openOrAddLegBForSevenNode(
+        symKey: string,
+        side: PositionSide,
+        addAmountU: number,
+        execPrice: number,
+        reason: string,
+        leverage: number,
+        exchange: 'BINANCE' | 'OKX'
+    ): { filledQty: number; avgPrice: number; filledAmountU: number } | null {
+        if (!(addAmountU > 0) || !(execPrice > 0)) return null;
+        const addQty = addAmountU / execPrice;
+        const existingB = this.positions.find(
+            p => normalizeSymbol(p.symbol) === symKey &&
+                p.side === side &&
+                !p.mainPositionId &&
+                (String(p.entryId || '').startsWith(SEVEN_NODE_LEG_B_PREFIX) || String(p.triggerReason || '').includes(SEVEN_NODE_LEG_B_TAG)) &&
+                p.amount > 0 &&
+                !p.isBeingClosed
+        );
+        if (existingB) {
+            const oldQty = Number(existingB.amount || 0);
+            const newQty = oldQty + addQty;
+            existingB.entryPrice = newQty > 0
+                ? (oldQty * existingB.entryPrice + addQty * execPrice) / newQty
+                : execPrice;
+            existingB.amount = newQty;
+            existingB.cost_usdt = Math.round(((Number(existingB.cost_usdt) || oldQty * existingB.entryPrice) + addAmountU) * 100) / 100;
+            existingB.markPrice = execPrice;
+            existingB.triggerReason = reason;
+            this.addTradeEvent(existingB, '补仓加码', execPrice, addQty, reason);
+            this.emitUpdate(true);
+            return { filledQty: addQty, avgPrice: execPrice, filledAmountU: Math.round(addAmountU * 100) / 100 };
+        }
+        const entryId = `${SEVEN_NODE_LEG_B_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const posB: Position = {
+            symbol: symKey,
+            side,
+            amount: addQty,
+            initialAmount: addQty,
+            entryPrice: execPrice,
+            markPrice: execPrice,
+            liquidationPrice: side === PositionSide.LONG ? execPrice * 0.5 : execPrice * 1.5,
+            unrealizedPnL: 0,
+            unrealizedPnLPercentage: 0,
+            entryId,
+            entryTime: Date.now(),
+            cost_usdt: Math.round(addAmountU * 100) / 100,
+            leverage,
+            exchange,
+            triggerReason: reason,
+        };
+        this.positions.push(posB);
+        this.addTradeEvent(posB, '策略开仓', execPrice, addQty, reason);
+        this.emitUpdate(true);
+        return { filledQty: addQty, avgPrice: execPrice, filledAmountU: Math.round(addAmountU * 100) / 100 };
+    }
+
+    /**
+     * 阶梯防爆 7 节点专用：解套还原时合并 B->A、节点 7 晋升 B 为普通 A，或节点 1/3/5 补足 A 至初始金额。
+     */
+    private mergeOrRestoreLegAForSevenNode(
+        symKey: string,
+        side: PositionSide,
+        mainPos: Position | null,
+        legBPos: Position | null,
+        restoreToAmountU: number | null,
+        promoteBToA: boolean,
+        execPrice: number,
+        reason: string
+    ): boolean {
+        const liveA = mainPos ? this.positions.find(p => p.entryId === mainPos.entryId && p.amount > 0) ?? null : null;
+        const liveB = legBPos ? this.positions.find(p => p.entryId === legBPos.entryId && p.amount > 0) ?? null : null;
+
+        if (promoteBToA && liveB) {
+            liveB.entryId = `MAIN_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            liveB.isHedged = false;
+            liveB.isUnshackled = true;
+            liveB.triggerReason = reason;
+            this.positions = this.positions.filter(p => !liveA || p.entryId !== liveA.entryId);
+            this.emitUpdate(true);
+            return true;
+        }
+
+        if (liveA && liveB) {
+            const totalQty = liveA.amount + liveB.amount;
+            const weightedEntry = totalQty > 0
+                ? (liveA.amount * liveA.entryPrice + liveB.amount * liveB.entryPrice) / totalQty
+                : liveA.entryPrice;
+            const costA = Number(liveA.cost_usdt) || liveA.amount * liveA.entryPrice;
+            const costB = Number(liveB.cost_usdt) || liveB.amount * liveB.entryPrice;
+            liveA.amount = totalQty;
+            liveA.entryPrice = weightedEntry;
+            liveA.cost_usdt = Math.round((costA + costB) * 100) / 100;
+            this.positions = this.positions.filter(p => p.entryId !== liveB.entryId);
+        }
+
+        if (liveA && restoreToAmountU && restoreToAmountU > 0 && execPrice > 0) {
+            const addQty = restoreToAmountU / execPrice;
+            const totalQty = liveA.amount + addQty;
+            liveA.entryPrice = totalQty > 0
+                ? (liveA.amount * liveA.entryPrice + addQty * execPrice) / totalQty
+                : execPrice;
+            liveA.amount = totalQty;
+            liveA.cost_usdt = Math.round(((Number(liveA.cost_usdt) || 0) + restoreToAmountU) * 100) / 100;
+            this.addTradeEvent(liveA, '补仓加码', execPrice, addQty, reason);
+        }
+
+        const target = liveA ?? (liveB && !promoteBToA ? liveB : null);
+        if (target) {
+            target.isHedged = false;
+            target.isUnshackled = true;
+            target.triggerReason = reason;
+            delete target.hedgeSignalTriggered;
+        }
+        this.emitUpdate(true);
+        return Boolean(target || (!liveA && !liveB && symKey && side));
+    }
+
+    /**
+     * 阶梯防爆 7 节点专用：节点 7 续行达标时全平该币 A/B/对冲 并新建原 A。
+     */
+    private fullClearAndReopenAForSevenNode(
+        symKey: string,
+        side: PositionSide,
+        reopenAmountU: number,
+        execPrice: number,
+        reason: string,
+        leverage: number,
+        exchange: 'BINANCE' | 'OKX'
+    ): boolean {
+        if (!(execPrice > 0)) return false;
+        const targets = this.positions.filter(p => normalizeSymbol(p.symbol) === symKey && p.amount > 0);
+        for (const p of targets) {
+            this.recordTradeLog(p, reason);
+        }
+        this.positions = this.positions.filter(p => normalizeSymbol(p.symbol) !== symKey);
+        if (!(reopenAmountU > 0)) {
+            this.emitUpdate(true);
+            return !this.positions.some(p => normalizeSymbol(p.symbol) === symKey && p.amount > 0);
+        }
+        this.openPosition(symKey, side, reopenAmountU, execPrice, undefined, undefined, undefined, {
+            isReopened: true,
+            leverage,
+            exchange,
+            triggerReason: reason,
+        });
+        this.emitUpdate(true);
+        return this.positions.some(p => normalizeSymbol(p.symbol) === symKey && p.side === side && p.amount > 0);
     }
 
     private recordTradeLog(p: Position, reason: string) {
@@ -5231,7 +5515,7 @@ export class MarketSimulator {
             }
 
             const hedgeSettings = this.settings.hedging;
-            if (!hedgeSettings.enabled) {
+            if (!hedgeSettings.enabled || this.settings.stopLoss?.staircaseAntiLiqEnabled) {
                 continue;
             }
 
@@ -5416,7 +5700,7 @@ export class MarketSimulator {
             }
 
             const hedgeSettings = this.settings.hedging;
-            if (!hedgeSettings || !hedgeSettings.enabled) continue;
+            if (!hedgeSettings || !hedgeSettings.enabled || this.settings.stopLoss?.staircaseAntiLiqEnabled) continue;
             if (hedgeSettings.triggerLossEnabled === false) continue;
 
             const entryValue = position.amount * position.entryPrice;
@@ -5468,6 +5752,292 @@ export class MarketSimulator {
         }
 
         // 4. Check Rescue Rules
+        if (this.settings.stopLoss?.staircaseAntiLiqEnabled) {
+            const simSymbols = new Map<string, Position[]>();
+            const liveSymbols = new Map<string, Position[]>();
+            for (const pos of this.positions) {
+                if (!pos || !pos.symbol || Number(pos.amount) <= 0 || pos.isBeingClosed || pos.isClosing) {
+                    continue;
+                }
+                const symKey = normalizeSymbol(pos.symbol);
+                if (this.shouldDispatchExchangeOrder(pos)) {
+                    const liveList = liveSymbols.get(symKey) || [];
+                    liveList.push(pos);
+                    liveSymbols.set(symKey, liveList);
+                    continue;
+                }
+                const list = simSymbols.get(symKey) || [];
+                list.push(pos);
+                simSymbols.set(symKey, list);
+            }
+
+            const nowMs = Date.now();
+            const maxRounds = Math.max(1, Math.floor(Number(this.settings.stopLoss.staircaseMaxRounds ?? 2) || 2));
+
+            // A) 模拟盘 7 节点同步闭环
+            for (const [symKey, sameSymPositions] of simSymbols.entries()) {
+                // 若同币种中混有实盘分发仓位则跳过，防止误操作
+                if (liveSymbols.has(symKey) || sameSymPositions.some(p => this.shouldDispatchExchangeOrder(p))) {
+                    continue;
+                }
+                const primary = sameSymPositions.find(p => !p.mainPositionId) || sameSymPositions[0];
+                const hasPrice = this.symbolsWithFreshPrice.has(symKey) || (primary.markPrice > 0 && primary.entryPrice > 0);
+                if (!hasPrice) continue;
+
+                const markPrice = Number(primary.markPrice || resolvePrice(symKey, this.realPrices) || primary.entryPrice || 0);
+                const slotAmountU = Number(primary.cost_usdt) > 0
+                    ? Number(primary.cost_usdt)
+                    : Number(primary.initialAmountUsdt) > 0
+                        ? Number(primary.initialAmountUsdt)
+                        : Number(primary.amount || 0) * Number(primary.entryPrice || markPrice || 0);
+
+                const slCfg = this.settings.stopLoss;
+                const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
+                const nodeStartPct = Number(slCfg.staircaseNodeTriggerStartPct);
+                const ampMinPct = Number(slCfg.staircaseAmpMinPct);
+                const ampMaxPct = Number(slCfg.staircaseAmpMaxPct);
+                const fourTierCfg = normalizeFourTierVolatilityConfig(slCfg.staircaseFourTierConfig);
+                const thresholds = buildNodeThresholdsFromStartPct(
+                    Number.isFinite(nodeStartPct) && nodeStartPct > 0 ? nodeStartPct : 4
+                );
+
+                const res = this.staircaseSimBridge.stepSymbol({
+                    symbol: symKey,
+                    sameSymbolPositions: sameSymPositions,
+                    markPrice,
+                    maxRounds,
+                    slotTotalAmountU: slotAmountU,
+                    fourTierVolatilityConfig: fourTierCfg,
+                    sevenNodeConfig: {
+                        profitBufferRatio:
+                            Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                        hedgeDrawdownRatioForFullClear:
+                            Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                        ...(fourTierCfg.enabled
+                            ? {}
+                            : {
+                                  longNodeThresholds: thresholds.longNodeThresholds,
+                                  shortNodeThresholds: thresholds.shortNodeThresholds,
+                              }),
+                    },
+                    amplitudeRange: {
+                        minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
+                        maxPct: Number.isFinite(ampMaxPct) && ampMaxPct > 0 ? ampMaxPct : 3.0,
+                    },
+                    enabled: true,
+                    now: nowMs,
+                    actions: {
+                        openHedge: (mainPos, hedgeSide, amountU, execPrice, reason) => {
+                            const existingHedge = this.positions.find(
+                                p => normalizeSymbol(p.symbol) === symKey && p.side === hedgeSide && p.amount > 0 && !p.isBeingClosed
+                            );
+                            if (existingHedge && execPrice > 0 && amountU > 0) {
+                                const addQty = amountU / execPrice;
+                                const oldQty = Number(existingHedge.amount || 0);
+                                const prevEntryPrice = Number(existingHedge.entryPrice || 0);
+                                const newQty = oldQty + addQty;
+                                existingHedge.entryPrice = newQty > 0
+                                    ? (oldQty * prevEntryPrice + addQty * execPrice) / newQty
+                                    : execPrice;
+                                existingHedge.amount = newQty;
+                                existingHedge.cost_usdt = Math.round(((Number(existingHedge.cost_usdt) || oldQty * prevEntryPrice) + amountU) * 100) / 100;
+                                existingHedge.markPrice = execPrice;
+                                existingHedge.triggerReason = reason;
+                                this.addTradeEvent(existingHedge, '补仓加码', execPrice, addQty, reason);
+                                this.emitUpdate(true);
+                                return true;
+                            }
+                            this.openHedgePosition(mainPos, hedgeSide, amountU, execPrice, reason);
+                            return this.positions.some(
+                                p => normalizeSymbol(p.symbol) === symKey && p.side === hedgeSide && p.amount > 0 && !p.isBeingClosed
+                            );
+                        },
+                        closeHedge: (hedgePos, reason) => {
+                            this.closeHedgeOnly(hedgePos.entryId, hedgePos.unrealizedPnL || 0, reason);
+                            return !this.positions.some(p => p.entryId === hedgePos.entryId && p.amount > 0 && !p.isBeingClosed);
+                        },
+                        closeMain: (mainPos, reason) => {
+                            this.closePosition(mainPos.symbol, mainPos.side, reason, mainPos.entryId);
+                            return !this.positions.some(p => p.entryId === mainPos.entryId && p.amount > 0 && !p.isBeingClosed);
+                        },
+                        closePair: (mainPos, hedgePos, reason) => {
+                            this.closePair(mainPos.entryId, hedgePos.entryId, reason);
+                            const mainAlive = this.positions.some(p => p.entryId === mainPos.entryId && p.amount > 0 && !p.isBeingClosed);
+                            const hedgeAlive = this.positions.some(p => p.entryId === hedgePos.entryId && p.amount > 0 && !p.isBeingClosed);
+                            return !mainAlive && !hedgeAlive;
+                        },
+                        addMainLeg: (mainPos, addAmountU, execPrice, reason) => {
+                            const addQty = execPrice > 0 ? addAmountU / execPrice : 0;
+                            if (!(addQty > 0)) return null;
+                            const beforeQty = Number(mainPos.amount || 0);
+                            this.refill(mainPos, reason, addQty);
+                            const afterPos = this.positions.find(p => p.entryId === mainPos.entryId);
+                            const afterQty = Number(afterPos?.amount || 0);
+                            const deltaQty = afterQty - beforeQty;
+                            if (deltaQty > 0) {
+                                return {
+                                    filledQty: deltaQty,
+                                    avgPrice: execPrice,
+                                    filledAmountU: Math.round(deltaQty * execPrice * 100) / 100,
+                                };
+                            }
+                            return null;
+                        },
+                        trimMain: (mainPos, closeQty, execPrice, reason) => {
+                            return this.trimMainPositionQuantity(mainPos, closeQty, execPrice, reason);
+                        },
+                        cutMainA: (mainPos, cutAmountU, execPrice, reason) => {
+                            return this.cutMainAForSevenNode(mainPos, cutAmountU, execPrice, reason);
+                        },
+                        openOrAddSubLedgerB: (sym, side, addAmountU, execPrice, reason) => {
+                            return this.openOrAddLegBForSevenNode(
+                                sym,
+                                side,
+                                addAmountU,
+                                execPrice,
+                                reason,
+                                primary.leverage || 20,
+                                (primary.exchange || 'BINANCE') as 'BINANCE' | 'OKX'
+                            );
+                        },
+                        mergeBIntoMainA: (sym, side, mainPos, legBPos, restoreToAmountU, promoteBToA, execPrice, reason) => {
+                            return this.mergeOrRestoreLegAForSevenNode(
+                                sym,
+                                side,
+                                mainPos,
+                                legBPos,
+                                restoreToAmountU,
+                                promoteBToA,
+                                execPrice,
+                                reason
+                            );
+                        },
+                        fullClearAndReopenA: (sym, side, reopenAmountU, execPrice, reason) => {
+                            return this.fullClearAndReopenAForSevenNode(
+                                sym,
+                                side,
+                                reopenAmountU,
+                                execPrice,
+                                reason,
+                                primary.leverage || 20,
+                                (primary.exchange || 'BINANCE') as 'BINANCE' | 'OKX'
+                            );
+                        },
+                        reverseOpenMain: (sym, side, amountU, execPrice, reason) => {
+                            const qty = execPrice > 0 ? amountU / execPrice : 0;
+                            if (!(qty > 0)) return null;
+                            this.openPosition(
+                                sym,
+                                side,
+                                qty,
+                                execPrice,
+                                undefined,
+                                undefined,
+                                undefined,
+                                {
+                                    isReopened: true,
+                                    leverage: primary.leverage || 20,
+                                    exchange: primary.exchange || 'BINANCE',
+                                    triggerReason: reason,
+                                }
+                            );
+                            const opened = this.positions.find(
+                                p => normalizeSymbol(p.symbol) === sym && p.side === side && p.amount > 0 && !p.isBeingClosed
+                            );
+                            if (opened) {
+                                return {
+                                    filledQty: Number(opened.amount || 0),
+                                    avgPrice: Number(opened.entryPrice || execPrice),
+                                    filledAmountU: Math.round(Number(opened.amount || 0) * Number(opened.entryPrice || execPrice) * 100) / 100,
+                                };
+                            }
+                            return null;
+                        },
+                        getLivePositions: () => this.positions,
+                        onLog: (level, message) => {
+                            this.addLog(level, message);
+                        },
+                    },
+                });
+
+                if (res?.actionTaken) {
+                    actionTaken = true;
+                }
+            }
+
+            // B) 实盘 7 节点异步闭环（通过前端授权密钥通道 /api/binance/order & /api/okx/order 执行，带单币在途互斥锁）
+            if (this.onRealStaircaseOrder && liveSymbols.size > 0) {
+                const slCfg = this.settings.stopLoss;
+                const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
+                const nodeStartPct = Number(slCfg.staircaseNodeTriggerStartPct);
+                const ampMinPct = Number(slCfg.staircaseAmpMinPct);
+                const ampMaxPct = Number(slCfg.staircaseAmpMaxPct);
+                const fourTierCfg = normalizeFourTierVolatilityConfig(slCfg.staircaseFourTierConfig);
+                const thresholds = buildNodeThresholdsFromStartPct(
+                    Number.isFinite(nodeStartPct) && nodeStartPct > 0 ? nodeStartPct : 4
+                );
+
+                for (const [symKey, sameSymPositions] of liveSymbols.entries()) {
+                    const primary = sameSymPositions.find(p => !p.mainPositionId) || sameSymPositions[0];
+                    const hasPrice = this.symbolsWithFreshPrice.has(symKey) || (primary.markPrice > 0 && primary.entryPrice > 0);
+                    if (!hasPrice) continue;
+
+                    const markPrice = Number(primary.markPrice || resolvePrice(symKey, this.realPrices) || primary.entryPrice || 0);
+                    if (!(markPrice > 0)) continue;
+
+                    const slotAmountU = Number(primary.cost_usdt) > 0
+                        ? Number(primary.cost_usdt)
+                        : Number(primary.initialAmountUsdt) > 0
+                            ? Number(primary.initialAmountUsdt)
+                            : Number(primary.amount || 0) * Number(primary.entryPrice || markPrice || 0);
+                    const exchange: 'BINANCE' | 'OKX' = primary.exchange === 'OKX' ? 'OKX' : 'BINANCE';
+                    const leverage = Math.max(1, Math.floor(Number(primary.leverage || 20) || 20));
+
+                    void this.staircaseSimBridge.stepLiveSymbol({
+                        symbol: symKey,
+                        sameSymbolPositions: sameSymPositions,
+                        markPrice,
+                        exchange,
+                        leverage,
+                        maxRounds,
+                        slotTotalAmountU: slotAmountU,
+                        fourTierVolatilityConfig: fourTierCfg,
+                        sevenNodeConfig: {
+                            profitBufferRatio:
+                                Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                            hedgeDrawdownRatioForFullClear:
+                                Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                            ...(fourTierCfg.enabled
+                                ? {}
+                                : {
+                                      longNodeThresholds: thresholds.longNodeThresholds,
+                                      shortNodeThresholds: thresholds.shortNodeThresholds,
+                                  }),
+                        },
+                        amplitudeRange: {
+                            minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
+                            maxPct: Number.isFinite(ampMaxPct) && ampMaxPct > 0 ? ampMaxPct : 3.0,
+                        },
+                        enabled: true,
+                        now: nowMs,
+                        executeOrder: this.onRealStaircaseOrder,
+                        onLog: (level, message) => {
+                            this.addLog(level, message);
+                        },
+                        onStateSynced: (sym, st) => {
+                            this.onStaircaseStateSynced?.(sym, st);
+                        },
+                    }).catch((err: unknown) => {
+                        this.addLog('WARNING', `[阶梯防爆实盘异常] ${symKey}: ${err instanceof Error ? err.message : String(err)}`);
+                    });
+                }
+            }
+
+            return actionTaken;
+        }
+
         for (let i = this.positions.length - 1; i >= 0; i--) {
             const position = this.positions[i];
             if (!position || !position.symbol) {

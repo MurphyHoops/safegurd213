@@ -1765,7 +1765,7 @@ class CopySignalEngine {
     if (this.monitorTimer) window.clearInterval(this.monitorTimer);
     this.monitorTimer = window.setInterval(() => {
       void this.runRiskAndReconcileOnce();
-    }, 10_000);
+    }, 4_000);
   }
 
   private async runRiskAndReconcileOnce(): Promise<void> {

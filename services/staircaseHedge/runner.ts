@@ -1,10 +1,9 @@
 import {
-  calcAvg1hAmplitudePct,
   calcFourStepAmountFromTotal,
   createPendingDirectionState,
+  evaluate1hAmplitude,
   evaluatePriceTick,
   reconcileStateWithReports,
-  resolveStepByAmplitude,
   type DetectedPositionsInput,
   type Direction,
   type HedgeCycleState,
@@ -202,26 +201,41 @@ export class HedgeStrategyRunner {
 
     this.isTickRunning = true;
     try {
-      const [markPrice, klines1h, precision, detectedPositions] = await Promise.all([
+      const [markPrice, klineFetch, precision, detectedPositions] = await Promise.all([
         this.adapter.getMarkPrice(this.symbol),
-        this.adapter.getKlines1h(this.symbol, 12),
+        this.adapter.getKlines1h(this.symbol, 12).then(
+          (klines) => ({ klines: Array.isArray(klines) ? klines : [], error: null as string | null, rawError: null as unknown }),
+          (err: unknown) => ({
+            klines: [] as Kline1hSample[],
+            error: err instanceof Error ? err.message : String(err),
+            rawError: err,
+          })
+        ),
         this.adapter.getSymbolPrecision(this.symbol),
         this.adapter.getDetectedPositions
           ? this.adapter.getDetectedPositions(this.symbol)
           : Promise.resolve(undefined),
       ]);
 
-      const avgAmp = calcAvg1hAmplitudePct(klines1h);
-      const current = {
+      if (klineFetch.rawError !== null) {
+        this.onError?.(klineFetch.rawError);
+      }
+
+      const ampEval = evaluate1hAmplitude(klineFetch.klines, 12, klineFetch.error);
+      const current: HedgeCycleState = {
         ...this.state,
-        avg1hAmplitudePct: avgAmp,
-        activeStep: resolveStepByAmplitude(avgAmp),
+        avg1hAmplitudePct: ampEval.avg1hAmplitudePct,
+        activeStep: ampEval.activeStep,
+        amplitudeStatus: ampEval.status,
+        amplitudeDegraded: ampEval.degraded,
+        amplitudeNotice: ampEval.notice,
       };
 
       const evalResult = evaluatePriceTick(current, {
         markPrice,
         now,
-        klines1h,
+        klines1h: klineFetch.klines,
+        klines1hError: klineFetch.error,
         detectedPositions,
       });
 
@@ -298,5 +312,15 @@ export class HedgeStrategyRunner {
       clearInterval(this.timer);
       this.timer = null;
     }
+  }
+
+  /**
+   * 停止轮询并清理当前币种的内存运行态与持久化状态文件（不触碰其他币种或无关数据）
+   */
+  async resetAndClear(): Promise<void> {
+    this.stop();
+    this.state = null;
+    this.isTickRunning = false;
+    await this.store.clear(this.symbol);
   }
 }

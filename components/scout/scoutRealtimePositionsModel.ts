@@ -109,6 +109,7 @@ export interface ScoutPanoramaTargetStatus {
     | 'EMPTY'
     | 'HIDDEN_PUBLIC'
     | 'COPY_WALLET_RESTRICTED'
+    | 'UNREADABLE'
     | 'RATE_LIMITED'
     | 'ERROR'
     | 'INITIALIZING';
@@ -863,12 +864,13 @@ export function buildScoutRealtimePanoramaSnapshot(
           : task?.wsConnected
       );
 
+      const isTier1PublicDirect = task?.signalSourceTier === 'PUBLIC_LEAD_DIRECT';
       const isBinanceCopyWalletFallback = Boolean(
-        exchange === 'BINANCE' && task?.binanceCopyWalletOnly
+        !isTier1PublicDirect && exchange === 'BINANCE' && task?.binanceCopyWalletOnly
       );
 
       const pushChannelType: PanoramaPushChannelType =
-        connMode === 'PUBLIC_DIRECT'
+        isTier1PublicDirect || connMode === 'PUBLIC_DIRECT'
           ? 'PUBLIC_DIRECT'
           : isBinanceCopyWalletFallback
             ? 'REST_FALLBACK'
@@ -877,17 +879,21 @@ export function buildScoutRealtimePanoramaSnapshot(
               : 'REST_FALLBACK';
 
       const pushChannelLabel =
-        isBinanceCopyWalletFallback
-          ? task?.fallbackRateLimited
-            ? '带单兜底冷却中 · 小号WS在线'
-            : '跟单子钱包补充对账 (小号WS优先)'
-          : task?.okx59263FallbackActive
-            ? '59263降级·带单员直读 (1.8s)'
-            : pushChannelType === 'WS_DIRECT'
-              ? 'WEB 广播直推 · 秒级实时'
-              : pushChannelType === 'REST_FALLBACK'
-                ? 'REST 热备'
-                : '公域直连';
+        isTier1PublicDirect
+          ? connMode === 'HIDDEN_API'
+            ? '一级公域直读 (1.2s~2.2s · 小号后台记账)'
+            : '一级公域直读 (1.2s~2.2s)'
+          : isBinanceCopyWalletFallback
+            ? task?.fallbackRateLimited
+              ? '带单兜底冷却中 · 小号WS在线'
+              : '跟单子钱包补充对账 (小号WS优先)'
+            : task?.okx59263FallbackActive
+              ? '59263降级·带单员直读 (1.8s)'
+              : pushChannelType === 'WS_DIRECT'
+                ? 'WEB 广播直推 · 秒级实时'
+                : pushChannelType === 'REST_FALLBACK'
+                  ? 'REST 热备'
+                  : '公域直连';
 
       const lastPushAt =
         channelDiag?.lastEventAt ||
@@ -1142,7 +1148,12 @@ export function buildScoutRealtimePanoramaSnapshot(
 
         upperItems.push(...builtUpperForTarget);
 
+        const isTier1PublicSim = task?.signalSourceTier === 'PUBLIC_LEAD_DIRECT';
+        const isUnreadableSim = Boolean(
+          task && (task.positionReadable === false || task.signalSourceTier === 'UNREADABLE')
+        );
         const isHiddenPublic =
+          !isTier1PublicSim &&
           connMode === 'PUBLIC_DIRECT' &&
           (!target.isPositionPublic ||
             scout.leadInfo?.positionShow === false ||
@@ -1152,19 +1163,28 @@ export function buildScoutRealtimePanoramaSnapshot(
           : 0;
 
         let stateKind: ScoutPanoramaTargetStatus['stateKind'] = 'EMPTY';
-        let stateText = '当前空仓监听中 · 等待带单员开仓';
+        let stateText = isTier1PublicSim
+          ? '一级公域直读中 · 带单员当前空仓'
+          : '当前空仓监听中 · 等待带单员开仓';
         if (builtUpperForTarget.length > 0) {
           stateKind = 'HAS_POSITIONS';
           stateText = `活跃持仓 ${builtUpperForTarget.length} 笔`;
+        } else if (isUnreadableSim) {
+          stateKind = 'UNREADABLE';
+          stateText =
+            task?.positionUnreadableReason ||
+            task?.lastError ||
+            '无法读取持仓信息（本程序不能读取私域带单员任何持仓数据信号）';
         } else if (isHiddenPublic) {
           stateKind = 'HIDDEN_PUBLIC';
-          stateText = '带单员已隐藏公开持仓 (positionShow=false)，免 API 公域不可读，建议切换小号只读 API';
+          stateText =
+            '无法读取持仓信息：带单员已隐藏公开持仓（免 API 不可读，可切换小号只读 API 监听）';
         } else if (task?.rateLimited && cooldownSec > 0) {
           stateKind = 'RATE_LIMITED';
           stateText = `币安防限流退避冷却中 (${cooldownSec}s)，正在错峰恢复`;
         } else if (task?.status === 'ERROR' || task?.status === 'FUSED_DISCONNECTED') {
           stateKind = 'ERROR';
-          stateText = task.lastError || '公域接口拉取异常，自动重试中';
+          stateText = task.lastError || '无法读取持仓信息：公域接口拉取异常，自动重试中';
         } else if (!task || task.status === 'CONNECTING') {
           stateKind = 'INITIALIZING';
           stateText = '正在拉取带单员公开持仓快照...';
@@ -1346,7 +1366,7 @@ export function buildScoutRealtimePanoramaSnapshot(
               isBinanceCopyWalletFallback
           );
           const itemPushType: PanoramaPushChannelType =
-            connMode === 'PUBLIC_DIRECT'
+            isTier1PublicDirect || connMode === 'PUBLIC_DIRECT'
               ? 'PUBLIC_DIRECT'
               : !isFallbackSource &&
                   (wp.source === 'BROWSER_OKX_PRIVATE_WS' ||
@@ -1377,17 +1397,21 @@ export function buildScoutRealtimePanoramaSnapshot(
             connectionMode: connMode,
             pushChannelType: itemPushType,
             pushChannelLabel:
-              isBinanceCopyWalletFallback
-                ? task?.fallbackRateLimited
-                  ? '带单兜底冷却中 · 小号WS在线'
-                  : '跟单子钱包补充对账 (小号WS优先)'
-                : task?.okx59263FallbackActive
-                  ? '59263降级·带单员直读 (1.8s)'
-                  : itemPushType === 'WS_DIRECT'
-                    ? 'WEB 广播直推 · 秒级实时'
-                    : itemPushType === 'REST_FALLBACK'
-                      ? 'REST 热备'
-                      : '公域直连',
+              isTier1PublicDirect
+                ? connMode === 'HIDDEN_API'
+                  ? '一级公域直读 (1.2s~2.2s · 小号后台记账)'
+                  : '一级公域直读 (1.2s~2.2s)'
+                : isBinanceCopyWalletFallback
+                  ? task?.fallbackRateLimited
+                    ? '带单兜底冷却中 · 小号WS在线'
+                    : '跟单子钱包补充对账 (小号WS优先)'
+                  : task?.okx59263FallbackActive
+                    ? '59263降级·带单员直读 (1.8s)'
+                    : itemPushType === 'WS_DIRECT'
+                      ? 'WEB 广播直推 · 秒级实时'
+                      : itemPushType === 'REST_FALLBACK'
+                        ? 'REST 热备'
+                        : '公域直连',
             wsConnected: wsConnected || itemPushType === 'WS_DIRECT',
             lastPushAt: wp.lastWsPushAt || lastPushAt,
             sourceLabel: wp.source,
@@ -1454,30 +1478,45 @@ export function buildScoutRealtimePanoramaSnapshot(
             (isBinanceCopyWalletFallback || copyWalletUsdt !== null)
         );
 
+        const isUnreadableLower = Boolean(
+          task && (task.positionReadable === false || task.signalSourceTier === 'UNREADABLE')
+        );
         let stateKind: ScoutPanoramaTargetStatus['stateKind'] = 'EMPTY';
         let stateText =
-          task?.okx59263FallbackActive
-            ? '59263降级·带单员直读监控中 (1.8s) · 当前空仓'
-            : connMode === 'HIDDEN_API'
-              ? '小号 WS 实时通道在线 · 当前空仓等待信号'
-              : '实盘监听中 · 当前空仓等待信号';
+          isTier1PublicDirect
+            ? '一级公域直读中 · 带单员当前空仓（小号后台记账）'
+            : task?.okx59263FallbackActive
+              ? '59263降级·带单员直读监控中 (1.8s) · 当前空仓'
+              : connMode === 'HIDDEN_API'
+                ? '二级小号 WS 实时通道在线 · 当前空仓等待信号'
+                : '实盘监听中 · 当前空仓等待信号';
 
         if (builtLowerForTarget.length > 0) {
           stateKind = 'HAS_POSITIONS';
-          stateText = task?.okx59263FallbackActive
-            ? `带单员直读高频同步 ${builtLowerForTarget.length} 笔`
-            : `WS 直推实时持仓 ${builtLowerForTarget.length} 笔`;
+          stateText = isTier1PublicDirect
+            ? `一级公域直读实时持仓 ${builtLowerForTarget.length} 笔`
+            : task?.okx59263FallbackActive
+              ? `带单员直读高频同步 ${builtLowerForTarget.length} 笔`
+              : `WS 直推实时持仓 ${builtLowerForTarget.length} 笔`;
         } else if (task?.channelMode === 'AUTH_ERROR' || channelDiag?.status === 'AUTH_ERROR') {
           stateKind = 'ERROR';
           stateText =
+            task?.positionUnreadableReason ||
             task?.channelErrorDetail ||
             channelDiag?.errorDetail ||
-            '只读 API 鉴权或网络异常，请核对密钥与 IP 白名单';
+            '无法读取持仓信息：只读 API 鉴权或网络异常，请核对密钥与 IP 白名单';
+        } else if (isUnreadableLower) {
+          stateKind = 'UNREADABLE';
+          stateText =
+            task?.positionUnreadableReason ||
+            task?.channelErrorDetail ||
+            task?.lastError ||
+            '无法读取持仓信息（本程序不能读取私域带单员任何持仓数据信号）';
         } else if (isCopyWalletApiRestricted) {
-          stateKind = 'COPY_WALLET_RESTRICTED';
+          stateKind = 'UNREADABLE';
           stateText =
             task?.channelErrorDetail ||
-            `普通合约 (fapi) 持仓为 0；跟单子钱包 (${copyWalletUsdt !== null ? `${copyWalletUsdt.toFixed(2)} USDT` : '已入金'}) 持仓受币安只读 Open API 限制不可直读`;
+            `无法读取持仓信息：普通合约持仓为 0，跟单子钱包 (${copyWalletUsdt !== null ? `${copyWalletUsdt.toFixed(2)} USDT` : '已入金'}) 受币安只读 API 限制不可直读`;
         } else if (task?.channelErrorDetail) {
           stateKind = 'EMPTY';
           stateText = task.channelErrorDetail;

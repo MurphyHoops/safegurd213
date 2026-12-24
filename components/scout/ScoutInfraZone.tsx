@@ -562,12 +562,12 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                 posCount = leadCount;
                 extraNote = ` · ${copyBalDesc}普通合约无仓，已穿透带单公开接口识别 ${leadCount} 仓`;
               } else {
-                extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方只读 API 不向跟随者开放跟单子钱包持仓明细${sapiShort}${
-                  leadJson?.positionShow === false ? '，且绑定带单员已关闭公开持仓' : ''
+                extraNote = `（${copyBalDesc}fapi 无仓位；私域带单请在手机 App 操作，程序侧记录自身开平仓与资金流水${
+                  leadJson?.positionShow === false ? '，带单员未公开持仓' : ''
                 }）`;
               }
             } else if (copyBalDesc) {
-              extraNote = `（${copyBalDesc}普通合约 fapi 无持仓；币安官方不通过 fapi/userStatus 返回跟单子钱包持仓${sapiShort}）`;
+              extraNote = `（${copyBalDesc}fapi 无仓位；私域带单请在手机 App 操作，程序侧记录自身开平仓与资金流水）`;
             }
           }
         }
@@ -1189,6 +1189,33 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                   shortReason: '',
                 };
               }
+              if (scoutTask?.signalSourceTier === 'PUBLIC_LEAD_DIRECT') {
+                return {
+                  verifiedOk: true,
+                  label: chDisplay?.badgeText || '🟢 一级路由·公域直读 (小号后台记账)',
+                  cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+                  detail:
+                    chDisplay?.timestampText ||
+                    '公域持仓直读在线，小号只读 API 后台同步余额与账单流水',
+                  shortReason: '',
+                };
+              }
+              if (
+                chDisplay?.tone === 'PRIVATE' ||
+                scoutTask?.positionReadable === false ||
+                scoutTask?.signalSourceTier === 'UNREADABLE'
+              ) {
+                return {
+                  verifiedOk: false,
+                  label: chDisplay?.badgeText || '🔴 无法读取持仓信息',
+                  cls: 'bg-rose-500/15 text-rose-200 border-rose-500/45',
+                  detail:
+                    chDisplay?.errorDetail ||
+                    scoutTask?.positionUnreadableReason ||
+                    '无法读取持仓信息（本程序不能读取私域带单员任何持仓数据信号）',
+                  shortReason: '',
+                };
+              }
               if (chDisplay?.tone === 'WS') {
                 return {
                   verifiedOk: true,
@@ -1763,87 +1790,115 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                             </span>
                           )}
                         </div>
-                        <TraderLivePositionsDrawer
-                          scoutId={scout.id}
-                          exchange={draft.exchange}
-                          traderId={leadTraderId}
-                          isPositionPublic={false}
-                          connectionMode="HIDDEN_API"
-                          hiddenApiCredentials={{
-                            apiKey: scout.apiKey,
-                            apiSecret: scout.apiSecret,
-                            passphrase: scout.passphrase,
-                          }}
-                          defaultExpanded={false}
-                          autoLoad={false}
-                          persistKey={`infra:${scout.id}:${draft.exchange}`}
-                          syncedSnapshot={
-                            scoutTask || scout.detectedPositions || liveProbeTrace.length > 0
-                              ? {
-                                  isRunning: scoutTask?.status === 'RUNNING',
-                                  status: scoutTask?.status,
-                                  lastSuccessAt: scoutTask?.lastSuccessAt ?? liveProbeAt ?? undefined,
-                                  lastProbeAt: liveProbeAt ?? undefined,
-                                  channelLabel: chDisplay?.badgeText,
-                                  okxProbeTrace: liveProbeTrace,
-                                  balanceSummary:
-                                    liveAvailUsdt !== null ||
-                                    liveTotalUsdt !== null ||
-                                    liveFundingUsdt !== null ||
-                                    Boolean(liveBalanceError)
-                                      ? {
-                                          totalBalance: liveTotalUsdt ?? 0,
-                                          availableMargin: liveAvailUsdt ?? 0,
-                                          usedMargin: liveUsedMargin ?? 0,
-                                          ...(liveFundingUsdt !== null
-                                            ? { fundingBalance: liveFundingUsdt }
-                                            : {}),
-                                          ...(liveBalanceError
-                                            ? { balanceError: liveBalanceError }
-                                            : {}),
-                                        }
-                                      : null,
-                                  lastError: scoutTask?.lastError,
-                                  channelErrorDetail: scoutTask?.channelErrorDetail,
-                                  binanceCopyWalletOnly: scoutTask?.binanceCopyWalletOnly,
-                                  binanceCopyWalletUsdt: scoutTask?.binanceCopyWalletUsdt,
-                                  binanceSapiStatusNote: scoutTask?.binanceSapiStatusNote,
-                                  positions:
-                                    scoutTask && Array.isArray(scoutTask.detectedPositions)
-                                      ? scoutTask.detectedPositions
-                                      : Array.isArray(scout.detectedPositions)
-                                        ? scout.detectedPositions
-                                        : [],
-                                }
-                              : null
-                          }
-                          onOkxProbeSuccess={(res) => {
-                            copySignalStore.updateScoutPatch(scout.id, {
-                              detectedPositions: res.detectedPositions,
-                              ...(res.okxProbeTrace ? { okxProbeTrace: res.okxProbeTrace } : {}),
-                              lastProbeAt: res.timestamp,
-                              lastProbeChannel: res.channelSource || 'REST',
-                              ...(res.accountBalance ? { accountBalance: res.accountBalance } : {}),
-                            });
-                            setApiTestMap((prev) => ({
-                              ...prev,
-                              [scout.id]: {
-                                testing: false,
-                                status: 'OK',
-                                balanceUsdt: res.accountBalance?.availableMargin ?? null,
-                                totalBalance: res.accountBalance?.totalBalance ?? null,
-                                fundingUsdt: res.accountBalance?.fundingBalance ?? null,
-                                usedMargin: res.accountBalance?.usedMargin ?? null,
-                                balanceError: res.balanceError || res.accountBalance?.balanceError,
-                                okxProbeTrace: res.okxProbeTrace,
-                                lastProbeAt: res.timestamp,
-                                positionsCount: res.detectedPositions.length,
-                                message: `实时探测成功 · 识别持仓 ${res.detectedPositions.length} 个`,
-                              },
-                            }));
-                          }}
-                          buttonSize="xs"
-                        />
+                        {(() => {
+                          const infraFirstTarget = Array.isArray(scout.followTargets)
+                            ? scout.followTargets.find(
+                                (t) => t.status === 'ACTIVE' || t.status === 'DRAINING_CLOSE_ONLY'
+                              ) || scout.followTargets[0]
+                            : undefined;
+                          const resolvedInfraPrivate = Boolean(
+                            infraFirstTarget?.isPrivate ||
+                              extra.boundTrader?.isPrivate ||
+                              scoutTask?.isPrivate ||
+                              scoutTask?.privateRestricted
+                          );
+                          const resolvedInfraPublic = Boolean(
+                            !resolvedInfraPrivate &&
+                              leadTraderId &&
+                              (infraFirstTarget?.isPositionPublic ??
+                                (extra.boundTrader
+                                  ? extra.boundTrader.isPositionPublic !== false
+                                  : scout.leadInfo?.positionShow !== false))
+                          );
+                          return (
+                            <TraderLivePositionsDrawer
+                              scoutId={scout.id}
+                              exchange={draft.exchange}
+                              traderId={leadTraderId}
+                              isPositionPublic={resolvedInfraPublic}
+                              isPrivate={resolvedInfraPrivate}
+                              connectionMode="HIDDEN_API"
+                              hiddenApiCredentials={{
+                                apiKey: scout.apiKey,
+                                apiSecret: scout.apiSecret,
+                                passphrase: scout.passphrase,
+                              }}
+                              defaultExpanded={false}
+                              expandWhenHasData={true}
+                              autoLoad={false}
+                              persistKey={`infra:${scout.id}:${draft.exchange}`}
+                              syncedSnapshot={
+                                scoutTask || scout.detectedPositions || liveProbeTrace.length > 0
+                                  ? {
+                                      isRunning: scoutTask?.status === 'RUNNING',
+                                      status: scoutTask?.status,
+                                      lastSuccessAt: scoutTask?.lastSuccessAt ?? liveProbeAt ?? undefined,
+                                      lastProbeAt: liveProbeAt ?? undefined,
+                                      channelLabel: chDisplay?.badgeText,
+                                      signalSourceTier: scoutTask?.signalSourceTier,
+                                      positionReadable: scoutTask?.positionReadable,
+                                      positionUnreadableReason: scoutTask?.positionUnreadableReason,
+                                      okxProbeTrace: liveProbeTrace,
+                                      balanceSummary:
+                                        liveAvailUsdt !== null ||
+                                        liveTotalUsdt !== null ||
+                                        liveFundingUsdt !== null ||
+                                        Boolean(liveBalanceError)
+                                          ? {
+                                              totalBalance: liveTotalUsdt ?? 0,
+                                              availableMargin: liveAvailUsdt ?? 0,
+                                              usedMargin: liveUsedMargin ?? 0,
+                                              ...(liveFundingUsdt !== null
+                                                ? { fundingBalance: liveFundingUsdt }
+                                                : {}),
+                                              ...(liveBalanceError
+                                                ? { balanceError: liveBalanceError }
+                                                : {}),
+                                            }
+                                          : null,
+                                      lastError: scoutTask?.lastError,
+                                      channelErrorDetail: scoutTask?.channelErrorDetail,
+                                      binanceCopyWalletOnly: scoutTask?.binanceCopyWalletOnly,
+                                      binanceCopyWalletUsdt: scoutTask?.binanceCopyWalletUsdt,
+                                      binanceSapiStatusNote: scoutTask?.binanceSapiStatusNote,
+                                      positions:
+                                        scoutTask && Array.isArray(scoutTask.detectedPositions)
+                                          ? scoutTask.detectedPositions
+                                          : Array.isArray(scout.detectedPositions)
+                                            ? scout.detectedPositions
+                                            : [],
+                                    }
+                                  : null
+                              }
+                              onOkxProbeSuccess={(res) => {
+                                copySignalStore.updateScoutPatch(scout.id, {
+                                  detectedPositions: res.detectedPositions,
+                                  ...(res.okxProbeTrace ? { okxProbeTrace: res.okxProbeTrace } : {}),
+                                  lastProbeAt: res.timestamp,
+                                  lastProbeChannel: res.channelSource || 'REST',
+                                  ...(res.accountBalance ? { accountBalance: res.accountBalance } : {}),
+                                });
+                                setApiTestMap((prev) => ({
+                                  ...prev,
+                                  [scout.id]: {
+                                    testing: false,
+                                    status: 'OK',
+                                    balanceUsdt: res.accountBalance?.availableMargin ?? null,
+                                    totalBalance: res.accountBalance?.totalBalance ?? null,
+                                    fundingUsdt: res.accountBalance?.fundingBalance ?? null,
+                                    usedMargin: res.accountBalance?.usedMargin ?? null,
+                                    balanceError: res.balanceError || res.accountBalance?.balanceError,
+                                    okxProbeTrace: res.okxProbeTrace,
+                                    lastProbeAt: res.timestamp,
+                                    positionsCount: res.detectedPositions.length,
+                                    message: `实时探测成功 · 识别持仓 ${res.detectedPositions.length} 个`,
+                                  },
+                                }));
+                              }}
+                              buttonSize="xs"
+                            />
+                          );
+                        })()}
                       </div>
                     )}
                   </div>

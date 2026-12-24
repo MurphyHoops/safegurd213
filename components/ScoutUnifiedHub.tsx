@@ -162,15 +162,16 @@ const SYNC_TRANSIENT_BASE_BACKOFF_MS = 5000;
 const SYNC_TRANSIENT_MAX_BACKOFF_MS = 30000;
 const SYNC_BANNER_FAIL_THRESHOLD = 2;
 const SYNC_ERROR_THROTTLE_MS = 8000;
-const REPORT_MIN_INTERVAL_MS = 4000;
+const REPORT_MIN_INTERVAL_MS = 2500;
+const REPORT_URGENT_MIN_INTERVAL_MS = 250;
 const REPORT_TIMEOUT_MS = 18000;
 const REPORT_429_BASE_COOLDOWN_MS = 10000;
 const REPORT_429_MAX_COOLDOWN_MS = 60000;
 const REPORT_TRANSIENT_BASE_BACKOFF_MS = 5000;
 const REPORT_TRANSIENT_MAX_BACKOFF_MS = 25000;
 const REPORT_BANNER_FAIL_THRESHOLD = 2;
-const REPORT_POLL_INTERVAL_MS = 10000;
-const SSE_FRESH_SKIP_POLL_MS = 12000;
+const REPORT_POLL_INTERVAL_MS = 5000;
+const SSE_FRESH_SKIP_POLL_MS = 6000;
 
 function parseRetryAfterMs(resp: Response): number | null {
   const raw = resp.headers?.get?.('Retry-After');
@@ -338,6 +339,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const lastSyncErrorShownAtRef = useRef<number>(0);
 
   const reportInFlightRef = useRef<Promise<void> | null>(null);
+  const reportQueuedUrgentRef = useRef<boolean>(false);
   const lastReportAtRef = useRef<number>(0);
   const reportRateLimitUntilRef = useRef<number>(0);
   const reportConsecutive429Ref = useRef<number>(0);
@@ -725,28 +727,37 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   }, []);
 
   const fetchMonitorAndSimReport = useCallback(
-    async (targetScoutId: string, options?: { manual?: boolean }) => {
+    async (targetScoutId: string, options?: { manual?: boolean; urgent?: boolean }) => {
       const isManual = Boolean(options?.manual);
+      const isUrgent = Boolean(options?.urgent);
       const now = Date.now();
       if (now < reportRateLimitUntilRef.current) {
         return;
       }
-      if (!isManual && now < reportTransientBackoffUntilRef.current) {
+      if (!isManual && !isUrgent && now < reportTransientBackoffUntilRef.current) {
         return;
       }
       if (isManual) {
         reportTransientBackoffUntilRef.current = 0;
       }
       if (reportInFlightRef.current) {
+        if (isManual || isUrgent) {
+          reportQueuedUrgentRef.current = true;
+        }
         return reportInFlightRef.current;
       }
+      const minIntervalMs = isUrgent ? REPORT_URGENT_MIN_INTERVAL_MS : REPORT_MIN_INTERVAL_MS;
       const elapsed = now - lastReportAtRef.current;
-      if (!isManual && elapsed < REPORT_MIN_INTERVAL_MS) {
+      if (!isManual && elapsed < minIntervalMs) {
+        if (isUrgent && reportPendingTimerRef.current !== null) {
+          window.clearTimeout(reportPendingTimerRef.current);
+          reportPendingTimerRef.current = null;
+        }
         if (reportPendingTimerRef.current === null) {
-          const waitMs = Math.max(200, REPORT_MIN_INTERVAL_MS - elapsed);
+          const waitMs = Math.max(80, minIntervalMs - elapsed);
           reportPendingTimerRef.current = window.setTimeout(() => {
             reportPendingTimerRef.current = null;
-            void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+            void fetchMonitorAndSimReport(selectedScoutIdRef.current, { urgent: isUrgent });
           }, waitMs);
         }
         return;
@@ -898,6 +909,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           }
         } finally {
           reportInFlightRef.current = null;
+          if (reportQueuedUrgentRef.current) {
+            reportQueuedUrgentRef.current = false;
+            window.setTimeout(() => {
+              void fetchMonitorAndSimReport(selectedScoutIdRef.current, { urgent: true });
+            }, 80);
+          }
         }
       })();
 
@@ -1168,12 +1185,16 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   useEffect(() => {
     if (!isVisible) return;
     let queued = false;
-    const scheduleRefresh = () => {
+    let queuedUrgent = false;
+    const scheduleRefresh = (urgent = false) => {
+      if (urgent) queuedUrgent = true;
       if (queued) return;
       queued = true;
       queueMicrotask(() => {
+        const useUrgent = queuedUrgent;
         queued = false;
-        void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+        queuedUrgent = false;
+        void fetchMonitorAndSimReport(selectedScoutIdRef.current, { urgent: useUrgent });
       });
     };
     const unsubBus = scoutRealtimeEventBus.subscribeEvents((evt) => {
@@ -1186,7 +1207,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         evt.eventType === 'RECONNECT_RECONCILE' ||
         evt.eventType === 'STATUS_CHANGE'
       ) {
-        scheduleRefresh();
+        scheduleRefresh(true);
       }
     });
     const unsubSse = scoutSseClient.subscribe((msg) => {
@@ -1196,9 +1217,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
           applyMonitorSnapshotPayload(msg.data);
           return;
         }
-        scheduleRefresh();
+        scheduleRefresh(true);
       } else if (msg.kind === 'live' || msg.kind === 'sim') {
-        scheduleRefresh();
+        scheduleRefresh(true);
       }
     });
     const interval = window.setInterval(() => {

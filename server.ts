@@ -57,6 +57,8 @@ import {
   isBinance2015AuthError,
   sanitizeApiCredential,
 } from './utils/binanceIpWhitelist';
+import { StaircaseLiveManager } from './services/staircaseHedge/liveAdapter';
+import type { DetectedPositionsInput, ExistingPositionSnapshotInput } from './services/staircaseHedge/strategyEngine';
 
 // 🛡️ [进程第一前沿防护]: 在任何路由、网络与模块加载前挂载全局异常与信号拦截，确保单个路由或异步错误绝不导致 Node 退出
 const _recentPersistKeys = new Map<string, number>();
@@ -7560,6 +7562,411 @@ async function startServer() {
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || "symbol-filters unavailable" });
+    }
+  });
+
+  // 3. 阶梯防爆换仓循环 — 服务端实盘运行器与轻量控制路由
+  const staircaseRuntimeMeta: {
+    enabled: boolean;
+    maxRounds: number;
+    slotTotalAmountU: number;
+    symbolSlotAmountsU: Record<string, number>;
+    activeExchange: 'BINANCE' | 'OKX';
+    realTrading: boolean;
+    lastSyncAt: number;
+    lastResetAt: number;
+    lastError: string | null;
+  } = {
+    enabled: false,
+    maxRounds: 2,
+    slotTotalAmountU: 0,
+    symbolSlotAmountsU: {},
+    activeExchange: 'BINANCE',
+    realTrading: false,
+    lastSyncAt: 0,
+    lastResetAt: 0,
+    lastError: null,
+  };
+
+  const staircaseLiveManager = new StaircaseLiveManager({
+    pollIntervalMs: 3000,
+    maxRetries: 1,
+    client: {
+      fetchMarkPrice: async (symbol: string) => {
+        const formatted = formatBinanceSymbol(symbol);
+        const payload = backgroundDaemon.loadPositionsPayload();
+        const hit = (Array.isArray(payload.positions) ? payload.positions : []).find(
+          (p: any) => p && formatBinanceSymbol(String(p.symbol || '')) === formatted && Number(p.markPrice) > 0
+        );
+        if (hit) return Number(hit.markPrice);
+
+        if (binanceBannedUntilTimestamp > Date.now()) {
+          throw new Error(`币安限频保护中 (HTTP 418)`);
+        }
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3500);
+        try {
+          const resp = await fetchWithFallback(
+            `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${formatted}`,
+            { signal: controller.signal }
+          );
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data: any = await resp.json();
+          const price = Number(data?.markPrice || 0);
+          if (!(price > 0)) throw new Error(`无效标记价`);
+          return price;
+        } finally {
+          clearTimeout(timeout);
+        }
+      },
+      fetchKlines1h: async (symbol: string, limit: number) => {
+        const formatted = formatBinanceSymbol(symbol);
+        if (binanceBannedUntilTimestamp > Date.now()) {
+          throw new Error(`币安限频保护中 (HTTP 418)`);
+        }
+        try {
+          binanceRateLimiter.checkCanRequest(false);
+        } catch (err: any) {
+          throw new Error(err?.message || '限速器拦截 1h K 线请求');
+        }
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        try {
+          const safeLimit = Math.min(24, Math.max(1, Math.floor(limit || 12)));
+          const resp = await fetchWithFallback(
+            `https://fapi.binance.com/fapi/v1/klines?symbol=${formatted}&interval=1h&limit=${safeLimit}`,
+            { signal: controller.signal }
+          );
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const raw: any = await resp.json();
+          if (!Array.isArray(raw)) return [];
+          return raw.map((row: any) => ({
+            openTime: Number(row?.[0] || 0),
+            high: Number(row?.[2] || 0),
+            low: Number(row?.[3] || 0),
+            close: Number(row?.[4] || 0),
+          }));
+        } finally {
+          clearTimeout(timeout);
+        }
+      },
+      fetchSymbolPrecision: async (symbol: string) => {
+        const formatted = formatBinanceSymbol(symbol);
+        if (symbolFilterCache.size === 0) {
+          await Promise.race([
+            getExchangeInfo(),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ]);
+        }
+        const f = symbolFilterCache.get(formatted);
+        if (f) {
+          return {
+            qtyStep: Number(f.stepSize) > 0 ? Number(f.stepSize) : 0.001,
+            minQty: Number(f.minQty) > 0 ? Number(f.minQty) : 0.001,
+            minNotionalU: Number(f.minNotional) > 0 ? Number(f.minNotional) : undefined,
+          };
+        }
+        return { qtyStep: 0.001, minQty: 0.001 };
+      },
+      fetchDetectedPositions: async (symbol: string): Promise<DetectedPositionsInput> => {
+        const formatted = formatBinanceSymbol(symbol);
+        const payload = backgroundDaemon.loadPositionsPayload();
+        const list = Array.isArray(payload.positions) ? payload.positions : [];
+        const matched = list.filter(
+          (p: any) => p && formatBinanceSymbol(String(p.symbol || '')) === formatted && Number(p.amount) > 0 && !p.isBeingClosed
+        );
+        const longCoins: string[] = [];
+        const shortCoins: string[] = [];
+        let longAmountU = 0;
+        let shortAmountU = 0;
+        const positions: ExistingPositionSnapshotInput[] = [];
+        for (const p of matched) {
+          const dir = String(p.side || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+          const qty = Number(p.amount || 0);
+          const entryPrice = Number(p.entryPrice || p.markPrice || 0);
+          const amountU =
+            Number(p.cost_usdt) > 0
+              ? Number(p.cost_usdt)
+              : Number(p.initialAmountUsdt) > 0
+                ? Number(p.initialAmountUsdt)
+                : qty * entryPrice;
+          if (dir === 'LONG') {
+            longCoins.push(formatted);
+            longAmountU += amountU;
+          } else {
+            shortCoins.push(formatted);
+            shortAmountU += amountU;
+          }
+          if (!p.mainPositionId && entryPrice > 0 && qty > 0) {
+            positions.push({
+              direction: dir,
+              entryPrice,
+              amountU,
+              qty,
+              openedAt: Number(p.entryTime || Date.now()),
+              orderId: p.entryId ? String(p.entryId) : undefined,
+              peakProfitPct: Number(p.maxPnLPercent || 0),
+            });
+          }
+        }
+        return { longCoins, shortCoins, longAmountU, shortAmountU, positions };
+      },
+      submitOrder: async (params) => {
+        // 严格遵守单平台锁定、限速熔断与实盘安全门禁：服务端不持有明文密钥时绝不盲发实盘单
+        const now = Date.now();
+        if (!staircaseRuntimeMeta.enabled || !staircaseRuntimeMeta.realTrading) {
+          return {
+            intentId: params.clientOrderId,
+            clientOrderId: params.clientOrderId,
+            status: 'REJECTED',
+            filledQty: 0,
+            avgPrice: 0,
+            filledAmountU: 0,
+            executedAt: now,
+            error: '当前非实盘托管启用状态，已拦截服务端下单',
+          };
+        }
+        if (binanceBannedUntilTimestamp > now) {
+          return {
+            intentId: params.clientOrderId,
+            clientOrderId: params.clientOrderId,
+            status: 'REJECTED',
+            filledQty: 0,
+            avgPrice: 0,
+            filledAmountU: 0,
+            executedAt: now,
+            error: '处于币安 HTTP 418 熔断保护期，已拦截下单',
+          };
+        }
+        return {
+          intentId: params.clientOrderId,
+          clientOrderId: params.clientOrderId,
+          status: 'REJECTED',
+          filledQty: 0,
+          avgPrice: 0,
+          filledAmountU: 0,
+          executedAt: now,
+          error: `单平台(${staircaseRuntimeMeta.activeExchange})实盘下单需通过前端授权密钥通道执行，服务端托管仅维护状态机与风控监控`,
+        };
+      },
+    },
+    onError: (sym, err) => {
+      staircaseRuntimeMeta.lastError = `[${sym}] ${err instanceof Error ? err.message : String(err)}`;
+    },
+  });
+
+  // 实盘 7 节点客户端已确认成交的非敏感状态快照（供 /api/staircase/status 准确展示）
+  const staircaseLiveClientStates = new Map<string, Record<string, unknown>>();
+  const isValidStaircaseSymbol = (s: string): boolean => /^[A-Z0-9]{2,24}$/.test(s);
+
+  app.get("/api/staircase/status", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    const status = staircaseLiveManager.getStatus();
+    const mergedStates: Record<string, unknown> = { ...status.states };
+    for (const [sym, st] of staircaseLiveClientStates.entries()) {
+      mergedStates[sym] = st;
+    }
+    const mergedSymbols = Array.from(new Set([...status.activeSymbols, ...staircaseLiveClientStates.keys()]));
+    return res.json({
+      success: true,
+      config: staircaseRuntimeMeta,
+      activeSymbols: mergedSymbols,
+      states: mergedStates,
+      timestamp: Date.now(),
+    });
+  });
+
+  app.post("/api/staircase/live-state", (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const rawSymbol = typeof body.symbol === 'string' ? body.symbol.trim().toUpperCase() : '';
+      if (!isValidStaircaseSymbol(rawSymbol)) {
+        return res.status(400).json({ success: false, error: '非法币种标识' });
+      }
+      const st = body.state;
+      if (!st || typeof st !== 'object' || Array.isArray(st)) {
+        return res.status(400).json({ success: false, error: '缺少有效的 state 对象' });
+      }
+      const rawSn = st.sevenNodeState && typeof st.sevenNodeState === 'object' ? st.sevenNodeState : null;
+      const safeSnapshot: Record<string, unknown> = {
+        symbol: rawSymbol,
+        enabled: Boolean(st.enabled),
+        stage: typeof st.stage === 'string' ? st.stage.slice(0, 32) : 'RUNNING',
+        currentDirection: st.currentDirection === 'SHORT' ? 'SHORT' : st.currentDirection === 'LONG' ? 'LONG' : 'PENDING',
+        currentRound: Math.max(0, Math.floor(Number(st.currentRound ?? 1) || 1)),
+        completedRounds: Math.max(0, Math.floor(Number(st.completedRounds ?? 0) || 0)),
+        maxRounds: Math.max(1, Math.min(20, Math.floor(Number(st.maxRounds ?? 2) || 2))),
+        slotTotalAmountU: Math.max(0, Number(st.slotTotalAmountU ?? 0) || 0),
+        avg1hAmplitudePct: Number.isFinite(Number(st.avg1hAmplitudePct)) ? Number(st.avg1hAmplitudePct) : null,
+        amplitudeStatus: typeof st.amplitudeStatus === 'string' ? st.amplitudeStatus.slice(0, 32) : undefined,
+        amplitudeDegraded: Boolean(st.amplitudeDegraded),
+        amplitudeNotice: typeof st.amplitudeNotice === 'string' ? st.amplitudeNotice.slice(0, 200) : undefined,
+        resolvedVolatilityTier:
+          st.resolvedVolatilityTier && typeof st.resolvedVolatilityTier === 'object'
+            ? {
+                tier: {
+                  id: String((st.resolvedVolatilityTier as any)?.tier?.id || '').slice(0, 32),
+                  label: String((st.resolvedVolatilityTier as any)?.tier?.label || '').slice(0, 64),
+                },
+              }
+            : undefined,
+        sevenNodeState: rawSn
+          ? {
+              side: rawSn.side === 'SHORT' ? 'SHORT' : 'LONG',
+              currentNode: Math.max(0, Math.min(7, Math.floor(Number(rawSn.currentNode ?? 0) || 0))),
+              legA: {
+                amountU: Number(rawSn.legA?.amountU ?? 0) || 0,
+                qty: Number(rawSn.legA?.qty ?? 0) || 0,
+                entryPrice: Number(rawSn.legA?.entryPrice ?? 0) || 0,
+                realizedCutLossU: Number(rawSn.legA?.realizedCutLossU ?? 0) || 0,
+                debtAmountU: Number(rawSn.legA?.debtAmountU ?? 0) || 0,
+                tag: rawSn.legA?.tag === 'ANTI_LIQ_HEDGE' ? 'ANTI_LIQ_HEDGE' : 'NORMAL',
+              },
+              legB: {
+                amountU: Number(rawSn.legB?.amountU ?? 0) || 0,
+                qty: Number(rawSn.legB?.qty ?? 0) || 0,
+                avgEntryPrice: Number(rawSn.legB?.avgEntryPrice ?? 0) || 0,
+              },
+              hedge: {
+                amountU: Number(rawSn.hedge?.amountU ?? 0) || 0,
+                qty: Number(rawSn.hedge?.qty ?? 0) || 0,
+                avgEntryPrice: Number(rawSn.hedge?.avgEntryPrice ?? 0) || 0,
+                peakProfitU: Number(rawSn.hedge?.peakProfitU ?? 0) || 0,
+              },
+            }
+          : null,
+        updatedAt: Date.now(),
+      };
+      if (staircaseLiveClientStates.size >= 100 && !staircaseLiveClientStates.has(rawSymbol)) {
+        const oldestKey = staircaseLiveClientStates.keys().next().value;
+        if (oldestKey) staircaseLiveClientStates.delete(oldestKey);
+      }
+      staircaseLiveClientStates.set(rawSymbol, safeSnapshot);
+      staircaseRuntimeMeta.lastSyncAt = Date.now();
+      return res.json({ success: true, symbol: rawSymbol, timestamp: Date.now() });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
+  app.post("/api/staircase/sync", async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const enabled = Boolean(body.enabled);
+      const maxRounds = Math.min(20, Math.max(1, Math.floor(Number(body.maxRounds ?? 2) || 2)));
+      const slotTotalAmountU = Math.max(0, Number(body.slotTotalAmountU ?? 0) || 0);
+      const activeExchange: 'BINANCE' | 'OKX' = body.activeExchange === 'OKX' ? 'OKX' : 'BINANCE';
+      const realTrading = Boolean(body.realTrading);
+      const symbols: string[] = Array.isArray(body.symbols)
+        ? body.symbols
+            .filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0)
+            .slice(0, 50)
+            .map((s: string) => s.trim().toUpperCase())
+        : [];
+
+      const symbolSlotAmountsU: Record<string, number> = {};
+      if (body.symbolSlotAmountsU && typeof body.symbolSlotAmountsU === 'object') {
+        for (const [rawSym, rawAmt] of Object.entries(body.symbolSlotAmountsU as Record<string, unknown>)) {
+          const cleanSym = String(rawSym || '').trim().toUpperCase();
+          const parsedAmt = Number(rawAmt);
+          if (cleanSym && Number.isFinite(parsedAmt) && parsedAmt > 0) {
+            symbolSlotAmountsU[cleanSym] = Math.round(parsedAmt * 100) / 100;
+          }
+        }
+      }
+
+      if (!enabled) {
+        const cleared = await staircaseLiveManager.resetAll();
+        staircaseLiveClientStates.clear();
+        staircaseRuntimeMeta.enabled = false;
+        staircaseRuntimeMeta.realTrading = realTrading;
+        staircaseRuntimeMeta.activeExchange = activeExchange;
+        staircaseRuntimeMeta.slotTotalAmountU = 0;
+        staircaseRuntimeMeta.symbolSlotAmountsU = {};
+        staircaseRuntimeMeta.lastError = null;
+        staircaseRuntimeMeta.lastResetAt = Date.now();
+        staircaseRuntimeMeta.lastSyncAt = Date.now();
+        return res.json({
+          success: true,
+          action: 'RESET_AND_CLEARED',
+          clearedSymbols: cleared,
+          config: staircaseRuntimeMeta,
+          timestamp: Date.now(),
+        });
+      }
+
+      staircaseRuntimeMeta.enabled = true;
+      staircaseRuntimeMeta.maxRounds = maxRounds;
+      staircaseRuntimeMeta.slotTotalAmountU = slotTotalAmountU;
+      staircaseRuntimeMeta.symbolSlotAmountsU = symbolSlotAmountsU;
+      staircaseRuntimeMeta.activeExchange = activeExchange;
+      staircaseRuntimeMeta.realTrading = realTrading;
+      staircaseRuntimeMeta.lastSyncAt = Date.now();
+
+      for (const sym of symbols) {
+        const perSymSlotU =
+          symbolSlotAmountsU[sym] > 0
+            ? symbolSlotAmountsU[sym]
+            : symbols.length === 1 && slotTotalAmountU > 0
+              ? slotTotalAmountU
+              : 0;
+        await staircaseLiveManager.ensureRunner({
+          symbol: sym,
+          slotTotalAmountU: perSymSlotU,
+          maxRounds,
+          enabled: true,
+          // 实盘 7 节点下单由客户端授权密钥通道执行，此处仅托管元数据与监控，避免旧版 runner 重复拦截报错
+          autoStart: false,
+        });
+      }
+
+      const status = staircaseLiveManager.getStatus();
+      const mergedStates: Record<string, unknown> = { ...status.states };
+      for (const [sym, st] of staircaseLiveClientStates.entries()) {
+        mergedStates[sym] = st;
+      }
+      const mergedSymbols = Array.from(new Set([...status.activeSymbols, ...staircaseLiveClientStates.keys()]));
+      return res.json({
+        success: true,
+        action: 'SYNCED',
+        config: staircaseRuntimeMeta,
+        activeSymbols: mergedSymbols,
+        states: mergedStates,
+        timestamp: Date.now(),
+      });
+    } catch (err: any) {
+      staircaseRuntimeMeta.lastError = err?.message || String(err);
+      return res.status(500).json({ success: false, error: staircaseRuntimeMeta.lastError });
+    }
+  });
+
+  app.post("/api/staircase/reset", async (req, res) => {
+    try {
+      const symbol =
+        req.body && typeof req.body.symbol === 'string' ? req.body.symbol.trim().toUpperCase() : '';
+      let clearedSymbols: string[] = [];
+      if (symbol) {
+        await staircaseLiveManager.resetSymbol(symbol);
+        staircaseLiveClientStates.delete(symbol);
+        delete staircaseRuntimeMeta.symbolSlotAmountsU[symbol];
+        clearedSymbols = [symbol];
+      } else {
+        clearedSymbols = await staircaseLiveManager.resetAll();
+        staircaseLiveClientStates.clear();
+        staircaseRuntimeMeta.enabled = false;
+        staircaseRuntimeMeta.slotTotalAmountU = 0;
+        staircaseRuntimeMeta.symbolSlotAmountsU = {};
+        staircaseRuntimeMeta.lastError = null;
+      }
+      staircaseRuntimeMeta.lastResetAt = Date.now();
+      return res.json({
+        success: true,
+        clearedSymbols,
+        config: staircaseRuntimeMeta,
+        timestamp: Date.now(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || String(err) });
     }
   });
 

@@ -16,7 +16,10 @@ import { Terminal, Radar } from 'lucide-react';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ScoutUnifiedHub } from './ScoutUnifiedHub';
 import { priceRegistry } from '../services/priceRegistry';
-import { detectDirectionFromPositions } from '../services/staircaseHedge/strategyEngine';
+import {
+    clearStaircaseBrowserCache,
+    detectDirectionFromPositions,
+} from '../services/staircaseHedge/strategyEngine';
 
 import ModuleHeader from './Settings/ModuleHeader';
 import { GlobalProcessGuard } from './Settings/GlobalProcessGuard';
@@ -139,6 +142,11 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         const current = settings.stopLoss;
         const willEnable = !current[feature];
 
+        const willTurnOffStaircase =
+            Boolean(current.staircaseAntiLiqEnabled) &&
+            ((feature === 'staircaseAntiLiqEnabled' && !willEnable) ||
+                (feature !== 'staircaseAntiLiqEnabled' && willEnable));
+
         if (willEnable) {
             if (feature === 'hedgeProfitClear') {
                 handleChange('stopLoss', 'callbackProfitClear', false);
@@ -158,19 +166,36 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                 handleChange('stopLoss', 'staircaseAntiLiqEnabled', false);
             }
         }
+
+        if (willTurnOffStaircase) {
+            clearStaircaseBrowserCache();
+            void fetch('/api/staircase/reset', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}',
+            }).catch(() => {});
+        }
         
         handleChange('stopLoss', feature as string, willEnable);
     };
 
     const staircaseSlotSummary = useMemo(() => {
+        if (!settings.stopLoss.staircaseAntiLiqEnabled) {
+            return {
+                hasLiveSlotTotal: false,
+                slotTotalAmountU: 100,
+                symbolSlotKey: '',
+                coinCount: 0,
+                detectedDirection: 'PENDING' as const,
+            };
+        }
         const valid = (activePositions || []).filter(
             (p) => p && Number(p.amount) > 0 && !p.isBeingClosed
         );
-        const primary = valid.some((p) => !p.isHedge)
-            ? valid.filter((p) => !p.isHedge)
-            : valid;
-        const longPos = primary.filter((p) => p.side === PositionSide.LONG);
-        const shortPos = primary.filter((p) => p.side === PositionSide.SHORT);
+        const primary = valid.filter(
+            (p) => !p.isHedge && !p.mainPositionId && !String(p.entryId || '').startsWith('HEDGE_')
+        );
+        const dirSource = primary.length > 0 ? primary : valid;
 
         const calcPosU = (p: Position): number => {
             const u =
@@ -184,9 +209,30 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
             return Number.isFinite(u) && u > 0 ? u : 0;
         };
 
+        const perSymbolSlotMap = new Map<string, number>();
+        for (const p of primary) {
+            const sym = String(p.symbol || '').trim().toUpperCase();
+            if (!sym) continue;
+            const u = calcPosU(p);
+            if (u > 0) {
+                perSymbolSlotMap.set(sym, Math.round(((perSymbolSlotMap.get(sym) || 0) + u) * 100) / 100);
+            }
+        }
+
+        const coinEntries = Array.from(perSymbolSlotMap.entries()).sort(([a], [b]) => a.localeCompare(b));
+        const totalPrimaryU = coinEntries.reduce((sum, [, u]) => sum + u, 0);
+        const coinCount = coinEntries.length;
+        const singleCoinSlotU =
+            coinCount > 0 ? Math.round((totalPrimaryU / coinCount) * 100) / 100 : 100;
+        const symbolSlotKey = coinEntries
+            .slice(0, 50)
+            .map(([sym, u]) => `${sym}:${u.toFixed(2)}`)
+            .join(',');
+
+        const longPos = dirSource.filter((p) => p.side === PositionSide.LONG);
+        const shortPos = dirSource.filter((p) => p.side === PositionSide.SHORT);
         const longAmountU = longPos.reduce((sum, p) => sum + calcPosU(p), 0);
         const shortAmountU = shortPos.reduce((sum, p) => sum + calcPosU(p), 0);
-        const rawTotalU = longAmountU + shortAmountU;
         const detectedDirection = detectDirectionFromPositions({
             longCoins: longPos.map((p) => p.symbol),
             shortCoins: shortPos.map((p) => p.symbol),
@@ -195,11 +241,73 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
         });
 
         return {
-            hasLiveSlotTotal: rawTotalU > 0,
-            slotTotalAmountU: rawTotalU > 0 ? Math.round(rawTotalU * 100) / 100 : 100,
+            hasLiveSlotTotal: totalPrimaryU > 0 && coinCount > 0,
+            slotTotalAmountU: singleCoinSlotU,
+            symbolSlotKey,
+            coinCount,
             detectedDirection,
         };
-    }, [activePositions]);
+    }, [activePositions, settings.stopLoss.staircaseAntiLiqEnabled]);
+
+    const staircaseSymbolsKey = useMemo(() => {
+        if (!settings.stopLoss.staircaseAntiLiqEnabled) return '';
+        return Array.from(
+            new Set(
+                (activePositions || [])
+                    .filter((p) => p && Number(p.amount) > 0 && !p.isBeingClosed && p.symbol)
+                    .map((p) => String(p.symbol).toUpperCase())
+            )
+        )
+            .sort()
+            .slice(0, 50)
+            .join(',');
+    }, [activePositions, settings.stopLoss.staircaseAntiLiqEnabled]);
+
+    useEffect(() => {
+        if (!settings.stopLoss.staircaseAntiLiqEnabled) {
+            return;
+        }
+        const controller = new AbortController();
+        const symbols = staircaseSymbolsKey ? staircaseSymbolsKey.split(',').filter(Boolean) : [];
+        const symbolSlotAmountsU: Record<string, number> = {};
+        if (staircaseSlotSummary.symbolSlotKey) {
+            for (const entry of staircaseSlotSummary.symbolSlotKey.split(',')) {
+                const [sym, valStr] = entry.split(':');
+                const val = Number(valStr);
+                if (sym && Number.isFinite(val) && val > 0) {
+                    symbolSlotAmountsU[sym] = val;
+                }
+            }
+        }
+
+        void fetch('/api/staircase/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+                enabled: true,
+                maxRounds: Math.max(1, Number(settings.stopLoss.staircaseMaxRounds ?? 2) || 2),
+                slotTotalAmountU: staircaseSlotSummary.hasLiveSlotTotal ? staircaseSlotSummary.slotTotalAmountU : 0,
+                symbolSlotAmountsU,
+                activeExchange: settings.system?.activeExchange === 'OKX' ? 'OKX' : 'BINANCE',
+                realTrading: Boolean(settings.system?.realTrading),
+                symbols,
+            }),
+        }).catch(() => {});
+
+        return () => {
+            controller.abort();
+        };
+    }, [
+        settings.stopLoss.staircaseAntiLiqEnabled,
+        settings.stopLoss.staircaseMaxRounds,
+        settings.system?.activeExchange,
+        settings.system?.realTrading,
+        staircaseSlotSummary.hasLiveSlotTotal,
+        staircaseSlotSummary.slotTotalAmountU,
+        staircaseSlotSummary.symbolSlotKey,
+        staircaseSymbolsKey,
+    ]);
 
     // --- GUARD FUNCTIONS ---
     const toggleWakeLock = async () => {

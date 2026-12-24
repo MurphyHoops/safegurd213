@@ -81,6 +81,7 @@ export interface MainAccountControlConfig {
       traderNickname?: string;
       exchange: 'BINANCE' | 'OKX';
       status: 'ACTIVE' | 'PAUSED' | 'DRAINING_CLOSE_ONLY';
+      isPositionPublic?: boolean;
       isPrivate?: boolean;
       inviteCode?: string;
       privateDetectReason?: string;

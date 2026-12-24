@@ -153,11 +153,11 @@ const BINANCE_FSTREAM_WS_BASES = [
   'wss://fstream3.binance.com/ws',
 ];
 
-const WS_PING_INTERVAL_MS = 20_000; // 每 20 秒发送心跳 ping
-const WS_PONG_TIMEOUT_MS = 45_000; // 超 45 秒未收到 pong 判定为僵尸连接
+const WS_PING_INTERVAL_MS = 15_000; // 每 15 秒发送心跳 ping
+const WS_PONG_TIMEOUT_MS = 30_000; // 超 30 秒未收到 pong 判定为僵尸连接
 const BINANCE_LISTEN_KEY_RENEW_MS = 25 * 60 * 1000; // 每 25 分钟续期 listenKey（防止 60 分钟过期）
-const RECONNECT_CALIBRATION_DELAY_MS = 1_000; // 重连订阅成功后第 1 秒强制触发 REST 全量快照对账
-const RECONNECT_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000];
+const RECONNECT_CALIBRATION_DELAY_MS = 350; // 重连订阅成功后 350ms 强制触发 REST 全量快照对账
+const RECONNECT_BACKOFF_STEPS_MS = [2_000, 5_000, 12_000, 25_000];
 const OKX_1000_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'RATS', 'SATS', 'XEC']);
 
 const ipv4DnsCache = new Map<string, { ip: string; expiresAt: number }>();

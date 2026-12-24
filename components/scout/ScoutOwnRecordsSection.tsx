@@ -428,8 +428,8 @@ export const ScoutOwnRecordsSection: React.FC<ScoutOwnRecordsSectionProps> = ({
                 ){' · '}现货↔合约划转(手动同步)
               </div>
               <div className="text-slate-400">
-                <span className="text-amber-300 font-bold">🔒 官方未开放：</span>
-                币安 Open API 未向跟随者开放 Copy Trading 子钱包实时持仓、逐笔跟单成交明细及私域跟单关系校验（仅记录可查余额变动差值与 fapi 自身记录）。
+                <span className="text-cyan-300 font-bold">ℹ️ 边界说明：</span>
+                私域带单不在程序内跟单，请在手机 App 操作；程序侧自动记录小号自身可获取的 fapi 开平仓、收益流水与钱包余额变动。
               </div>
             </>
           ) : (
@@ -444,17 +444,16 @@ export const ScoutOwnRecordsSection: React.FC<ScoutOwnRecordsSectionProps> = ({
         </div>
       )}
 
-      {/* 币安 Copy Trading 子钱包隔离说明 / API 受限提示 */}
+      {/* 币安跟单钱包定位说明 / API 受限提示 */}
       {exchange === 'BINANCE' && (copyWalletUsdt ?? 0) > 0 ? (
-        <div className="px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 leading-relaxed">
-          💼 <strong>币安跟单子钱包隔离说明：</strong>
-          检测到该小号「跟单子钱包 (Copy Trading)」余额为{' '}
-          <strong className="font-mono text-amber-300">{copyWalletUsdt!.toFixed(2)} USDT</strong>。
-          因币安官方 Open API 不向跟随者开放 Copy Trading 子钱包逐笔下单/持仓接口，此处仅客观采集该小号自身的{' '}
-          <span className="font-mono">fapi</span> 成交/收益流水、私有 WS 推送及跟单钱包余额真实变动差值（已过滤 ±0.01U 微小估值抖动，绝不用带单员数据冒充）。
+        <div className="px-3 py-2 rounded-lg bg-slate-900/90 border border-cyan-500/30 text-[11px] text-slate-300 leading-relaxed">
+          💼 检测到跟单钱包余额{' '}
+          <strong className="font-mono text-cyan-300">{copyWalletUsdt!.toFixed(2)} USDT</strong>（通道正常）：
+          私域带单不在程序内跟单，请在手机 App 操作；本台账自动记录小号自身可获取的{' '}
+          <span className="font-mono">fapi</span> 开平仓、收益流水与跟单钱包余额真实变动（已过滤 ±0.05U 估值抖动）。
         </div>
       ) : syncMeta?.copyWalletLimitationNote ? (
-        <div className="px-3 py-2 rounded-lg bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
+        <div className="px-3 py-2 rounded-lg bg-slate-900/80 border border-slate-700/80 text-[11px] text-slate-300 leading-relaxed">
           ℹ️ {syncMeta.copyWalletLimitationNote}
         </div>
       ) : null}

@@ -86,4 +86,17 @@ export class JsonStateStore {
       throw err;
     }
   }
+
+  /**
+   * 仅清理本目录中匹配 hedge_state_*.json 的持久化状态文件，绝不误删无关文件
+   */
+  async clearAll(): Promise<string[]> {
+    const symbols = await this.listSymbols();
+    const removed: string[] = [];
+    for (const sym of symbols) {
+      await this.clear(sym);
+      removed.push(sym);
+    }
+    return removed;
+  }
 }

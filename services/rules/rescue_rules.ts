@@ -29,6 +29,11 @@ export function checkRescueRules(
         return false;
     }
 
+    // 🔒 [互斥交接] 开启「3. 阶梯防爆换仓循环」时交由阶梯防爆桥接器托管，跳过方案 2/3/4
+    if (settings.stopLoss?.staircaseAntiLiqEnabled) {
+        return false;
+    }
+
     // 针对留守对冲仓位 (Orphaned Hedge Position) 的规则进行托管
     if (position.mainPositionId) {
         const parentMainExists = allPositions.some(p => p.entryId === position.mainPositionId);

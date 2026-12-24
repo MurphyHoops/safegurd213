@@ -78,8 +78,8 @@ interface ActiveSlotSummary {
   exchange?: 'BINANCE' | 'OKX';
 }
 
-const POLL_INTERVAL_MS = 2500;
-const RECONCILE_INTERVAL_MS = 10000;
+const POLL_INTERVAL_MS = 1500;
+const RECONCILE_INTERVAL_MS = 4000;
 
 class ScoutLiveConsumer {
   private adapter: MainAccountBridgeAdapter | null = null;
@@ -169,7 +169,7 @@ class ScoutLiveConsumer {
     this.postCloseReconcileTimer = window.setTimeout(() => {
       this.postCloseReconcileTimer = null;
       this.triggerImmediateDispatchPoll(true);
-    }, 1200);
+    }, 500);
   }
 
   private handleRealtimeEvent(evt: UnifiedRealtimeEvent): void {

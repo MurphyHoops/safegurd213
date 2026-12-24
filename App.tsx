@@ -23,6 +23,8 @@ import { normalizeSymbol, resolvePrice, isMajorCoin, isMemeScaledCoin } from './
 import { priceRegistry } from './services/priceRegistry';
 import { browserKeepAlive } from './services/browserKeepAlive';
 import { positionKlineStore } from './services/positionKlineStore';
+import type { StaircaseLiveOrderRequest, StaircaseLiveOrderResult } from './services/staircaseHedge/simBridge';
+import type { HedgeCycleState } from './services/staircaseHedge/strategyEngine';
 import KlineChartModal from './components/KlineChartModal';
 import { FuseAlertModal, FuseAlertData } from './components/FuseAlertModal';
 import { IpChangeAlertModal, IpChangeAlertData } from './components/IpChangeAlertModal';
@@ -1810,6 +1812,8 @@ const AppContent: React.FC = () => {
     const onRealCloseRef = useRef<any>(null);
     const onRealOpenRef = useRef<any>(null);
     const onRealReopenRef = useRef<any>(null);
+    const onRealStaircaseOrderRef = useRef<((req: StaircaseLiveOrderRequest) => Promise<StaircaseLiveOrderResult>) | null>(null);
+    const onStaircaseStateSyncedRef = useRef<((symbol: string, state: HedgeCycleState) => void) | null>(null);
     const pendingHedgesRef = useRef<Set<string>>(new Set());
     const pendingClosesRef = useRef<Set<string>>(new Set());
     const lastBinanceWsMutationAtRef = useRef<number>(0);
@@ -2169,6 +2173,21 @@ const AppContent: React.FC = () => {
             if (onRealReopenRef.current) {
                 await onRealReopenRef.current(symbol, side, amountUsdt, reason, extraProps);
             }
+        };
+        sim.onRealStaircaseOrder = async (req) => {
+            if (!onRealStaircaseOrderRef.current) {
+                return {
+                    success: false,
+                    filledQty: 0,
+                    avgPrice: 0,
+                    filledAmountU: 0,
+                    error: '实盘7节点下单通道尚未就绪',
+                };
+            }
+            return await onRealStaircaseOrderRef.current(req);
+        };
+        sim.onStaircaseStateSynced = (symbol, state) => {
+            onStaircaseStateSyncedRef.current?.(symbol, state);
         };
         sim.onLog = (type, message, immediate) => {
             handleLog(type, message, immediate);
@@ -5636,11 +5655,134 @@ const AppContent: React.FC = () => {
         }
     }, [handleOpenPosition, realPrices]);
 
+    // 7 节点阶梯防爆实盘专属执行通道（绕过旧版单次对冲/一砍一补锁，严守凭证检查、超时与成交确认后再推进状态机）
+    const handleRealStaircaseOrder = useCallback(async (req: StaircaseLiveOrderRequest): Promise<StaircaseLiveOrderResult> => {
+        const cleanSymbol = normalizeSymbol(req.symbol);
+        const posExchange: 'BINANCE' | 'OKX' = req.exchange === 'OKX' ? 'OKX' : 'BINANCE';
+        const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
+        const apiKey = posExchange === 'OKX' ? settingsRef.current.system.okxApiKey : settingsRef.current.system.binanceApiKey;
+        const apiSecret = posExchange === 'OKX' ? settingsRef.current.system.okxApiSecret : settingsRef.current.system.binanceApiSecret;
+        const okxPassphrase = settingsRef.current.system.okxPassphrase;
+
+        if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
+            return {
+                success: false,
+                filledQty: 0,
+                avgPrice: 0,
+                filledAmountU: 0,
+                error: `${posExchange} API 密钥未配置`,
+            };
+        }
+
+        const isOpen = req.action === 'OPEN';
+        const isHedgeOrder = req.purpose === 'OPEN_HEDGE';
+        const isCutOrder = req.purpose === 'CUT_A';
+        const isRefillOrBOrder = req.purpose === 'OPEN_B' || req.purpose === 'ADD_B' || req.purpose === 'RESTORE_A';
+        const isReopenOrder = req.purpose === 'REOPEN_A';
+        const refPrice = priceRegistry.getPrice(cleanSymbol) || realPrices[cleanSymbol] || 0;
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 25000);
+        try {
+            const resp = posExchange === 'OKX'
+                ? await fetch('/api/okx/order', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        passphrase: okxPassphrase,
+                        isSimulated: isOkxSimulated,
+                        symbol: cleanSymbol,
+                        side: req.side,
+                        action: req.action,
+                        quantity: req.quantity,
+                        amountUsdt: req.amountUsdt,
+                        leverage: Math.max(1, Math.floor(req.leverage || 20)),
+                    }),
+                })
+                : await fetch('/api/binance/order', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        apiKey,
+                        apiSecret,
+                        symbol: cleanSymbol,
+                        side: req.side,
+                        action: req.action,
+                        quantity: req.quantity,
+                        amountUsdt: req.amountUsdt,
+                        leverage: Math.max(1, Math.floor(req.leverage || 20)),
+                        isHedge: isHedgeOrder,
+                        isAmputation: isCutOrder,
+                        isRefill: isRefillOrBOrder,
+                        isReopened: isReopenOrder,
+                        allowExisting: isOpen && (isHedgeOrder || isRefillOrBOrder || isReopenOrder),
+                        isManual: false,
+                        reason: req.reason,
+                        price: refPrice > 0 ? refPrice : undefined,
+                    }),
+                });
+
+            const resData = await resp.json().catch(() => ({}));
+            if (resp.ok && resData?.success) {
+                const filledQty = Number(resData.qty || req.quantity || 0);
+                const avgPrice = Number(resData.price || refPrice || 0);
+                const filledAmountU =
+                    Number(resData.cumQuote) > 0
+                        ? Number(resData.cumQuote)
+                        : filledQty > 0 && avgPrice > 0
+                            ? filledQty * avgPrice
+                            : Number(req.amountUsdt || 0);
+                return {
+                    success: true,
+                    filledQty,
+                    avgPrice,
+                    filledAmountU: Math.round(filledAmountU * 100) / 100,
+                    orderId: resData.orderId ? String(resData.orderId) : undefined,
+                };
+            }
+            return {
+                success: false,
+                filledQty: 0,
+                avgPrice: 0,
+                filledAmountU: 0,
+                error: String(resData?.error || `HTTP ${resp.status}`),
+            };
+        } catch (err: unknown) {
+            const isAbort = err instanceof Error && err.name === 'AbortError';
+            return {
+                success: false,
+                filledQty: 0,
+                avgPrice: 0,
+                filledAmountU: 0,
+                error: isAbort ? '实盘下单请求超时 (25s)' : err instanceof Error ? err.message : String(err),
+            };
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    }, [realPrices]);
+
+    const handleStaircaseStateSynced = useCallback((symbol: string, state: HedgeCycleState) => {
+        void fetch('/api/staircase/live-state', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                symbol,
+                state,
+            }),
+        }).catch(() => {});
+    }, []);
+
     // Keep execution refs up to date on every render cycle to avoid stale closures
     onRealHedgeRef.current = handleAutoHedge;
     onRealCloseRef.current = handleAutoClose;
     onRealOpenRef.current = handleAutoOpenRefill;
     onRealReopenRef.current = handleAutoReopen;
+    onRealStaircaseOrderRef.current = handleRealStaircaseOrder;
+    onStaircaseStateSyncedRef.current = handleStaircaseStateSynced;
 
     // @LOCKED: Manually closed state logic
 const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(new Set());
@@ -6489,10 +6631,10 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             const curScouts = copySignalStore.getState().scouts;
             if (!curScouts.some((s) => s.enabled)) return;
             const now = Date.now();
-            if (bgMonitorInFlight || now < bgMonitorCooldownUntil || now - bgMonitorLastAt < 5000) {
+            if (bgMonitorInFlight || now < bgMonitorCooldownUntil || now - bgMonitorLastAt < 2500) {
                 return;
             }
-            if (bgMonitorLastSseAt > 0 && now - bgMonitorLastSseAt < 12000) {
+            if (bgMonitorLastSseAt > 0 && now - bgMonitorLastSseAt < 6000) {
                 return;
             }
             bgMonitorInFlight = true;
@@ -6548,11 +6690,11 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             sseRefreshTimer = window.setTimeout(() => {
                 sseRefreshTimer = null;
                 fetchAndIngestBackendMonitorState();
-            }, 800);
+            }, 150);
         });
         const bgMonitorIngestTimer = window.setInterval(() => {
             fetchAndIngestBackendMonitorState();
-        }, 10000);
+        }, 6000);
 
         // 启动时错峰延迟同步开启中的侦察兵至服务端采集器，避免更新/重启首帧请求风暴触发 HTTP 429
         const runBootScoutSync = () => {

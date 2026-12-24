@@ -219,6 +219,9 @@ export interface MonitorTaskStatusData {
   runMode: 'SIMULATION' | 'LIVE';
   exchange: 'OKX' | 'BINANCE';
   connectionMode: 'PUBLIC_DIRECT' | 'HIDDEN_API';
+  signalSourceTier?: 'PUBLIC_LEAD_DIRECT' | 'FOLLOWER_API' | 'UNREADABLE';
+  positionReadable?: boolean;
+  positionUnreadableReason?: string;
   leadPortfolioId?: string;
   boundTraderNickname?: string;
   targetStatus?: string;
@@ -235,7 +238,7 @@ export interface MonitorTaskStatusData {
   fallbackRateLimited?: boolean;
   fallbackCooldownRemainingMs?: number;
   fallbackErrorDetail?: string;
-  channelMode?: 'WS_PUSH' | 'REST_FALLBACK' | 'AUTH_ERROR' | 'PUBLIC_POLL';
+  channelMode?: 'WS_PUSH' | 'REST_FALLBACK' | 'AUTH_ERROR' | 'PUBLIC_POLL' | 'UNREADABLE';
   channelStatusLabel?: string;
   wsConnected?: boolean;
   wsSubscribedChannels?: string[];
@@ -810,6 +813,9 @@ export function buildScoutMonitorSyncBundle(
         traderNickname: target.nickname,
         exchange: target.exchange,
         status: target.status,
+        ...(target.isPositionPublic !== undefined
+          ? { isPositionPublic: target.isPositionPublic }
+          : {}),
         ...targetPrivatePayload,
       };
       taskPayloads.push(basePayload);
@@ -909,6 +915,36 @@ export function resolveHiddenApiChannelDisplay(
   const copyWalletErr =
     task?.exchange === 'BINANCE' ? String(task?.binanceCopyWalletError || '').trim() : '';
 
+  if (task?.signalSourceTier === 'PUBLIC_LEAD_DIRECT') {
+    const syncTime = fmtTime(task?.lastSuccessAt || task?.lastReconcileAt);
+    const hasSubWs = Boolean(task?.wsConnected);
+    const passiveBalText =
+      availableUsdt !== null
+        ? ` · 小号余额 ${availableUsdt.toFixed(2)}U`
+        : copyWalletU !== null
+          ? ` · 跟单钱包 ${copyWalletU.toFixed(2)}U`
+          : '';
+    return {
+      tone: 'WS',
+      badgeText: hasSubWs
+        ? '🟢 一级路由·公域直读 (小号WS后台记账)'
+        : '🟢 一级路由·公域直读 (高频直连)',
+      shortLabel: '🟢 公域直读',
+      timestampText: `${
+        syncTime ? `最近直读 ${syncTime}` : '正在直读公域带单持仓'
+      }${passiveBalText}`,
+      errorDetail: errorDetail || (task?.channelErrorDetail || ''),
+      availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
+      lowBalanceWarning,
+      isPrivate: privateEval.isPrivate,
+      hasInviteCode: privateEval.hasInviteCode,
+    };
+  }
+
   if (
     task?.privateRestricted ||
     task?.privateAppFollowUnverified ||
@@ -920,24 +956,21 @@ export function resolveHiddenApiChannelDisplay(
     return {
       tone: hasFundedCopyWallet || isWalletErrOnly ? 'FALLBACK' : 'PRIVATE',
       badgeText: hasFundedCopyWallet
-        ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U · 持仓只读受限`
+        ? `🔴 无法读取持仓信息 · 跟单钱包 ${copyWalletU!.toFixed(2)}U`
         : isWalletErrOnly
-          ? '🟡 跟单钱包读取受限 · 请核对App'
-          : privateEval.hasInviteCode
-            ? '🔒 私域带单（已填邀请码 · 待App受邀同步）'
-            : '🔑 需邀请码（私域限制）',
+          ? '🔴 无法读取持仓信息 · 钱包受限'
+          : '🔒 无法读取持仓信息（本程序不读私域持仓）',
       shortLabel: hasFundedCopyWallet
-        ? `💼 跟单钱包 ${copyWalletU!.toFixed(2)}U·受限`
-        : isWalletErrOnly
-          ? '🟡 钱包读取受限'
-          : privateEval.hasInviteCode
-            ? '🔒 私域待App同步'
-            : '🔑 需邀请码',
-      timestampText: syncTime ? `最近同步 ${syncTime}` : '私域权限提示（非网络故障）',
+        ? `🔴 无法读持仓 (${copyWalletU!.toFixed(0)}U)`
+        : '🔴 无法读取持仓信息',
+      timestampText: syncTime
+        ? `最近同步 ${syncTime} · 本程序不能读取私域带单员任何持仓数据信号`
+        : '本程序不能读取私域带单员任何持仓数据信号',
       errorDetail:
+        task?.positionUnreadableReason ||
         errorDetail ||
         privateEval.reason ||
-        '检测到私域带单特征：程序仅保存本地监听目标，交易所官方 API 不支持自动代输邀请码跟单，请确保小号已在交易所 App/Web 受邀加入',
+        '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号，请在手机 App 操作；若小号已接入，后台仅记录小号自身开平仓与资金流水。',
       availableUsdt,
       totalUsdt,
       fundingUsdt,
@@ -955,12 +988,52 @@ export function resolveHiddenApiChannelDisplay(
     const shortReason = shortCodeMatch
       ? shortCodeMatch[1]
       : errorDetail.replace(/^[^:：\[]+[:：]\s*/, '').trim().slice(0, 18);
+    const isUnreadable = task?.positionReadable === false || task?.signalSourceTier === 'UNREADABLE';
     return {
       tone: 'ERROR',
-      badgeText: shortReason ? `🔴 WS受阻（${shortReason}）` : '🔴 WS受阻（鉴权或网络异常）',
-      shortLabel: '🔴 WS受阻',
+      badgeText: isUnreadable
+        ? shortReason
+          ? `🔴 无法读取持仓信息（${shortReason}）`
+          : '🔴 无法读取持仓信息'
+        : shortReason
+          ? `🔴 WS受阻（${shortReason}）`
+          : '🔴 WS受阻（鉴权或网络异常）',
+      shortLabel: isUnreadable ? '🔴 无法读取持仓信息' : '🔴 WS受阻',
       timestampText: syncTime ? `最近检测 ${syncTime}` : '',
-      errorDetail,
+      errorDetail: task?.positionUnreadableReason || errorDetail,
+      availableUsdt,
+      totalUsdt,
+      fundingUsdt,
+      usedMarginUsdt,
+      balanceError,
+      lowBalanceWarning,
+      isPrivate: privateEval.isPrivate,
+      hasInviteCode: privateEval.hasInviteCode,
+    };
+  }
+
+  if (task?.positionReadable === false || task?.signalSourceTier === 'UNREADABLE') {
+    const syncTime = fmtTime(task?.lastReconcileAt || task?.lastSuccessAt);
+    const hasFundedCopyWallet = copyWalletU !== null;
+    return {
+      tone: hasFundedCopyWallet ? 'FALLBACK' : 'ERROR',
+      badgeText: hasFundedCopyWallet
+        ? `🔴 无法读取持仓信息 · 跟单钱包 ${copyWalletU!.toFixed(2)}U`
+        : privateEval.isPrivate
+          ? '🔒 无法读取持仓信息（本程序不读私域持仓）'
+          : '🔴 无法读取持仓信息',
+      shortLabel: '🔴 无法读取持仓信息',
+      timestampText: syncTime
+        ? `最近检测 ${syncTime}${task?.wsConnected ? ' · 小号WS在线' : ''}`
+        : task?.wsConnected
+          ? '小号WS在线 · 无法读取目标持仓'
+          : '无法读取持仓信息',
+      errorDetail:
+        task?.positionUnreadableReason ||
+        errorDetail ||
+        (privateEval.isPrivate
+          ? '本程序不能读取私域带单员任何持仓数据信号'
+          : '带单员与小号只读接口均未返回可用持仓，无法读取持仓信息'),
       availableUsdt,
       totalUsdt,
       fundingUsdt,

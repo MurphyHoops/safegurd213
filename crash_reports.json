@@ -1,5 +1,53 @@
 [
   {
+    "id": "timeout_my1dwwjv_rwhr",
+    "timestamp": 1798106045899,
+    "timeStr": "12/24/2026, 9:54:05 AM",
+    "type": "RENDERER_HEARTBEAT_TIMEOUT",
+    "reason": "Renderer Unresponsive / Frozen / Dead (No heartbeat for >25s)",
+    "message": "前端渲染进程无响应/死锁/非正常暴毙 (心跳中断超 26 秒)",
+    "memoryRssMB": 381,
+    "memoryHeapMB": 234,
+    "unacknowledged": false,
+    "autoRecoveredAt": 1798106069812
+  },
+  {
+    "id": "timeout_my1d6axi_0p5u",
+    "timestamp": 1798104804822,
+    "timeStr": "12/24/2026, 9:33:24 AM",
+    "type": "RENDERER_HEARTBEAT_TIMEOUT",
+    "reason": "Renderer Unresponsive / Frozen / Dead (No heartbeat for >25s)",
+    "message": "前端渲染进程无响应/死锁/非正常暴毙 (心跳中断超 28 秒)",
+    "memoryRssMB": 365,
+    "memoryHeapMB": 419,
+    "unacknowledged": false,
+    "autoRecoveredAt": 1798104810770
+  },
+  {
+    "id": "timeout_my1d4toa_a1gw",
+    "timestamp": 1798104735802,
+    "timeStr": "12/24/2026, 9:32:15 AM",
+    "type": "RENDERER_HEARTBEAT_TIMEOUT",
+    "reason": "Renderer Unresponsive / Frozen / Dead (No heartbeat for >25s)",
+    "message": "前端渲染进程无响应/死锁/非正常暴毙 (心跳中断超 27 秒)",
+    "memoryRssMB": 347,
+    "memoryHeapMB": 312,
+    "unacknowledged": false,
+    "autoRecoveredAt": 1798104737452
+  },
+  {
+    "id": "timeout_my13r57l_5imk",
+    "timestamp": 1798088981025,
+    "timeStr": "12/24/2026, 5:09:41 AM",
+    "type": "RENDERER_HEARTBEAT_TIMEOUT",
+    "reason": "Renderer Unresponsive / Frozen / Dead (No heartbeat for >25s)",
+    "message": "前端渲染进程无响应/死锁/非正常暴毙 (心跳中断超 25 秒)",
+    "memoryRssMB": 336,
+    "memoryHeapMB": 302,
+    "unacknowledged": false,
+    "autoRecoveredAt": 1798088990402
+  },
+  {
     "id": "rej_mxx30vtw",
     "timestamp": 1797845891108,
     "timeStr": "2026/12/21 17:38:11",

@@ -17,7 +17,7 @@ import {
   BINANCE_RATE_LIMIT_FRIENDLY_MSG,
   fetchBinanceLeadPortfolioDetailDirect,
   fetchBinancePublicLeadPositionsDirect,
-  getBinanceRateLimitState,
+  getBinancePositionRateLimitState,
 } from './leadTraderSearchService';
 import {
   PrivateAccountBalance,
@@ -158,6 +158,7 @@ export interface MainAccountControlPayload {
       traderNickname?: string;
       exchange: 'BINANCE' | 'OKX';
       status: 'ACTIVE' | 'PAUSED' | 'DRAINING_CLOSE_ONLY';
+      isPositionPublic?: boolean;
       isPrivate?: boolean;
       inviteCode?: string;
       privateDetectReason?: string;
@@ -222,6 +223,8 @@ export interface ScoutFilterLogEntry {
   detail: string;
 }
 
+export type ScoutSignalSourceTier = 'PUBLIC_LEAD_DIRECT' | 'FOLLOWER_API' | 'UNREADABLE';
+
 export interface ScoutTaskRuntimeStatus {
   scoutId: string;
   parentScoutId?: string;
@@ -229,6 +232,9 @@ export interface ScoutTaskRuntimeStatus {
   runMode: ScoutRunMode;
   exchange: ScoutSourceExchange;
   connectionMode: ScoutConnectionMode;
+  signalSourceTier?: ScoutSignalSourceTier;
+  positionReadable?: boolean;
+  positionUnreadableReason?: string;
   leadPortfolioId?: string;
   boundTraderNickname?: string;
   targetStatus?: string;
@@ -367,6 +373,18 @@ interface InternalTask {
     positionShow?: boolean;
     publicLeadPortfolioId?: string | null;
   } | null;
+  signalSourceTier?: ScoutSignalSourceTier;
+  positionReadable?: boolean;
+  positionUnreadableReason?: string;
+  okxPublicHidden?: boolean;
+  binanceSlowProbeAt?: number;
+  binanceCachedFapiAvailUsdt?: number | null;
+  binanceCachedFapiTotalUsdt?: number | null;
+  binanceCachedCopyWalletUsdt?: number | null;
+  binanceCachedWalletBalErr?: string;
+  binanceCachedSapiStatusNote?: string;
+  binanceCachedSapiLeadPortfolioId?: string;
+  passiveMetaLastSyncAt?: number;
   startedAt?: number;
   baselineInitialized: boolean;
   baselineCount: number;
@@ -391,20 +409,23 @@ interface PublicCacheEntry {
   expiresAt: number;
 }
 
-const POLL_INTERVAL_MS = 3500;
-const BINANCE_PUBLIC_POLL_INTERVAL_MS = 25000; // 币安公域持仓安全轮询间隔上限 25 秒
-const BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS = 8500; // 币安公域单/双路最小轮询间隔 8.5 秒，防撞击 90801003
-const PRIVATE_WS_RECONCILE_INTERVAL_MS = 60000; // 私有 WS 在线时仅每 60 秒执行一次低频静默健康对账，严禁替代 WS 主通道
-const PRIVATE_REST_FALLBACK_INTERVAL_MS = 5000; // 私有 WS 断线/重连期间平滑降级为 5 秒 REST 轮询
-const BINANCE_COPY_WALLET_POLL_INTERVAL_MS = 10000; // 币安跟单子钱包带单直读兜底节流间隔 10 秒（共享缓存 + 单飞合并，严禁高频轰炸 bapi）
-const BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS = [30_000, 60_000, 120_000]; // 兜底触发 90801003 独立退避阶梯
+const POLL_INTERVAL_MS = 2000;
+const BINANCE_PUBLIC_POLL_INTERVAL_MS = 8000; // 币安公域持仓安全轮询间隔上限 8 秒
+const BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS = 2200; // 币安公域单/双路最小轮询间隔 2.2 秒（避免 1s 硬扫触发 90801003）
+const PRIVATE_WS_RECONCILE_INTERVAL_MS = 15000; // 私有 WS 在线时每 15 秒执行一次静默兜底对账
+const PRIVATE_REST_FALLBACK_INTERVAL_MS = 1500; // 私有小号 REST 快速轮询 1.5 秒
+const BINANCE_COPY_WALLET_POLL_INTERVAL_MS = 2200; // 币安跟单子钱包兜底对账节流 2.2 秒
+const BINANCE_SLOW_PROBE_INTERVAL_MS = 12_000; // 币安 SAPI/余额低频探针周期 12 秒，与 1.5s 持仓查询彻底解耦
+const OKX_SLOW_PROBE_INTERVAL_MS = 12_000; // 欧易余额/带单员列表低频探针周期 12 秒，与快速仓位查询彻底解耦
+const PASSIVE_SUB_META_SYNC_INTERVAL_MS = 15_000; // Tier 1 公域直读时小号余额与账本后台被动对账周期 15 秒
+const BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS = [12_000, 25_000, 45_000]; // 兜底触发 90801003 独立轻退避阶梯
 const OKX_59263_LEAD_DIRECT_POLL_INTERVAL_MS = 1800; // 欧易 59263 降级带单员直读高频对账间隔 1.8 秒
 const WS_MICRO_DEBOUNCE_MS = 0; // 0ms 零延迟即时推送：WS 推送到达立即更新快照与事件总线
-const REST_CLOSE_DOUBLE_CONFIRM_MS = 800; // 兜底 REST 无成交提示时的 0.8 秒快速二次复核防误平仓
+const REST_CLOSE_DOUBLE_CONFIRM_MS = 600; // 兜底 REST 无成交提示时的 0.6 秒快速二次复核防误平仓
 const LOW_BALANCE_WARNING_USDT = 20; // 小号可用缓冲金低于 20 USDT 触发温和预警
-const BINANCE_SLOT_STAGGER_STEP_MS = 3500; // 多槽位启动错峰步长 3.5 秒
-const PUBLIC_CACHE_TTL_MS = 2000;
-const BINANCE_PUBLIC_CACHE_TTL_MS = 6000; // 币安公域共享缓存 6 秒，多槽位/兜底复用同一快照，避免触发 90801003
+const BINANCE_SLOT_STAGGER_STEP_MS = 1200; // 多槽位启动错峰步长 1.2 秒
+const PUBLIC_CACHE_TTL_MS = 1000;
+const BINANCE_PUBLIC_CACHE_TTL_MS = 1200; // 币安公域共享缓存 1.2 秒，多槽位复用同时消除双层陈旧等待
 const MAX_PUBLIC_CACHE_ENTRIES = 100;
 const MAX_FILTER_LOGS_PER_TASK = 30;
 const UPSTREAM_TIMEOUT_MS = 8000;
@@ -1012,10 +1033,87 @@ class ScoutSignalMonitor {
     return false;
   }
 
+  private resolveTaskSignalRouting(task: InternalTask): {
+    tier: ScoutSignalSourceTier;
+    cleanLeadId: string;
+    isPrivate: boolean;
+    isHiddenLead: boolean;
+    hasFollowerApi: boolean;
+  } {
+    const meta = this.getTargetMeta(task.config.scoutId);
+    const cleanLeadId = sanitizePortfolioId(
+      task.config.leadPortfolioId || meta?.traderId,
+      task.config.exchange
+    );
+    const privateEval = detectPrivateLeadTarget({
+      isPrivate: meta?.isPrivate ?? task.config.isPrivate,
+      inviteCode: meta?.inviteCode ?? task.config.inviteCode,
+      privateDetectReason: meta?.privateDetectReason ?? task.config.privateDetectReason,
+    });
+    const isDynPrivate = task.lastBinanceDetailInfo?.portfolioType === 'PRIVATE';
+    const isPrivate = Boolean(privateEval.isPrivate || isDynPrivate);
+    const isHiddenLead = Boolean(
+      meta?.isPositionPublic === false ||
+        task.lastBinanceDetailInfo?.positionShow === false ||
+        task.okxPublicHidden
+    );
+    const hasFollowerApi = Boolean(
+      task.config.connectionMode === 'HIDDEN_API' &&
+        task.config.apiKey?.trim() &&
+        task.config.apiSecret?.trim() &&
+        (task.config.exchange !== 'OKX' || task.config.passphrase?.trim())
+    );
+
+    if (cleanLeadId && !isPrivate && !isHiddenLead) {
+      return {
+        tier: 'PUBLIC_LEAD_DIRECT',
+        cleanLeadId,
+        isPrivate,
+        isHiddenLead,
+        hasFollowerApi,
+      };
+    }
+    if (hasFollowerApi) {
+      return {
+        tier: 'FOLLOWER_API',
+        cleanLeadId,
+        isPrivate,
+        isHiddenLead,
+        hasFollowerApi,
+      };
+    }
+    return {
+      tier: 'UNREADABLE',
+      cleanLeadId,
+      isPrivate,
+      isHiddenLead,
+      hasFollowerApi,
+    };
+  }
+
   private getBasePollIntervalMs(task: InternalTask): number {
-    if (task.config.connectionMode === 'HIDDEN_API') {
+    const routing = this.resolveTaskSignalRouting(task);
+    if (routing.tier === 'PUBLIC_LEAD_DIRECT') {
+      if (task.config.exchange === 'BINANCE') {
+        const activeBinancePublic = Array.from(this.tasks.values()).filter(
+          (t) =>
+            !t.disposed &&
+            t.config.exchange === 'BINANCE' &&
+            this.resolveTaskSignalRouting(t).tier === 'PUBLIC_LEAD_DIRECT'
+        ).length;
+        return Math.max(
+          BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS,
+          Math.min(BINANCE_PUBLIC_POLL_INTERVAL_MS, Math.max(1, activeBinancePublic) * 2200)
+        );
+      }
+      return POLL_INTERVAL_MS;
+    }
+    if (routing.tier === 'FOLLOWER_API') {
       if (task.config.exchange === 'OKX' && task.okx59263Fallback) {
         return OKX_59263_LEAD_DIRECT_POLL_INTERVAL_MS;
+      }
+      if (task.config.exchange === 'OKX' && routing.cleanLeadId) {
+        return PRIVATE_REST_FALLBACK_INTERVAL_MS;
       }
       if (this.isBinanceCopyWalletTask(task)) {
         return BINANCE_COPY_WALLET_POLL_INTERVAL_MS;
@@ -1023,18 +1121,6 @@ class ScoutSignalMonitor {
       return task.wsInfo?.wsConnected
         ? PRIVATE_WS_RECONCILE_INTERVAL_MS
         : PRIVATE_REST_FALLBACK_INTERVAL_MS;
-    }
-    if (task.config.exchange === 'BINANCE') {
-      const activeBinancePublic = Array.from(this.tasks.values()).filter(
-        (t) =>
-          !t.disposed &&
-          t.config.exchange === 'BINANCE' &&
-          t.config.connectionMode === 'PUBLIC_DIRECT'
-      ).length;
-      return Math.max(
-        BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS,
-        Math.min(BINANCE_PUBLIC_POLL_INTERVAL_MS, activeBinancePublic * 4000 + 3000)
-      );
     }
     return POLL_INTERVAL_MS;
   }
@@ -1336,6 +1422,159 @@ class ScoutSignalMonitor {
     return this.getMonitorState();
   }
 
+  private maybeTriggerPassiveMetaSync(task: InternalTask): void {
+    if (task.disposed || task.config.connectionMode !== 'HIDDEN_API') return;
+    const apiKey = String(task.config.apiKey || '').trim();
+    const apiSecret = String(task.config.apiSecret || '').trim();
+    const passphrase = String(task.config.passphrase || '').trim();
+    if (!apiKey || !apiSecret || (task.config.exchange === 'OKX' && !passphrase)) return;
+    const now = Date.now();
+    if (now - (task.passiveMetaLastSyncAt || 0) < PASSIVE_SUB_META_SYNC_INTERVAL_MS) return;
+    task.passiveMetaLastSyncAt = now;
+
+    void (async () => {
+      try {
+        if (task.config.exchange === 'BINANCE') {
+          const offset = await this.getBinanceServerOffset();
+          const signQs = (qs: string) => crypto.createHmac('sha256', apiSecret).update(qs).digest('hex');
+          const ts1 = Date.now() + offset - 300;
+          const balQs = `timestamp=${ts1}&recvWindow=60000`;
+          const ts2 = Date.now() + offset - 300;
+          const walletQs = `quoteAsset=USDT&timestamp=${ts2}&recvWindow=60000`;
+          const [balRes, walletRes] = await Promise.allSettled([
+            privateHttpRequest(
+              `https://fapi.binance.com/fapi/v2/balance?${balQs}&signature=${signQs(balQs)}`,
+              { method: 'GET', headers: { 'X-MBX-APIKEY': apiKey }, timeoutMs: 5000 }
+            ),
+            privateHttpRequest(
+              `https://api.binance.com/sapi/v1/asset/wallet/balance?${walletQs}&signature=${signQs(walletQs)}`,
+              { method: 'GET', headers: { 'X-MBX-APIKEY': apiKey }, timeoutMs: 5000 }
+            ),
+          ]);
+          if (task.disposed) return;
+          let fapiAvail: number | null = null;
+          let fapiTotal: number | null = null;
+          if (balRes.status === 'fulfilled' && balRes.value.ok && Array.isArray(balRes.value.data)) {
+            const usdt = balRes.value.data.find((b: any) => String(b?.asset || '').toUpperCase() === 'USDT');
+            if (usdt) {
+              const av = parseFloat(String(usdt.availableBalance ?? usdt.withdrawAvailable ?? ''));
+              const tot = parseFloat(String(usdt.balance ?? ''));
+              if (Number.isFinite(av)) fapiAvail = Math.round(av * 100) / 100;
+              if (Number.isFinite(tot)) fapiTotal = Math.round(tot * 100) / 100;
+            }
+          }
+          let copyUsdt: number | null = null;
+          let copyErr = '';
+          if (walletRes.status === 'fulfilled') {
+            const wRes = walletRes.value;
+            if (wRes.ok && Array.isArray(wRes.data)) {
+              const cw = wRes.data.find((w: any) => /copy/i.test(String(w?.walletName || w?.wallet || '')));
+              const bal = cw ? parseFloat(String(cw.balance ?? cw.amount ?? '')) : 0;
+              copyUsdt = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : 0;
+            } else if (wRes.data && typeof wRes.data.code === 'number') {
+              copyErr = `${wRes.data.code}: ${String(wRes.data.msg || '受限')}`;
+            }
+          }
+          task.binanceCopyWalletUsdt = copyUsdt;
+          task.binanceCopyWalletError = copyErr || undefined;
+          if (fapiAvail !== null || (copyUsdt !== null && copyUsdt > 0)) {
+            task.subAccountBalance = {
+              availableUsdt: fapiAvail !== null && fapiAvail > 0 ? fapiAvail : (copyUsdt ?? 0),
+              totalWalletUsdt: fapiTotal !== null && fapiTotal > 0 ? fapiTotal : (copyUsdt ?? 0),
+              updatedAt: Date.now(),
+            };
+          }
+          this.recordBinanceBalanceAndMeta(task.config, copyUsdt, fapiAvail, fapiTotal, copyErr);
+        } else {
+          const fetchOkx = async (path: string) => {
+            const ts = new Date().toISOString();
+            const sign = crypto.createHmac('sha256', apiSecret).update(`${ts}GET${path}`).digest('base64');
+            return privateHttpRequest(`https://www.okx.com${path}`, {
+              method: 'GET',
+              headers: {
+                'OK-ACCESS-KEY': apiKey,
+                'OK-ACCESS-SIGN': sign,
+                'OK-ACCESS-TIMESTAMP': ts,
+                'OK-ACCESS-PASSPHRASE': passphrase,
+                'Content-Type': 'application/json',
+              },
+              timeoutMs: 5000,
+            });
+          };
+          const [balRes, fundRes] = await Promise.all([
+            fetchOkx('/api/v5/account/balance?ccy=USDT').catch(() => null),
+            fetchOkx('/api/v5/asset/balances?ccy=USDT').catch(() => null),
+          ]);
+          if (task.disposed) return;
+          if (balRes?.ok && String(balRes.data?.code) === '0' && Array.isArray(balRes.data?.data)) {
+            const acct = balRes.data.data[0];
+            const details: any[] = Array.isArray(acct?.details) ? acct.details : [];
+            const usdt = details.find((d) => String(d?.ccy || '').toUpperCase() === 'USDT');
+            const avail = parseFloat(String(usdt?.availEq ?? usdt?.availBal ?? acct?.availEq ?? usdt?.cashBal ?? '0')) || 0;
+            const total = parseFloat(String(usdt?.eq ?? acct?.totalEq ?? usdt?.cashBal ?? avail)) || avail;
+            let fundBal: number | null = null;
+            if (fundRes?.ok && String(fundRes.data?.code) === '0' && Array.isArray(fundRes.data?.data)) {
+              const fRow = fundRes.data.data.find((d: any) => String(d?.ccy || '').toUpperCase() === 'USDT');
+              const fParsed = parseFloat(String(fRow?.availBal ?? fRow?.bal ?? ''));
+              if (Number.isFinite(fParsed)) fundBal = Math.round(fParsed * 100) / 100;
+            }
+            const resolvedAvail = Math.round(avail * 100) / 100;
+            const resolvedTotal = Math.round(total * 100) / 100;
+            task.subAccountBalance = {
+              availableUsdt: resolvedAvail,
+              totalWalletUsdt: resolvedTotal,
+              ...(fundBal !== null ? { fundingUsdt: fundBal } : {}),
+              updatedAt: Date.now(),
+            };
+            this.recordOkxBalanceAndMeta(task.config, resolvedAvail, resolvedTotal, fundBal);
+          }
+        }
+      } catch {}
+    })();
+  }
+
+  private evaluateFollowerApiReadability(
+    task: InternalTask,
+    positions: ScoutRawPosition[],
+    isPrivateTarget: boolean
+  ): { readable: boolean; reason?: string } {
+    if (positions.length > 0) {
+      return { readable: true };
+    }
+    if (isPrivateTarget) {
+      return {
+        readable: false,
+        reason: '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号（私域跟单请在手机 App 操作，小号仅作自身账本记录）',
+      };
+    }
+    if (task.config.exchange === 'BINANCE') {
+      if (typeof task.binanceCopyWalletUsdt === 'number' && task.binanceCopyWalletUsdt > 0) {
+        return {
+          readable: false,
+          reason: `无法读取持仓信息：小号普通合约 (fapi) 无仓位，币安只读 Open API 无法读取跟单子钱包 (${task.binanceCopyWalletUsdt.toFixed(2)} U) 持仓`,
+        };
+      }
+      if (task.binanceCopyWalletError) {
+        return {
+          readable: false,
+          reason: `无法读取持仓信息：fapi 无持仓且跟单子钱包查询受限 (${task.binanceCopyWalletError})`,
+        };
+      }
+      return { readable: true };
+    }
+    if (
+      task.okx59263Fallback ||
+      (task.subAccountBalance?.usedMarginUsdt ?? 0) > 1 ||
+      (task.walletProbeNotice && /59263|异常|受限/i.test(task.walletProbeNotice))
+    ) {
+      return {
+        readable: false,
+        reason: '无法读取持仓信息：欧易小号跟单子仓接口受限 (59263) 且当前未能读取带单员明文持仓',
+      };
+    }
+    return { readable: true };
+  }
+
   private async runPollCycle(
     task: InternalTask,
     options?: { bypassCache?: boolean; ownApiOnly?: boolean }
@@ -1349,41 +1588,175 @@ class ScoutSignalMonitor {
     let rateLimitDelayMs = 0;
     const bypassCache = Boolean(options?.bypassCache);
     const ownApiOnly = Boolean(options?.ownApiOnly);
+    const routing = this.resolveTaskSignalRouting(task);
 
     try {
-      const positions =
-        task.config.connectionMode === 'PUBLIC_DIRECT'
-          ? await this.fetchPublicLeadPositionsPooled(task.config, controller.signal, bypassCache)
-          : await this.fetchHiddenReadOnlyPositions(
+      // 第三级：公域持仓不可读 / 私域带单员，且无可用小号只读 API -> 明确标为 UNREADABLE
+      if (routing.tier === 'UNREADABLE') {
+        const unreadableReason = routing.isPrivate
+          ? '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号'
+          : routing.isHiddenLead
+            ? '无法读取持仓信息：带单员已关闭公开持仓，且未配置可用的小号只读 API'
+            : '无法读取持仓信息：未绑定有效带单员且未配置小号只读 API';
+        task.signalSourceTier = 'UNREADABLE';
+        task.positionReadable = false;
+        task.positionUnreadableReason = unreadableReason;
+        task.lastError = unreadableReason;
+        task.consecutiveFailures += 1;
+        task.status = 'ERROR';
+        this.notifyStateChange(true);
+        return;
+      }
+
+      let activeTier: ScoutSignalSourceTier = routing.tier;
+      let positions: ScoutRawPosition[] = [];
+
+      if (routing.tier === 'PUBLIC_LEAD_DIRECT') {
+        // 第一级：无论模拟或实盘、无论是否配置小号 API，只要公域且公开持仓 -> 直读带单员公开持仓信号
+        task.signalSourceTier = 'PUBLIC_LEAD_DIRECT';
+        if (routing.hasFollowerApi) {
+          // 小号 WS 仅作被动钱包余额/流水台账补充（15s 节流），绝不阻塞公域信号直读
+          this.maybeTriggerPassiveMetaSync(task);
+          this.maybeTriggerAutoAccountLedgerSync(task);
+        }
+
+        let needFallbackToTier2 = false;
+        let hiddenReasonText = '';
+
+        try {
+          positions = await this.fetchPublicLeadPositionsPooled(
+            { ...task.config, leadPortfolioId: routing.cleanLeadId },
+            controller.signal,
+            bypassCache
+          );
+        } catch (pubErr: any) {
+          const pubErrMsg = String(pubErr?.message || '');
+          const indicatesHiddenOrPrivate =
+            /未公开|隐藏|positionShow|PRIVATE|私域|51008|仅限跟单|仅限受邀/i.test(pubErrMsg);
+          if (indicatesHiddenOrPrivate) {
+            if (task.config.exchange === 'BINANCE') {
+              task.lastBinanceDetailCheckAt = Date.now();
+              task.lastBinanceDetailInfo = {
+                portfolioType: /PRIVATE|私域/i.test(pubErrMsg) ? 'PRIVATE' : task.lastBinanceDetailInfo?.portfolioType,
+                positionShow: false,
+              };
+            } else {
+              task.okxPublicHidden = true;
+            }
+            needFallbackToTier2 = true;
+            hiddenReasonText = pubErrMsg;
+          } else {
+            throw pubErr;
+          }
+        }
+
+        // 防运行中公域突然关闭公开/切私域误平仓守卫：
+        // 若此前持有快照且公域返回 0 条（或超过 120s 常规核对详情），立即校验 detail 确认真实状态
+        if (
+          !needFallbackToTier2 &&
+          positions.length === 0 &&
+          task.config.exchange === 'BINANCE' &&
+          !controller.signal.aborted &&
+          (task.lastSnapshot.size > 0 ||
+            !task.lastBinanceDetailCheckAt ||
+            Date.now() - task.lastBinanceDetailCheckAt > 120_000)
+        ) {
+          const freshDetail = await fetchBinanceLeadPortfolioDetailDirect(routing.cleanLeadId, {
+            timeoutMs: 6000,
+          }).catch(() => null);
+          if (freshDetail?.success) {
+            task.lastBinanceDetailCheckAt = Date.now();
+            task.lastBinanceDetailInfo = {
+              portfolioType: freshDetail.portfolioType,
+              positionShow: freshDetail.positionShow,
+              publicLeadPortfolioId: freshDetail.publicLeadPortfolioId,
+            };
+            if (freshDetail.portfolioType === 'PRIVATE' || freshDetail.positionShow === false) {
+              needFallbackToTier2 = true;
+              hiddenReasonText =
+                freshDetail.portfolioType === 'PRIVATE'
+                  ? '该带单员已转为私域带单（本程序不能读取私域带单员任何持仓数据信号）'
+                  : '带单员已关闭公开持仓 (positionShow=false)';
+            } else if (freshDetail.publicLeadPortfolioId) {
+              const altId = sanitizePortfolioId(freshDetail.publicLeadPortfolioId, 'BINANCE');
+              if (altId && altId !== routing.cleanLeadId) {
+                try {
+                  positions = await this.fetchPublicLeadPositionsPooled(
+                    { ...task.config, leadPortfolioId: altId },
+                    controller.signal,
+                    bypassCache
+                  );
+                } catch {}
+              }
+            }
+          }
+        }
+
+        if (needFallbackToTier2) {
+          if (routing.hasFollowerApi) {
+            activeTier = 'FOLLOWER_API';
+            positions = await this.fetchHiddenReadOnlyPositions(
               task.config,
               controller.signal,
               task,
               bypassCache,
               ownApiOnly
             );
+          } else {
+            const unreadableReason = `无法读取持仓信息：${hiddenReasonText || '带单员未公开实时持仓'}`;
+            task.signalSourceTier = 'UNREADABLE';
+            task.positionReadable = false;
+            task.positionUnreadableReason = unreadableReason;
+            task.lastError = unreadableReason;
+            task.consecutiveFailures += 1;
+            task.status = 'ERROR';
+            // 严禁在未确认真实空仓时调用 processPositionsSnapshot([]) 触发误平仓
+            this.notifyStateChange(true);
+            return;
+          }
+        }
+      } else {
+        // 第二级：隐藏持仓 / 私域带单 / 纯小号 -> 读取跟单员（小号只读 API）持仓信号
+        activeTier = 'FOLLOWER_API';
+        positions = await this.fetchHiddenReadOnlyPositions(
+          task.config,
+          controller.signal,
+          task,
+          bypassCache,
+          ownApiOnly
+        );
+      }
 
       if (task.disposed) return;
 
       const now = Date.now();
       task.lastSuccessAt = now;
       task.lastHeartbeatAt = now;
-      if (task.config.connectionMode === 'HIDDEN_API') {
+      if (activeTier === 'FOLLOWER_API' || task.config.connectionMode === 'HIDDEN_API') {
         task.lastReconcileAt = now;
       }
       task.consecutiveFailures = 0;
-      task.lastError = undefined;
-      task.status = 'RUNNING';
 
-      // 仅在真实拉取成功时更新持仓快照并计算 Diff；任何限流/断线/网络报错绝不进入此处，杜绝空仓误平仓
-      this.processPositionsSnapshot(
-        task,
-        positions,
-        task.config.connectionMode === 'HIDDEN_API' ? 'REST_RECONCILE' : 'PUBLIC',
-        pollStartedAt
-      );
-
-      if (task.config.connectionMode === 'HIDDEN_API' && !task.disposed) {
-        this.maybeTriggerAutoAccountLedgerSync(task);
+      if (activeTier === 'PUBLIC_LEAD_DIRECT') {
+        task.signalSourceTier = 'PUBLIC_LEAD_DIRECT';
+        task.positionReadable = true;
+        task.positionUnreadableReason = undefined;
+        task.lastError = undefined;
+        task.status = 'RUNNING';
+        task.lastProbeAt = now;
+        task.lastProbeTrace = [`一级路由·公域公开直读 (${task.config.exchange}): ${positions.length} 笔`];
+        this.processPositionsSnapshot(task, positions, 'PUBLIC', pollStartedAt);
+      } else {
+        const evalRead = this.evaluateFollowerApiReadability(task, positions, routing.isPrivate);
+        task.signalSourceTier = evalRead.readable ? 'FOLLOWER_API' : 'UNREADABLE';
+        task.positionReadable = evalRead.readable;
+        task.positionUnreadableReason = evalRead.reason;
+        task.lastError = undefined;
+        task.status = 'RUNNING';
+        this.processPositionsSnapshot(task, positions, 'REST_RECONCILE', pollStartedAt);
+        if (!task.disposed) {
+          this.maybeTriggerAutoAccountLedgerSync(task);
+        }
       }
 
       if (task.baselineInitialized && task.pendingColdStartWsDeltas.size > 0) {
@@ -1401,7 +1774,7 @@ class ScoutSignalMonitor {
       const errMsg = String(err?.message || '信号源轮询失败');
       const meta = this.getTargetMeta(task.config.scoutId);
       const privateEval = detectPrivateLeadTarget({
-        isPrivate: meta?.isPrivate ?? task.config.isPrivate,
+        isPrivate: meta?.isPrivate ?? task.config.isPrivate ?? routing.isPrivate,
         inviteCode: meta?.inviteCode ?? task.config.inviteCode,
         errorMessage: errMsg,
       });
@@ -1410,30 +1783,41 @@ class ScoutSignalMonitor {
         /90801003|429|频率限制|too many requests/i.test(errMsg);
 
       if (privateEval.isRestrictedNotice) {
-        task.lastError = privateEval.hasInviteCode
-          ? `私域带单（已配邀请码）：当前公域接口无权直读，请确保小号已使用邀请码在交易所端受邀跟单并切换小号 WS（${errMsg}）`
-          : `需邀请码（私域带单）：检测到「${errMsg}」，请在 ② 区补充邀请码并确认小号受邀加入`;
+        task.lastError = '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号（私域带单需在手机 App 操作，本程序不提供私域持仓读取）';
       } else {
         task.lastError = isRateLimited ? BINANCE_RATE_LIMIT_FRIENDLY_MSG : errMsg;
       }
 
+      if (task.lastSnapshot.size === 0) {
+        task.positionReadable = false;
+        task.positionUnreadableReason = privateEval.isRestrictedNotice
+          ? '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号'
+          : `无法读取持仓信息：${task.lastError}`;
+        if (routing.tier !== 'FOLLOWER_API' || !task.wsInfo?.wsConnected) {
+          task.signalSourceTier = 'UNREADABLE';
+        }
+      }
+
       if (isRateLimited) {
-        const globalCd = getBinanceRateLimitState();
+        const posCd = getBinancePositionRateLimitState();
         const fallbackStep =
           task.consecutiveFailures === 1
-            ? 30_000
+            ? 12_000
             : task.consecutiveFailures === 2
-              ? 60_000
-              : 120_000;
+              ? 25_000
+              : 45_000;
         const rawCd =
           err instanceof BinanceRateLimitPollError ? err.cooldownRemainingMs : 0;
-        rateLimitDelayMs = Math.max(globalCd.remainingMs, rawCd, fallbackStep);
+        rateLimitDelayMs = Math.max(posCd.remainingMs, rawCd, fallbackStep);
         // 限流冷却期间标记为 ERROR 提示用户，保留历史快照且不误触发空仓平仓
         task.status = 'ERROR';
       } else if (privateEval.isRestrictedNotice) {
-        // 私域权限受限并非网络断连：保留快照与友好状态，不触发断线熔断
         task.status = task.config.connectionMode === 'HIDDEN_API' && task.wsInfo?.wsConnected ? 'RUNNING' : 'ERROR';
-      } else if (task.config.connectionMode === 'HIDDEN_API' && task.wsInfo?.wsConnected) {
+      } else if (
+        routing.tier === 'FOLLOWER_API' &&
+        task.config.connectionMode === 'HIDDEN_API' &&
+        task.wsInfo?.wsConnected
+      ) {
         // WS 仍在线推送时，单次 REST 对账抖动不触发熔断或破坏 WS 在线态，严格保留 lastSnapshot
         task.status = 'RUNNING';
       } else {
@@ -1456,26 +1840,27 @@ class ScoutSignalMonitor {
           this.scheduleNextPoll(task, 150);
           return;
         }
+        const postRouting = this.resolveTaskSignalRouting(task);
         const baseInterval = this.getBasePollIntervalMs(task);
         const jitterMs =
-          task.config.exchange === 'BINANCE' && task.config.connectionMode === 'PUBLIC_DIRECT'
-            ? Math.floor(Math.random() * 2500)
-            : Math.floor(Math.random() * 800);
+          task.config.exchange === 'BINANCE' && postRouting.tier === 'PUBLIC_LEAD_DIRECT'
+            ? Math.floor(Math.random() * 600)
+            : Math.floor(Math.random() * 400);
         let nextDelay = baseInterval + jitterMs;
 
         if (rateLimitDelayMs > 0) {
-          nextDelay = rateLimitDelayMs + 500 + Math.floor(Math.random() * 1500);
-        } else if (task.consecutiveFailures > 0 && task.config.connectionMode === 'PUBLIC_DIRECT') {
+          nextDelay = rateLimitDelayMs + 400 + Math.floor(Math.random() * 800);
+        } else if (task.consecutiveFailures > 0 && postRouting.tier !== 'FOLLOWER_API') {
           nextDelay = Math.min(
-            60_000,
-            baseInterval * Math.pow(2, Math.min(task.consecutiveFailures - 1, 3))
+            30_000,
+            baseInterval * Math.pow(2, Math.min(task.consecutiveFailures - 1, 2))
           );
-        } else if (task.consecutiveFailures > 0 && task.config.connectionMode === 'HIDDEN_API') {
+        } else if (task.consecutiveFailures > 0 && postRouting.tier === 'FOLLOWER_API') {
           nextDelay =
             task.config.exchange === 'OKX' && task.okx59263Fallback
               ? OKX_59263_LEAD_DIRECT_POLL_INTERVAL_MS * 2
               : this.isBinanceCopyWalletTask(task)
-                ? BINANCE_COPY_WALLET_POLL_INTERVAL_MS * 2
+                ? Math.round(BINANCE_COPY_WALLET_POLL_INTERVAL_MS * 1.5)
                 : task.wsInfo?.wsConnected
                   ? PRIVATE_WS_RECONCILE_INTERVAL_MS
                   : PRIVATE_REST_FALLBACK_INTERVAL_MS;
@@ -1511,7 +1896,7 @@ class ScoutSignalMonitor {
     }
 
     if (config.exchange === 'BINANCE') {
-      const cd = getBinanceRateLimitState();
+      const cd = getBinancePositionRateLimitState();
       if (cd.active) {
         throw new BinanceRateLimitPollError(BINANCE_RATE_LIMIT_FRIENDLY_MSG, cd.remainingMs);
       }
@@ -1560,7 +1945,7 @@ class ScoutSignalMonitor {
       if (direct.rateLimited || direct.code === '90801003' || direct.status === 429) {
         throw new BinanceRateLimitPollError(
           direct.error || BINANCE_RATE_LIMIT_FRIENDLY_MSG,
-          direct.cooldownRemainingMs || getBinanceRateLimitState().remainingMs || 30_000
+          direct.cooldownRemainingMs || getBinancePositionRateLimitState().remainingMs || 12_000
         );
       }
       throw new Error(
@@ -1717,56 +2102,81 @@ class ScoutSignalMonitor {
     const offset = await this.getBinanceServerOffset();
     const signQs = (qs: string) => crypto.createHmac('sha256', apiSecret).update(qs).digest('hex');
 
+    const needSlowProbe =
+      bypassCache ||
+      !taskRef?.binanceSlowProbeAt ||
+      Date.now() - taskRef.binanceSlowProbeAt >= BINANCE_SLOW_PROBE_INTERVAL_MS;
+
     const ts1 = Date.now() + offset - 300;
     const posQs = `timestamp=${ts1}&recvWindow=60000`;
     const posUrl = `https://fapi.binance.com/fapi/v2/positionRisk?${posQs}&signature=${signQs(posQs)}`;
 
-    const ts2 = Date.now() + offset - 300;
-    const copyQs = `timestamp=${ts2}&recvWindow=60000`;
-    const copyUrl = `https://api.binance.com/sapi/v1/copyTrading/futures/userStatus?${copyQs}&signature=${signQs(
-      copyQs
-    )}`;
+    let posSettled: PromiseSettledResult<any>;
+    let copySettled: PromiseSettledResult<any> | null = null;
+    let balSettled: PromiseSettledResult<any> | null = null;
+    let walletSettled: PromiseSettledResult<any> | null = null;
 
-    const ts3 = Date.now() + offset - 300;
-    const balQs = `timestamp=${ts3}&recvWindow=60000`;
-    const balUrl = `https://fapi.binance.com/fapi/v2/balance?${balQs}&signature=${signQs(balQs)}`;
+    if (needSlowProbe) {
+      const ts2 = Date.now() + offset - 300;
+      const copyQs = `timestamp=${ts2}&recvWindow=60000`;
+      const copyUrl = `https://api.binance.com/sapi/v1/copyTrading/futures/userStatus?${copyQs}&signature=${signQs(
+        copyQs
+      )}`;
 
-    const ts4 = Date.now() + offset - 300;
-    const walletQs = `quoteAsset=USDT&timestamp=${ts4}&recvWindow=60000`;
-    const walletUrl = `https://api.binance.com/sapi/v1/asset/wallet/balance?${walletQs}&signature=${signQs(
-      walletQs
-    )}`;
+      const ts3 = Date.now() + offset - 300;
+      const balQs = `timestamp=${ts3}&recvWindow=60000`;
+      const balUrl = `https://fapi.binance.com/fapi/v2/balance?${balQs}&signature=${signQs(balQs)}`;
 
-    const [posSettled, copySettled, balSettled, walletSettled] = await Promise.allSettled([
-      privateHttpRequest(posUrl, {
-        method: 'GET',
-        headers: { 'X-MBX-APIKEY': apiKey },
-        signal,
-        timeoutMs: UPSTREAM_TIMEOUT_MS,
-      }),
-      privateHttpRequest(copyUrl, {
-        method: 'GET',
-        headers: { 'X-MBX-APIKEY': apiKey },
-        signal,
-        timeoutMs: UPSTREAM_TIMEOUT_MS,
-      }),
-      privateHttpRequest(balUrl, {
-        method: 'GET',
-        headers: { 'X-MBX-APIKEY': apiKey },
-        signal,
-        timeoutMs: 6000,
-      }),
-      privateHttpRequest(walletUrl, {
-        method: 'GET',
-        headers: { 'X-MBX-APIKEY': apiKey },
-        signal,
-        timeoutMs: 6000,
-      }),
-    ]);
+      const ts4 = Date.now() + offset - 300;
+      const walletQs = `quoteAsset=USDT&timestamp=${ts4}&recvWindow=60000`;
+      const walletUrl = `https://api.binance.com/sapi/v1/asset/wallet/balance?${walletQs}&signature=${signQs(
+        walletQs
+      )}`;
 
-    let fapiAvailUsdt: number | null = null;
-    let fapiTotalUsdt: number | null = null;
+      [posSettled, copySettled, balSettled, walletSettled] = await Promise.allSettled([
+        privateHttpRequest(posUrl, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': apiKey },
+          signal,
+          timeoutMs: UPSTREAM_TIMEOUT_MS,
+        }),
+        privateHttpRequest(copyUrl, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': apiKey },
+          signal,
+          timeoutMs: UPSTREAM_TIMEOUT_MS,
+        }),
+        privateHttpRequest(balUrl, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': apiKey },
+          signal,
+          timeoutMs: 6000,
+        }),
+        privateHttpRequest(walletUrl, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': apiKey },
+          signal,
+          timeoutMs: 6000,
+        }),
+      ]);
+      if (taskRef && !taskRef.disposed) {
+        taskRef.binanceSlowProbeAt = Date.now();
+      }
+    } else {
+      [posSettled] = await Promise.allSettled([
+        privateHttpRequest(posUrl, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': apiKey },
+          signal,
+          timeoutMs: UPSTREAM_TIMEOUT_MS,
+        }),
+      ]);
+    }
+
+    let fapiAvailUsdt: number | null = taskRef?.binanceCachedFapiAvailUsdt ?? null;
+    let fapiTotalUsdt: number | null = taskRef?.binanceCachedFapiTotalUsdt ?? null;
     if (
+      balSettled &&
       balSettled.status === 'fulfilled' &&
       balSettled.value.ok &&
       Array.isArray(balSettled.value.data)
@@ -1793,44 +2203,53 @@ class ScoutSignalMonitor {
       }
     }
 
-    let copyWalletUsdt: number | null = null;
-    let walletBalanceError = '';
-    if (walletSettled.status === 'fulfilled') {
-      const wRes = walletSettled.value;
-      const wData = wRes.data;
-      if (wRes.ok && Array.isArray(wData)) {
-        const copyWallet = wData.find((w: any) =>
-          /copy/i.test(String(w?.walletName || w?.wallet || ''))
-        );
-        if (copyWallet) {
-          const bal = parseFloat(String(copyWallet.balance ?? copyWallet.amount ?? ''));
-          if (Number.isFinite(bal)) {
-            copyWalletUsdt = Math.round(bal * 100) / 100;
-            if (
-              taskRef &&
-              !taskRef.disposed &&
-              copyWalletUsdt > 0 &&
-              (fapiAvailUsdt === null || fapiAvailUsdt <= 0)
-            ) {
-              taskRef.subAccountBalance = {
-                availableUsdt: copyWalletUsdt,
-                totalWalletUsdt: copyWalletUsdt,
-                updatedAt: Date.now(),
-              };
+    let copyWalletUsdt: number | null = taskRef?.binanceCachedCopyWalletUsdt ?? null;
+    let walletBalanceError = taskRef?.binanceCachedWalletBalErr ?? '';
+    if (walletSettled) {
+      walletBalanceError = '';
+      if (walletSettled.status === 'fulfilled') {
+        const wRes = walletSettled.value;
+        const wData = wRes.data;
+        if (wRes.ok && Array.isArray(wData)) {
+          const copyWallet = wData.find((w: any) =>
+            /copy/i.test(String(w?.walletName || w?.wallet || ''))
+          );
+          if (copyWallet) {
+            const bal = parseFloat(String(copyWallet.balance ?? copyWallet.amount ?? ''));
+            if (Number.isFinite(bal)) {
+              copyWalletUsdt = Math.round(bal * 100) / 100;
+              if (
+                taskRef &&
+                !taskRef.disposed &&
+                copyWalletUsdt > 0 &&
+                (fapiAvailUsdt === null || fapiAvailUsdt <= 0)
+              ) {
+                taskRef.subAccountBalance = {
+                  availableUsdt: copyWalletUsdt,
+                  totalWalletUsdt: copyWalletUsdt,
+                  updatedAt: Date.now(),
+                };
+              }
             }
+          } else {
+            copyWalletUsdt = 0;
           }
-        } else {
-          copyWalletUsdt = 0;
+        } else if (wData && typeof wData.code === 'number' && wData.code < 0) {
+          walletBalanceError = `${wData.code}: ${String(wData.msg || '受限')}`;
+        } else if (!wRes.ok) {
+          walletBalanceError = String(
+            wData?.msg || (wRes.status ? `HTTP ${wRes.status}` : '请求受限')
+          );
         }
-      } else if (wData && typeof wData.code === 'number' && wData.code < 0) {
-        walletBalanceError = `${wData.code}: ${String(wData.msg || '受限')}`;
-      } else if (!wRes.ok) {
-        walletBalanceError = String(
-          wData?.msg || (wRes.status ? `HTTP ${wRes.status}` : '请求受限')
-        );
+      } else {
+        walletBalanceError = String(walletSettled.reason?.message || walletSettled.reason || '请求失败');
       }
-    } else {
-      walletBalanceError = String(walletSettled.reason?.message || walletSettled.reason || '请求失败');
+    }
+    if (taskRef && !taskRef.disposed && needSlowProbe) {
+      taskRef.binanceCachedFapiAvailUsdt = fapiAvailUsdt;
+      taskRef.binanceCachedFapiTotalUsdt = fapiTotalUsdt;
+      taskRef.binanceCachedCopyWalletUsdt = copyWalletUsdt;
+      taskRef.binanceCachedWalletBalErr = walletBalanceError;
     }
 
     const merged = new Map<string, ScoutRawPosition>();
@@ -1904,33 +2323,41 @@ class ScoutSignalMonitor {
 
     let anySuccess = false;
     let firstAuthErr = '';
-    let sapiLeadPortfolioId = '';
-    let sapiStatusNote = '';
+    let sapiLeadPortfolioId = taskRef?.binanceCachedSapiLeadPortfolioId || '';
+    let sapiStatusNote = taskRef?.binanceCachedSapiStatusNote || '';
 
-    if (copySettled.status === 'fulfilled') {
-      const d = copySettled.value.data;
-      if (d && typeof d.code === 'number' && d.code < 0) {
-        firstAuthErr = firstAuthErr || `${d.code}: ${d.msg}`;
-        sapiStatusNote = `userStatus ${d.code}（需TRADE/带单权限，不返回跟随者子仓）`;
-      } else if (copySettled.value.ok && d) {
-        anySuccess = true;
-        sapiLeadPortfolioId = String(d.leadPortfolioId || d.data?.leadPortfolioId || '').trim();
-        const leadFlag = d.data?.isLeadTrader ?? d.isLeadTrader;
-        if (typeof leadFlag === 'boolean') {
-          sapiStatusNote = `userStatus isLeadTrader=${leadFlag}（不返回跟随者子仓）`;
+    if (copySettled) {
+      sapiLeadPortfolioId = '';
+      sapiStatusNote = '';
+      if (copySettled.status === 'fulfilled') {
+        const d = copySettled.value.data;
+        if (d && typeof d.code === 'number' && d.code < 0) {
+          firstAuthErr = firstAuthErr || `${d.code}: ${d.msg}`;
+          sapiStatusNote = `userStatus ${d.code}（需TRADE/带单权限，不返回跟随者子仓）`;
+        } else if (copySettled.value.ok && d) {
+          anySuccess = true;
+          sapiLeadPortfolioId = String(d.leadPortfolioId || d.data?.leadPortfolioId || '').trim();
+          const leadFlag = d.data?.isLeadTrader ?? d.isLeadTrader;
+          if (typeof leadFlag === 'boolean') {
+            sapiStatusNote = `userStatus isLeadTrader=${leadFlag}（不返回跟随者子仓）`;
+          }
+          const lists = [d.positions, d.positionList, d.copyPositions, d.data?.positions, d.data?.copyPositions];
+          for (const list of lists) {
+            if (Array.isArray(list)) list.forEach((p) => extractItem(p, '币安只读SAPI'));
+          }
+        } else if (!copySettled.value.ok) {
+          const errHint = String(
+            (typeof d === 'string' ? d : d?.msg) || copySettled.value.status || ''
+          );
+          const codeMatch = errHint.match(/(-\d{4})/);
+          sapiStatusNote = codeMatch
+            ? `userStatus ${codeMatch[1]}（不返回跟随者子仓）`
+            : 'userStatus 受限（不返回跟随者子仓）';
         }
-        const lists = [d.positions, d.positionList, d.copyPositions, d.data?.positions, d.data?.copyPositions];
-        for (const list of lists) {
-          if (Array.isArray(list)) list.forEach((p) => extractItem(p, '币安只读SAPI'));
-        }
-      } else if (!copySettled.value.ok) {
-        const errHint = String(
-          (typeof d === 'string' ? d : d?.msg) || copySettled.value.status || ''
-        );
-        const codeMatch = errHint.match(/(-\d{4})/);
-        sapiStatusNote = codeMatch
-          ? `userStatus ${codeMatch[1]}（不返回跟随者子仓）`
-          : 'userStatus 受限（不返回跟随者子仓）';
+      }
+      if (taskRef && !taskRef.disposed) {
+        taskRef.binanceCachedSapiLeadPortfolioId = sapiLeadPortfolioId;
+        taskRef.binanceCachedSapiStatusNote = sapiStatusNote;
       }
     }
 
@@ -2054,10 +2481,21 @@ class ScoutSignalMonitor {
       taskRef?.lastOwnFapiEventAt && nowTs - taskRef.lastOwnFapiEventAt < 5 * 60_000
     );
 
-    // 严格门禁：仅当小号确实处于“跟单子钱包独立持仓模式”(Copy Wallet > 0) 且非自身成交即时对账时，才允许使用共享缓存节流拉取带单直读兜底；
-    // 若小号普通合约 fapi 正在交易/有余额且 Copy Wallet 为 0，严禁触发带单兜底防 90801003 污染自身开平仓同步！
+    const taskMetaForRoute = this.getTargetMeta(config.scoutId);
+    const knownPrivateOrHidden = Boolean(
+      detectPrivateLeadTarget({
+        isPrivate: taskMetaForRoute?.isPrivate ?? config.isPrivate,
+        inviteCode: taskMetaForRoute?.inviteCode ?? config.inviteCode,
+        privateDetectReason: taskMetaForRoute?.privateDetectReason ?? config.privateDetectReason,
+      }).isPrivate ||
+        taskRef?.lastBinanceDetailInfo?.portfolioType === 'PRIVATE' ||
+        taskMetaForRoute?.isPositionPublic === false ||
+        taskRef?.lastBinanceDetailInfo?.positionShow === false
+    );
+    // 严格门禁：凡确认属于私域或已隐藏持仓（positionShow=false），禁止撞击 bapi；公域公开持仓由一级路由直读，此处仅兼容未绑定前端ID的动态发现兜底
     const allowLeadFallback = Boolean(
       !ownApiOnly &&
+        !knownPrivateOrHidden &&
         boundLeadId &&
         (hasCopyWalletBalance ||
           (copyWalletUsdt === null && !hasFapiBalance && !ownFapiRecentlyActive))
@@ -2080,9 +2518,9 @@ class ScoutSignalMonitor {
         isCopyWalletOnlyMode = true;
       }
 
-      const globalCd = getBinanceRateLimitState();
+      const posCd = getBinancePositionRateLimitState();
       const taskCdRemainingMs = Math.max(0, (taskRef?.leadFallbackCooldownUntil || 0) - nowTs);
-      const effectiveCdMs = Math.max(globalCd.active ? globalCd.remainingMs : 0, taskCdRemainingMs);
+      const effectiveCdMs = Math.max(posCd.active ? posCd.remainingMs : 0, taskCdRemainingMs);
 
       if (effectiveCdMs > 0) {
         // 带单兜底处于独立冷却中：绝不发出 bapi 请求，绝不让小号任务变红报错，保留已有兜底快照严防 90801003 误触发空仓平仓
@@ -2090,11 +2528,16 @@ class ScoutSignalMonitor {
           taskRef.leadFallbackRateLimited = true;
           taskRef.leadFallbackError = BINANCE_RATE_LIMIT_FRIENDLY_MSG;
         }
-        for (const prevPos of prevFallbackPositions) {
-          merged.set(`${prevPos.symbol}_${prevPos.positionSide}`, prevPos);
-        }
-        if (prevFallbackPositions.length > 0) {
-          isCopyWalletOnlyMode = true;
+        const canRetainFallback = Boolean(
+          hasCopyWalletBalance || copyWalletUsdt === null || copyWalletUsdt > 0
+        );
+        if (canRetainFallback) {
+          for (const prevPos of prevFallbackPositions) {
+            merged.set(`${prevPos.symbol}_${prevPos.positionSide}`, prevPos);
+          }
+          if (prevFallbackPositions.length > 0) {
+            isCopyWalletOnlyMode = true;
+          }
         }
         const cdSec = Math.max(1, Math.ceil(effectiveCdMs / 1000));
         nextProbeNotice = `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单直读兜底处于 90801003 独立冷却 (${cdSec}s)，小号自身 WS/API 监听正常不受影响`;
@@ -2191,22 +2634,12 @@ class ScoutSignalMonitor {
           } else {
             const traderLabel = config.boundTraderNickname || boundLeadId;
             const isPrivatePortfolio = detailInfo?.portfolioType === 'PRIVATE';
-            const metaInvite = this.getTargetMeta(config.scoutId)?.inviteCode || config.inviteCode;
-            const sapiHint = sapiStatusNote ? `（${sapiStatusNote}）` : '';
             if (isPrivatePortfolio) {
-              nextProbeNotice = hasCopyWalletBalance
-                ? `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单员「${traderLabel}」为私域项目 (PRIVATE)，币安官方只读 Open API 不开放跟随者跟单子钱包持仓明细${sapiHint}${metaInvite ? `，本地已保存邀请码 ${metaInvite}` : ''}`
-                : `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单员「${traderLabel}」为私域项目 (PRIVATE，仅限受邀跟单)${
-                    metaInvite
-                      ? `，已配邀请码 ${metaInvite}，请确认小号已在交易所端通过该邀请码加入私域跟单`
-                      : '，需邀请码（私域）加入跟单后才可同步持仓'
-                  }`;
+              nextProbeNotice = `私域带单「${traderLabel}」不在程序内跟单，请在手机 App 操作；${copyWalletDesc}程序侧持续记录小号自身可获取的开平仓与资金流水。`;
             } else if (detailInfo?.positionShow === false) {
-              nextProbeNotice = `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单员「${traderLabel}」未公开实时持仓 (positionShow=false)，且币安官方只读 API 不开放跟随者跟单子钱包持仓直读${sapiHint}`;
+              nextProbeNotice = `${copyWalletDesc}带单员「${traderLabel}」未公开实时持仓；程序侧记录小号自身开平仓与资金流水。`;
             } else {
-              nextProbeNotice = hasCopyWalletBalance
-                ? `${copyWalletDesc}普通合约 (fapi) 持仓为 0；币安官方只读 API 不返回跟单子钱包持仓${sapiHint}，且带单员公开通道当前无仓位`
-                : `${copyWalletDesc}普通合约 (fapi) 持仓为 0，带单员公开通道当前也暂无持仓`;
+              nextProbeNotice = `${copyWalletDesc}fapi 当前无持仓，公开通道暂无仓位。`;
             }
           }
         } else {
@@ -2218,7 +2651,7 @@ class ScoutSignalMonitor {
               const cdMs = Math.max(
                 BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS[stepIdx],
                 errCooldownMs,
-                getBinanceRateLimitState().remainingMs
+                getBinancePositionRateLimitState().remainingMs
               );
               taskRef.leadFallbackConsecutiveRateLimits = Math.min(
                 prevStreak + 1,
@@ -2239,8 +2672,8 @@ class ScoutSignalMonitor {
             isCopyWalletOnlyMode = true;
           }
           nextProbeNotice = isRateLimitErr
-            ? `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单直读兜底触发 90801003 已进入独立冷却，小号自身 WS/API 实时广播不受影响`
-            : `${copyWalletDesc}普通合约 (fapi) 持仓为 0；带单直读兜底暂不可用（${fallbackErr}），且币安只读 API 不返回跟单子钱包持仓`;
+            ? `${copyWalletDesc}带单直读触发 90801003 独立冷却，小号自身 WS/API 记录正常。`
+            : `${copyWalletDesc}fapi 无持仓（公开通道暂不可读：${fallbackErr}），小号自身记录通道正常。`;
         }
       }
     } else {
@@ -2253,10 +2686,10 @@ class ScoutSignalMonitor {
       if (hasCopyWalletBalance) {
         isCopyWalletOnlyMode = true;
         if (!boundLeadId) {
-          nextProbeNotice = `${copyWalletDesc}普通合约 (fapi) 持仓为 0；该槽位仅配置小号只读、未在 ② 区绑定带单员 ID，且币安官方不通过 fapi/userStatus 返回跟随者跟单子钱包持仓（若该带单员公开持仓，可在 ② 区绑定带单员启用辅助参考）`;
+          nextProbeNotice = `${copyWalletDesc}私域/跟单钱包不在程序内跟单，请在手机 App 操作；程序侧侧重记录小号自身可获取的开平仓与资金流水。`;
         }
       } else if (walletBalanceError && !boundLeadId) {
-        nextProbeNotice = `普通合约 (fapi) 持仓为 0；查询跟单子钱包 (/sapi/v1/asset/wallet/balance) 受限（${walletBalanceError}），若小号仅启用合约读取未开现货/钱包读取则无法探测跟单钱包，请在币安 App 查看实际跟单`;
+        nextProbeNotice = `fapi 无持仓；跟单钱包查询受限（${walletBalanceError}），私域跟单请在币安 App 查看。`;
       }
     }
 
@@ -2268,20 +2701,13 @@ class ScoutSignalMonitor {
       privateDetectReason: taskMeta?.privateDetectReason ?? config.privateDetectReason,
       probeNotice: nextProbeNotice,
     });
-    if (
-      resolvedPrivateCheck.isPrivate &&
-      merged.size === 0 &&
-      (!sanitizedSapiId || sanitizedSapiId !== boundLeadId) &&
-      !nextProbeNotice
-    ) {
+    if (resolvedPrivateCheck.isPrivate && merged.size === 0 && !nextProbeNotice) {
       const traderLabel = config.boundTraderNickname || boundLeadId || '该私域带单员';
-      if (walletBalanceError) {
-        nextProbeNotice = `普通合约 (fapi) 持仓为 0；私域带单「${traderLabel}」的跟单子钱包查询受限（${walletBalanceError}），且币安 userStatus 不返回跟随者跟单持仓，请确认币安 App 跟单状态或为小号开启 Spot/Wallet 只读权限`;
-      } else {
-        nextProbeNotice = resolvedPrivateCheck.hasInviteCode
-          ? `私域带单「${traderLabel}」已在本地保存邀请码（${taskMeta?.inviteCode ?? config.inviteCode}），但小号当前未检测到持仓：币安 API 不支持自动代输邀请码跟单，请确认已在币安 App/Web 用该小号输入邀请码加入跟单`
-          : `私域带单「${traderLabel}」需邀请码：仅本地绑定不会自动让币安 App 跟单，请点击「输入邀请码」并在币安 App/Web 用该小号受邀加入后才可同步持仓`;
-      }
+      nextProbeNotice = `本程序不能读取私域带单员任何持仓数据信号（「${traderLabel}」请在手机 App 跟单${
+        walletBalanceError ? ` · 钱包读取受限：${walletBalanceError}` : ''
+      }）`;
+    } else if (!nextProbeNotice && merged.size === 0 && knownPrivateOrHidden && copyWalletUsdt !== null && copyWalletUsdt > 0) {
+      nextProbeNotice = `无法读取持仓信息：${copyWalletDesc}普通合约 (fapi) 无仓位，币安只读 API 无法读取跟单子钱包持仓。`;
     }
 
     this.recordBinanceBalanceAndMeta(config, copyWalletUsdt, fapiAvailUsdt, fapiTotalUsdt, walletBalanceError);
@@ -2490,17 +2916,24 @@ class ScoutSignalMonitor {
       }
     }
 
-    // 兜底：若普通仓与跟单子仓均为空，直接穿透读取 current-lead-traders / 已绑定带单员实时仓位（支持 ecotrade 公开带单详情）
+    // 兜底：若普通仓与跟单子仓均为空，且非私域带单员时，直接穿透读取 current-lead-traders / 已绑定带单员实时仓位（支持 ecotrade 公开带单详情）
+    const okxMeta = this.getTargetMeta(config.scoutId);
+    const okxIsPrivateTarget = Boolean(
+      detectPrivateLeadTarget({
+        isPrivate: okxMeta?.isPrivate ?? config.isPrivate,
+        inviteCode: okxMeta?.inviteCode ?? config.inviteCode,
+        privateDetectReason: okxMeta?.privateDetectReason ?? config.privateDetectReason,
+      }).isPrivate
+    );
     const leadDirectRows: any[] = [];
     const leadDirectHitLabels: string[] = [];
-    if (activeAccCount === 0 && copySubRows.length === 0 && !signal.aborted) {
+    if (activeAccCount === 0 && copySubRows.length === 0 && !okxIsPrivateTarget && !signal.aborted) {
       const uniqueCodes = new Set<string>();
       const canReuseCachedLeads =
         !bypassCache &&
-        Boolean(taskRef?.okx59263Fallback) &&
         Array.isArray(taskRef?.okxCachedLeadCodes) &&
         taskRef.okxCachedLeadCodes.length > 0 &&
-        Date.now() - (taskRef.okxLeadListRefreshAt || 0) < 15_000;
+        Date.now() - (taskRef.okxLeadListRefreshAt || 0) < OKX_SLOW_PROBE_INTERVAL_MS;
 
       if (canReuseCachedLeads && taskRef?.okxCachedLeadCodes) {
         for (const c of taskRef.okxCachedLeadCodes) {
@@ -2633,9 +3066,8 @@ class ScoutSignalMonitor {
       let balanceError: string | undefined;
       const canReuseCachedBalance =
         !bypassCache &&
-        Boolean(taskRef.okx59263Fallback) &&
         Boolean(taskRef.subAccountBalance?.updatedAt) &&
-        Date.now() - (taskRef.subAccountBalance?.updatedAt || 0) < 8_000 &&
+        Date.now() - (taskRef.subAccountBalance?.updatedAt || 0) < OKX_SLOW_PROBE_INTERVAL_MS &&
         taskRef.subAccountBalance?.availableUsdt !== null;
 
       if (canReuseCachedBalance && taskRef.subAccountBalance) {
@@ -2734,11 +3166,13 @@ class ScoutSignalMonitor {
 
       taskRef.lastProbeTrace = probeTrace;
       taskRef.lastProbeAt = Date.now();
-      if (subRestricted59263 && activeAccCount === 0 && copySubRows.length === 0) {
+      if (okxIsPrivateTarget && activeAccCount === 0 && copySubRows.length === 0) {
+        taskRef.walletProbeNotice = '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号';
+      } else if (subRestricted59263 && activeAccCount === 0 && copySubRows.length === 0) {
         taskRef.walletProbeNotice =
           leadDirectRows.length > 0
             ? `欧易普通跟单受限(59263)，已切换带单员直读高频同步 (${leadDirectRows.length} 仓)`
-            : `欧易普通跟单受限(59263)，已开启带单员直读高频监控 (1.8s · 当前空仓)`;
+            : `无法读取持仓信息：欧易普通跟单受限(59263)，带单员未公开持仓`;
       } else if (!subOk && lastSubCode) {
         taskRef.walletProbeNotice = `跟单子仓位接口 (${lastSubCode}) 异常：${lastSubMsg || '请检查只读权限/限流'}`;
       } else if (balanceError) {
@@ -3110,6 +3544,9 @@ class ScoutSignalMonitor {
    */
   private handlePrivateWsDeltas(task: InternalTask, deltas: PrivateWsPositionDelta[]): void {
     if (task.disposed) return;
+    if (this.resolveTaskSignalRouting(task).tier === 'PUBLIC_LEAD_DIRECT') {
+      return;
+    }
     const now = Date.now();
     task.lastSuccessAt = now;
     task.lastHeartbeatAt = now;
@@ -3325,6 +3762,7 @@ class ScoutSignalMonitor {
     }
   ): void {
     if (task.disposed || !task.baselineInitialized) return;
+    if (this.resolveTaskSignalRouting(task).tier === 'PUBLIC_LEAD_DIRECT') return;
     const now = Date.now();
     task.lastOrderFillHintAtBySymbol.set(hint.symbol, hint.timestamp || now);
     if (task.config.exchange === 'BINANCE') {
@@ -4281,11 +4719,11 @@ class ScoutSignalMonitor {
 
     const limitationNote =
       copyWalletUsdt !== null && copyWalletUsdt > 0
-        ? `检测到跟单子钱包 (Copy Trading) 余额 ${copyWalletUsdt.toFixed(
+        ? `私域带单不在程序内跟单，请在手机 App 操作；跟单钱包余额 ${copyWalletUsdt.toFixed(
             2
-          )} USDT；币安官方 Open API 不向跟随者开放 Copy Trading 子钱包逐笔成交流水与实时持仓明细，本台账自动记录小号 fapi 自身成交/收益流水与跟单钱包余额变动差值（>=0.05U 去噪记录）。`
+          )} USDT，程序侧自动记录小号自身可获取的 fapi 开平仓、收益及跟单钱包余额变动差值（已过滤 ±0.05U 抖动）。`
         : walletBalanceError
-          ? `跟单子钱包余额查询受限（${walletBalanceError}），当前仅对账普通合约 (fapi) 自身成交与收益流水。`
+          ? `跟单钱包查询受限（${walletBalanceError}），程序侧持续记录小号自身 fapi 开平仓与收益流水。`
           : undefined;
 
     scoutAccountLedger.updateSyncMeta(
@@ -4947,13 +5385,14 @@ class ScoutSignalMonitor {
 
       const isRateLimited =
         task.status === 'ERROR' && task.lastError === BINANCE_RATE_LIMIT_FRIENDLY_MSG;
-      const rateLimitState = isRateLimited ? getBinanceRateLimitState() : null;
+      const rateLimitState = isRateLimited ? getBinancePositionRateLimitState() : null;
       const nowMs = Date.now();
+      const posRateLimitState = getBinancePositionRateLimitState();
       const fallbackCdRemMs = Math.max(
         0,
         (task.leadFallbackCooldownUntil || 0) - nowMs,
-        task.leadFallbackRateLimited && getBinanceRateLimitState().active
-          ? getBinanceRateLimitState().remainingMs
+        task.leadFallbackRateLimited && posRateLimitState.active
+          ? posRateLimitState.remainingMs
           : 0
       );
       const isFallbackRateLimited = Boolean(
@@ -4974,39 +5413,72 @@ class ScoutSignalMonitor {
         privateDetectReason: resolvedPrivateReason,
       });
 
+      const routing = this.resolveTaskSignalRouting(task);
+      const effectiveTier: ScoutSignalSourceTier = task.signalSourceTier || routing.tier;
+      const effectiveReadable =
+        task.positionReadable !== undefined ? task.positionReadable : effectiveTier !== 'UNREADABLE';
+      const effectiveUnreadableReason =
+        task.positionUnreadableReason ||
+        (!effectiveReadable
+          ? resolvedIsPrivate
+            ? '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号'
+            : '无法读取持仓信息'
+          : undefined);
+
       let channelMode: ScoutTaskRuntimeStatus['channelMode'] = 'PUBLIC_POLL';
       let channelStatusLabel = privateEval.isRestrictedNotice
-        ? privateEval.hasInviteCode
-          ? '🔒 私域带单（已配邀请码）'
-          : '🔑 需邀请码（私域限制）'
-        : '公域直连轮询';
-      let channelErrorDetail: string | undefined = privateEval.isRestrictedNotice
-        ? task.lastError || privateEval.reason
-        : undefined;
+        ? '🔒 私域不可读（本程序不读私域持仓）'
+        : effectiveTier === 'PUBLIC_LEAD_DIRECT'
+          ? '🟢 一级路由·公域直读'
+          : '无法读取持仓信息';
+      let channelErrorDetail: string | undefined = !effectiveReadable
+        ? effectiveUnreadableReason
+        : privateEval.isRestrictedNotice
+          ? task.lastError || privateEval.reason
+          : undefined;
 
-      if (task.config.connectionMode === 'HIDDEN_API') {
+      if (effectiveTier === 'PUBLIC_LEAD_DIRECT') {
+        channelMode = 'PUBLIC_POLL';
+        if (isRateLimited) {
+          channelStatusLabel = '🟡 公域直读限流冷却中';
+          channelErrorDetail = task.lastError;
+        } else if (!effectiveReadable) {
+          channelStatusLabel = '🔴 无法读取持仓信息';
+          channelErrorDetail = effectiveUnreadableReason;
+        } else {
+          channelStatusLabel =
+            task.config.connectionMode === 'HIDDEN_API'
+              ? '🟢 一级公域直读（小号仅后台记账）'
+              : '🟢 一级路由·公域直读';
+          channelErrorDetail = undefined;
+        }
+      } else if (task.config.connectionMode === 'HIDDEN_API') {
         const wsState: PrivateWsChannelState = task.wsInfo?.channelState || 'REST_FALLBACK';
         const isOkx59263Active = Boolean(task.config.exchange === 'OKX' && task.okx59263Fallback);
         const isBinanceCopyWalletOnly = Boolean(
           task.config.exchange === 'BINANCE' && task.binanceCopyWalletOnly
         );
-        if (wsState === 'WS_CONNECTED') {
+        if (!effectiveReadable) {
+          channelMode = wsState === 'AUTH_OR_NET_ERROR' ? 'AUTH_ERROR' : 'REST_FALLBACK';
+          channelStatusLabel = privateEval.isPrivate
+            ? '🔒 无法读取持仓信息（本程序不读私域持仓）'
+            : '🔴 无法读取持仓信息';
+          channelErrorDetail = effectiveUnreadableReason;
+        } else if (wsState === 'WS_CONNECTED') {
           channelMode = 'WS_PUSH';
           channelStatusLabel = isBinanceCopyWalletOnly
             ? isFallbackRateLimited
               ? '🟡 带单兜底冷却中 · 小号WS在线'
               : task.lastSnapshot.size === 0 && (task.binanceCopyWalletUsdt ?? 0) > 0
-                ? `💼 跟单钱包 ${task.binanceCopyWalletUsdt!.toFixed(2)}U · 持仓只读受限`
-                : '🟡 跟单子钱包补充对账'
+                ? `💼 跟单钱包 ${task.binanceCopyWalletUsdt!.toFixed(2)}U · 无法直读跟单仓位`
+                : '🟢 跟单钱包已连接 · WS在线'
             : task.config.exchange === 'BINANCE' &&
                 task.binanceCopyWalletError &&
                 task.lastSnapshot.size === 0
-              ? '🟡 跟单钱包读取受限 · fapi WS在线'
+              ? '🟢 fapi WS在线 · 钱包读取受限'
               : isOkx59263Active
                 ? '🟢 私有WS实时广播中 · 59263明文融合'
-                : privateEval.isPrivate
-                  ? `🟢 私有WS实时广播中 · ${privateEval.shortBadgeText}`
-                  : '🟢 私有WS实时广播中';
+                : '🟢 私有WS实时广播中';
           channelErrorDetail = task.walletProbeNotice;
         } else if (
           wsState === 'AUTH_OR_NET_ERROR' ||
@@ -5015,11 +5487,9 @@ class ScoutSignalMonitor {
         ) {
           if (privateEval.isRestrictedNotice) {
             channelMode = 'REST_FALLBACK';
-            channelStatusLabel = privateEval.hasInviteCode
-              ? '🔒 私域带单（已填邀请码 · 对账中）'
-              : '🔑 需邀请码（私域权限限制）';
+            channelStatusLabel = '🔒 无法读取持仓信息（私域不读持仓）';
             channelErrorDetail =
-              task.walletProbeNotice || task.lastError || task.wsInfo?.errorDetail || privateEval.reason;
+              effectiveUnreadableReason || task.walletProbeNotice || task.lastError || privateEval.reason;
           } else {
             channelMode = 'AUTH_ERROR';
             const rawErr =
@@ -5037,9 +5507,7 @@ class ScoutSignalMonitor {
           channelMode = 'REST_FALLBACK';
           channelStatusLabel = isOkx59263Active
             ? '🟢 59263降级·带单员直读 (1.8s)'
-            : privateEval.isPrivate
-              ? `🟡 WS重连中 · ${privateEval.shortBadgeText}`
-              : '🟡 WS重连中';
+            : '🟡 WS重连与快速对账中';
           channelErrorDetail = task.wsInfo?.errorDetail || task.lastError || task.walletProbeNotice;
         }
       }
@@ -5084,6 +5552,9 @@ class ScoutSignalMonitor {
         runMode: task.config.runMode,
         exchange: task.config.exchange,
         connectionMode: task.config.connectionMode,
+        signalSourceTier: effectiveTier,
+        positionReadable: effectiveReadable,
+        ...(effectiveUnreadableReason ? { positionUnreadableReason: effectiveUnreadableReason } : {}),
         leadPortfolioId: sanitizePortfolioId(task.config.leadPortfolioId, task.config.exchange) || undefined,
         boundTraderNickname: meta?.traderNickname || task.config.boundTraderNickname,
         targetStatus: meta?.status,

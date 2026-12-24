@@ -7,7 +7,7 @@ export interface PrivateCopyGuideBannerProps {
 
 /**
  * 侦察兵跟单模块提示条：
- * 私域带单员必须在手机 App 添加与邀请码验证，本程序核心功能是读取开平仓数据信息。
+ * 私域带单员必须在手机 App 操作；明确标明本程序不能读取私域带单员任何持仓数据信号。
  */
 export const PrivateCopyGuideBanner: React.FC<PrivateCopyGuideBannerProps> = ({
   className = '',
@@ -18,8 +18,8 @@ export const PrivateCopyGuideBanner: React.FC<PrivateCopyGuideBannerProps> = ({
     >
       <KeyRound size={14} className="text-amber-300 shrink-0 mt-0.5" />
       <div>
-        <strong className="text-amber-200">私域带单跟单说明：</strong>
-        侦察兵要跟单<strong>私域带单员</strong>，必须在<strong>手机 App</strong> 上进行添加和邀请码验证；本程序针对跟单私域带单员的核心功能是<strong>读取开平仓数据信息</strong>。
+        <strong className="text-amber-200">私域带单声明：</strong>
+        <strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；私域带单员需在<strong>手机 App</strong> 上添加与邀请码验证并人工跟单（配置小号时仅记录小号自身开平仓与资金流水）。
       </div>
     </div>
   );
@@ -32,7 +32,7 @@ export interface SearchTraderPrivateNoticeProps {
 
 /**
  * 「搜索带单员」页面私域带单提示：
- * 遇到私域带单员时提示需用手机 App 添加并输入邀请码，本程序核心功能为读取开平仓数据信息。
+ * 明确标明本程序不能读取私域带单员任何持仓数据信号。
  */
 export const SearchTraderPrivateNotice: React.FC<SearchTraderPrivateNoticeProps> = ({
   visible = true,
@@ -45,8 +45,8 @@ export const SearchTraderPrivateNotice: React.FC<SearchTraderPrivateNoticeProps>
     >
       <KeyRound size={15} className="text-amber-300 shrink-0 mt-0.5" />
       <div>
-        <strong className="text-amber-200">私域带单员提示：</strong>
-        遇到<strong>私域带单员</strong>，需在<strong>手机 App</strong> 中添加并输入带单员邀请码完成跟单；本程序针对跟单私域带单员的核心功能是<strong>读取开平仓数据信息</strong>。
+        <strong className="text-amber-200">私域带单员声明：</strong>
+        <strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；遇到私域带单员请直接在<strong>手机 App</strong> 中添加并输入邀请码操作。
       </div>
     </div>
   );

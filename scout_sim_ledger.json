@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1797847233613,
+  "updatedAt": 1798099569912,
   "ledgers": {
     "SCOUT_mxa6fb2z": {
       "config": {
@@ -26,9 +26,9 @@
       "baselineTrack": {
         "trackType": "BASELINE",
         "initialCapitalUsdt": 1000,
-        "realizedPnlUsdt": -0.5629,
+        "realizedPnlUsdt": -0.6622,
         "totalFeesUsdt": 0.0501,
-        "totalFundingUsdt": 0.5128,
+        "totalFundingUsdt": 0.6121,
         "totalSlippageCostUsdt": 0.15,
         "peakEquityUsdt": 1014.3632,
         "maxDrawdownPct": 1.12,
@@ -48,16 +48,16 @@
             "qty": 140.964195094446,
             "avgEntryPrice": 0.7104641,
             "notionalUsdt": 100.15,
-            "currentMarkPrice": 0.7626,
-            "unrealizedPnlUsdt": 7.3493,
-            "unrealizedPnlPct": 7.3383,
+            "currentMarkPrice": 0.7933,
+            "unrealizedPnlUsdt": 11.6769,
+            "unrealizedPnlPct": 11.6594,
             "peakPnlPct": 14.4463,
             "rescueTakeover": false,
             "rescueAddCount": 0,
             "openFeesUsdt": 0.050075,
-            "accumulatedFundingUsdt": 0.5128,
+            "accumulatedFundingUsdt": 0.6121,
             "openedAt": 1796486323871,
-            "lastFundingAt": 1797839923871
+            "lastFundingAt": 1798099123871
           }
         },
         "trades": [
@@ -140,7 +140,7 @@
       },
       "totalSignalsProcessed": 1,
       "createdAt": 1796460880221,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxabas1d_1bu": {
       "config": {
@@ -204,7 +204,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469065989,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxaborqv_ma2": {
       "config": {
@@ -268,7 +268,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469718910,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxabotxf_ney": {
       "config": {
@@ -332,7 +332,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469721530,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxabov7u_aly": {
       "config": {
@@ -396,7 +396,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469723226,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxaboy0w_wkq": {
       "config": {
@@ -460,7 +460,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469727176,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxabp0o5_qr4": {
       "config": {
@@ -524,7 +524,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796469730291,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxagr3gz_46u": {
       "config": {
@@ -588,7 +588,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796478225190,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxb5811j_nms": {
       "config": {
@@ -652,7 +652,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796519328556,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxb6l2ca_acs": {
       "config": {
@@ -717,7 +717,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796553484654,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbqlz3s_1wc": {
       "config": {
@@ -781,7 +781,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796558699082,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbt2trc_aqs": {
       "config": {
@@ -848,7 +848,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1797847232112
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxkh72_b7w": {
       "config": {
@@ -916,7 +916,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxkkkz_buh": {
       "config": {
@@ -983,7 +983,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004638,
-      "lastUpdatedAt": 1797847232113
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxkl5l_8oe": {
       "config": {
@@ -1050,7 +1050,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxklxw_y1t": {
       "config": {
@@ -1117,7 +1117,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxkmfz_4nx": {
       "config": {
@@ -1184,7 +1184,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxkmzl_ma3": {
       "config": {
@@ -1251,7 +1251,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     },
     "SCOUT_mxbxknn1_86z": {
       "config": {
@@ -1318,7 +1318,7 @@
       },
       "totalSignalsProcessed": 0,
       "createdAt": 1796596004639,
-      "lastUpdatedAt": 1797846545102
+      "lastUpdatedAt": 1798099568410
     }
   }
 }

@@ -150,6 +150,7 @@ export interface TraderLivePositionsDrawerProps {
   exchange: 'OKX' | 'BINANCE';
   traderId: string;
   isPositionPublic: boolean;
+  isPrivate?: boolean;
   connectionMode?: 'PUBLIC_DIRECT' | 'HIDDEN_API';
   hiddenApiCredentials?: {
     apiKey?: string;
@@ -158,8 +159,10 @@ export interface TraderLivePositionsDrawerProps {
   };
   buttonSize?: 'sm' | 'xs';
   defaultExpanded?: boolean;
+  expandWhenHasData?: boolean;
   autoLoad?: boolean;
   persistKey?: string;
+  onExpandedChange?: (expanded: boolean) => void;
   syncedSnapshot?: {
     isRunning: boolean;
     isRateLimitedCooldown?: boolean;
@@ -168,6 +171,9 @@ export interface TraderLivePositionsDrawerProps {
     lastSuccessAt?: number;
     lastProbeAt?: number;
     channelLabel?: string;
+    signalSourceTier?: 'PUBLIC_LEAD_DIRECT' | 'FOLLOWER_API' | 'UNREADABLE';
+    positionReadable?: boolean;
+    positionUnreadableReason?: string;
     okxProbeTrace?: string[];
     balanceSummary?: {
       totalBalance: number;
@@ -232,6 +238,12 @@ export interface TraderLivePositionsDrawerProps {
 
 // 仅在当前浏览会话内记住已绑定带单员面板的手动收起状态；换绑带单员或点击“展开持仓”后恢复常显
 const sessionCollapsedDrawerMap = new Map<string, boolean>();
+
+export function clearPositionsDrawerCollapsedState(persistKey: string): void {
+  sessionCollapsedDrawerMap.delete(persistKey);
+}
+const EMPTY_SYNCED_POSITIONS: StandardizedLeadPosition[] = [];
+
 // 保留最近一次成功拉取的持仓快照，触发 90801003 限流冷却时继续展示上次持仓，绝不直接清空变成红框
 const sessionLastPositionsMap = new Map<
   string,
@@ -255,26 +267,25 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   exchange,
   traderId,
   isPositionPublic,
+  isPrivate = false,
   connectionMode = 'PUBLIC_DIRECT',
   hiddenApiCredentials,
   buttonSize = 'xs',
   defaultExpanded = false,
+  expandWhenHasData = false,
   autoLoad = false,
   persistKey,
   syncedSnapshot = null,
+  onExpandedChange,
   onOkxProbeSuccess,
   onPositionsStatusChange,
 }) => {
   const cleanTraderId = String(traderId || '').trim();
   const isHiddenMode = connectionMode === 'HIDDEN_API';
-  const canReadPositions = isPositionPublic || isHiddenMode;
+  const preferPublicLeadDirect = Boolean(!isPrivate && isPositionPublic && cleanTraderId);
+  const canReadPositions = preferPublicLeadDirect || isHiddenMode;
   const sessionKey = persistKey || `${exchange}:${connectionMode}:${cleanTraderId}`;
   const traderCacheKey = `${exchange}:${connectionMode}:${cleanTraderId || 'SUB_API'}`;
-
-  const computeInitialExpanded = useCallback(() => {
-    if (!defaultExpanded) return false;
-    return sessionCollapsedDrawerMap.get(sessionKey) !== true;
-  }, [defaultExpanded, sessionKey]);
 
   const initialHasLiveSync = Boolean(
     canReadPositions &&
@@ -283,6 +294,23 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   );
   const initialCacheEntry = initialHasLiveSync ? undefined : sessionLastPositionsMap.get(traderCacheKey);
   const initialCacheUsable = Boolean(initialCacheEntry && initialCacheEntry.positions.length > 0);
+  const initialSyncedHasData = Boolean(
+    syncedSnapshot &&
+      ((Array.isArray(syncedSnapshot.positions) && syncedSnapshot.positions.length > 0) ||
+        (typeof syncedSnapshot.binanceCopyWalletUsdt === 'number' &&
+          syncedSnapshot.binanceCopyWalletUsdt > 0) ||
+        (syncedSnapshot.balanceSummary &&
+          ((syncedSnapshot.balanceSummary.totalBalance || 0) > 0 ||
+            (syncedSnapshot.balanceSummary.availableMargin || 0) > 0 ||
+            (syncedSnapshot.balanceSummary.fundingBalance || 0) > 0)))
+  );
+
+  const computeInitialExpanded = useCallback(() => {
+    if (sessionCollapsedDrawerMap.get(sessionKey) === true) return false;
+    if (defaultExpanded) return true;
+    if (expandWhenHasData && (initialSyncedHasData || initialCacheUsable)) return true;
+    return false;
+  }, [defaultExpanded, expandWhenHasData, sessionKey]);
 
   const [expanded, setExpanded] = useState<boolean>(() => computeInitialExpanded());
   const [loading, setLoading] = useState(false);
@@ -331,6 +359,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   const autoCooldownRefreshRef = useRef<number | null>(null);
   const probeRequestSeqRef = useRef<number>(0);
   const manualOverrideAtRef = useRef<number>(0);
+  const manualToggleRef = useRef<boolean>(false);
   const lastPositionsRef = useRef<StandardizedLeadPosition[] | null>(lastPositions);
   lastPositionsRef.current = lastPositions;
   const onOkxProbeSuccessRef = useRef(onOkxProbeSuccess);
@@ -346,6 +375,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
     );
     const cachedSnap = liveSyncActive ? undefined : sessionLastPositionsMap.get(traderCacheKey);
     const cacheUsable = Boolean(cachedSnap && cachedSnap.positions.length > 0);
+    manualToggleRef.current = false;
     setExpanded(computeInitialExpanded());
     setLoading(false);
     setPositions(cacheUsable ? cachedSnap!.positions : []);
@@ -384,6 +414,145 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
       setErrorMsg(null);
       setIsRateLimitedError(false);
       try {
+        // 一级路由：只要非私域且带单员公开持仓（无论模拟还是实盘/小号API模式），优先直读带单员公开持仓信号
+        let publicFallbackHint: string | null = null;
+        if (preferPublicLeadDirect) {
+          const exPath = exchange === 'BINANCE' ? 'binance' : 'okx';
+          const qs = forceRefresh ? '?forceRefresh=true' : '';
+          const pubResp = await resilientFetch(
+            `/api/scout/traders/${exPath}/${encodeURIComponent(cleanTraderId)}/positions${qs}`,
+            { timeoutMs: 15000, retries: 2 }
+          ).catch(() => null);
+          if (reqSeq !== probeRequestSeqRef.current) return;
+          const pubData = pubResp ? await pubResp.json().catch(() => null) : null;
+          if (pubResp?.ok && pubData && pubData.success && pubData.status !== 'hidden') {
+            const fetchedAtTs = Number(pubData.fetchedAt || Date.now());
+            const nextPositions: StandardizedLeadPosition[] = Array.isArray(pubData.positions)
+              ? pubData.positions.map((p: any) => {
+                  const symStr = String(p?.symbol || '');
+                  const sideVal: 'LONG' | 'SHORT' =
+                    String(p?.side || p?.positionSide || '').toUpperCase() === 'SHORT'
+                      ? 'SHORT'
+                      : 'LONG';
+                  const resolvedOpen = resolveLeadPositionOpenTime({
+                    openTime: Number(p?.openTime || 0) || null,
+                    updateTime: Number(p?.updateTime || 0) || null,
+                    fallbackTime: Number(p?.updateTime || fetchedAtTs) || null,
+                    cacheKey: `DRAWER_PUB::${exchange}::${cleanTraderId}::${symStr}::${sideVal}`,
+                  });
+                  return {
+                    ...p,
+                    openTime: resolvedOpen.timestamp,
+                    openTimeSource: resolvedOpen.source,
+                    updateTime: Number(p?.updateTime || 0) || null,
+                  };
+                })
+              : [];
+            if (nextPositions.length > 0) {
+              sessionLastPositionsMap.set(traderCacheKey, {
+                positions: nextPositions,
+                fetchedAt: fetchedAtTs,
+                warning: pubData.warning || undefined,
+                channelSource: '公域直读(一级路由)',
+              });
+            } else {
+              sessionLastPositionsMap.delete(traderCacheKey);
+            }
+            if (forceRefresh) setManualOverrideSynced(true);
+            setRateLimitCooldownUntil(null);
+            setCooldownSecondsLeft(0);
+            setIsRateLimitedError(false);
+            setLastPositions(nextPositions);
+            setPosStatus('ok');
+            setPositions(nextPositions);
+            setWarning(pubData.warning || null);
+            setProbeChannelSource('公域直读(一级路由)');
+            setLastProbeAt(fetchedAtTs);
+            setFromCache(Boolean(pubData.fromCache));
+            setHasLoaded(true);
+            const partialMaskedNow =
+              nextPositions.some((pos) => {
+                const sym = String(pos.symbol || '').trim();
+                return (
+                  Boolean(pos.isPrivacyMasked) ||
+                  !sym ||
+                  sym.startsWith('PRIVACY_') ||
+                  sym === '隐私合约' ||
+                  sym.includes('***') ||
+                  (pos.entryPrice === null &&
+                    pos.markPrice === null &&
+                    (pos.leverage > 0 || pos.marginOrSize > 0))
+                );
+              }) || /部分隐私|隐私隐藏|仅展示方向/i.test(String(pubData.warning || ''));
+            const maxLevNow = nextPositions.reduce(
+              (mx, pos) => (pos.leverage > mx ? pos.leverage : mx),
+              0
+            );
+            onPositionsStatusChangeRef.current?.('ok', {
+              isEmpty: nextPositions.length === 0,
+              isPartialMasked: partialMaskedNow,
+              ...(maxLevNow > 0 ? { observedMaxLeverage: maxLevNow } : {}),
+            });
+            return;
+          }
+          // 若带单员实时改为隐藏/无法读取，且当前未配置小号 API，直接报错/隐藏；若已配小号 API，则自动降级到二级路由探测小号
+          if (!isHiddenMode) {
+            const rawErr =
+              pubData?.errorMessage || pubData?.error || `接口请求失败 (HTTP ${pubResp?.status ?? 502})`;
+            const isHiddenPub =
+              pubData?.status === 'hidden' ||
+              /未公开|私域|PRIVATE|positionShow=false|隐藏持仓|权限受限|forbidden|unauthorized|51008/i.test(
+                String(rawErr)
+              );
+            const isRateLimit =
+              pubResp?.status === 429 ||
+              Boolean(pubData?.rateLimited) ||
+              /90801003|429|频率限制|冷却/i.test(String(rawErr));
+            if (isHiddenPub) {
+              setRateLimitCooldownUntil(null);
+              setIsRateLimitedError(false);
+              setPosStatus('hidden');
+              setPositions([]);
+              setWarning(null);
+              setErrorMsg(rawErr);
+              setHasLoaded(true);
+              onPositionsStatusChangeRef.current?.('hidden', { message: rawErr });
+              return;
+            }
+            if (isRateLimit) {
+              const cdMs =
+                Number(pubData?.cooldownRemainingMs) > 0 ? Number(pubData.cooldownRemainingMs) : 30_000;
+              setRateLimitCooldownUntil(Date.now() + cdMs);
+              setIsRateLimitedError(true);
+              const existingSnap =
+                lastPositionsRef.current ??
+                sessionLastPositionsMap.get(traderCacheKey)?.positions ??
+                (Array.isArray(pubData?.lastPositions) ? pubData.lastPositions : null);
+              if (existingSnap !== null) {
+                setPositions(existingSnap);
+                setLastPositions(existingSnap);
+                setPosStatus('ok');
+                setErrorMsg(null);
+                setFromCache(true);
+                setHasLoaded(true);
+                return;
+              }
+            }
+            setPosStatus('error');
+            setPositions([]);
+            setWarning(null);
+            setErrorMsg(rawErr);
+            setHasLoaded(true);
+            onPositionsStatusChangeRef.current?.('error', {
+              rateLimited: isRateLimit,
+              message: rawErr,
+            });
+            return;
+          }
+          publicFallbackHint =
+            pubData?.errorMessage || pubData?.error || '带单员公开通道不可读，已自动降级探测跟单小号';
+        }
+
         if (isHiddenMode) {
           const apiKey = String(hiddenApiCredentials?.apiKey || '').trim();
           const apiSecret = String(hiddenApiCredentials?.apiSecret || '').trim();
@@ -393,7 +562,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
             setPosStatus('error');
             setPositions([]);
             setErrorMsg(
-              `尚未配置完整的「${exchange === 'OKX' ? '欧易' : '币安'}」只读小号 API 密钥，请先前往 ① 账户与基建补全`
+              `${publicFallbackHint ? `${publicFallbackHint}；` : ''}无法读取持仓信息：尚未配置完整的「${exchange === 'OKX' ? '欧易' : '币安'}」只读小号 API 密钥`
             );
             setHasLoaded(true);
             return;
@@ -612,19 +781,18 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                     };
                   }
                   const detailHidden = leadJson?.positionShow === false;
-                  const sapiDesc = sapiShortNote ? `（${sapiShortNote}）` : '';
                   nextWarning = detailHidden
-                    ? `${copyBalNote}普通合约 (fapi) 持仓为 0；该带单员已关闭公开持仓 (positionShow=false)，且币安官方只读 API 不向跟随者开放跟单子钱包持仓明细${sapiDesc}`
-                    : `${copyBalNote}普通合约 (fapi) 持仓为 0${
-                        leadJson?.error ? `（带单直读：${leadJson.error}）` : '，带单员公开通道当前暂无持仓'
-                      }；币安官方只读 API 不向跟随者开放跟单子钱包持仓明细${sapiDesc}`;
+                    ? `${copyBalNote}无法读取持仓信息：带单员未公开持仓且受只读 API 限制（本程序不能读取私域带单员任何持仓数据信号）。`
+                    : `${copyBalNote}无法读取持仓信息：fapi 无仓位${
+                        leadJson?.error ? `（${leadJson.error}）` : '且公开通道未返回仓位'
+                      }；本程序不能读取私域带单员任何持仓数据信号。`;
                 }
               } else if (Number.isFinite(rawCopyBal) && rawCopyBal > 0) {
                 detectedCopyWalletInfo = {
                   copyWalletUsdt: rawCopyBal,
                   sapiNote: sapiShortNote || sapiUserDiag?.note,
                 };
-                nextWarning = `${copyBalNote}普通合约 (fapi) 持仓为 0（币安官方不通过 fapi / userStatus 返回跟随者跟单子钱包持仓）`;
+                nextWarning = `${copyBalNote}无法读取持仓信息：普通合约 (fapi) 持仓为 0，且币安官方 API 不返回跟随者跟单子钱包持仓。`;
               }
             }
           }
@@ -929,6 +1097,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
       exchange,
       cleanTraderId,
       traderCacheKey,
+      preferPublicLeadDirect,
       canReadPositions,
       isHiddenMode,
       hiddenApiCredentials?.apiKey,
@@ -994,7 +1163,9 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   const usingSyncedSnapshot = Boolean(hasSyncedActive && !manualOverrideSynced);
 
   const syncedPositions: StandardizedLeadPosition[] = useMemo(() => {
-    if (!hasSyncedActive || !syncedSnapshot) return [];
+    if (!hasSyncedActive || !syncedSnapshot || syncedSnapshot.positions.length === 0) {
+      return EMPTY_SYNCED_POSITIONS;
+    }
     return syncedSnapshot.positions.map((p) => {
       const symStr = String(p.symbol || '');
       const isMasked = Boolean(p.isPrivacyMasked || symStr.startsWith('PRIVACY_'));
@@ -1070,13 +1241,13 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         channelSource: syncedSnapshot.channelLabel,
         balanceSummary: syncedSnapshot.balanceSummary ?? null,
       });
-      setLastPositions(syncedPositions);
-      setFromCache(false);
+      setLastPositions((prev) => (prev === syncedPositions ? prev : syncedPositions));
+      setFromCache((prev) => (prev ? false : prev));
     } else if (!syncedSnapshot.isRateLimitedCooldown && !syncedSnapshot.lastError) {
       sessionLastPositionsMap.delete(traderCacheKey);
-      setPositions([]);
-      setLastPositions([]);
-      setFromCache(false);
+      setPositions((prev) => (prev.length === 0 ? prev : []));
+      setLastPositions((prev) => (prev.length === 0 ? prev : []));
+      setFromCache((prev) => (prev ? false : prev));
     }
   }, [hasSyncedActive, cleanTraderId, isHiddenMode, traderCacheKey, syncedSnapshot, syncedPositions, manualOverrideSynced]);
 
@@ -1159,14 +1330,40 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
     ? syncedSnapshot?.balanceSummary ?? null
     : probeBalanceSummary ?? syncedSnapshot?.balanceSummary ?? null;
 
+  const effectiveCopyWalletUsdtForExpand =
+    displayPositions.length === 0 && exchange === 'BINANCE'
+      ? usingSyncedSnapshot
+        ? syncedSnapshot?.binanceCopyWalletUsdt ?? binanceCopyWalletInfo?.copyWalletUsdt ?? null
+        : binanceCopyWalletInfo?.copyWalletUsdt ?? null
+      : null;
+
+  const hasDetectedFollowData = Boolean(
+    displayPositions.length > 0 ||
+      (typeof effectiveCopyWalletUsdtForExpand === 'number' && effectiveCopyWalletUsdtForExpand > 0) ||
+      (effectiveBalanceSummary &&
+        ((effectiveBalanceSummary.totalBalance || 0) > 0 ||
+          (effectiveBalanceSummary.availableMargin || 0) > 0 ||
+          (effectiveBalanceSummary.fundingBalance || 0) > 0))
+  );
+
+  useEffect(() => {
+    if (!expandWhenHasData || !canReadPositions) return;
+    if (!hasDetectedFollowData) return;
+    if (expanded || manualToggleRef.current) return;
+    if (sessionCollapsedDrawerMap.get(sessionKey) === true) return;
+    setExpanded(true);
+  }, [expandWhenHasData, canReadPositions, hasDetectedFollowData, expanded, sessionKey]);
+
   const handleToggle = () => {
     if (!canReadPositions) return;
     if (!isHiddenMode && !cleanTraderId) return;
     const next = !expanded;
+    manualToggleRef.current = true;
     setExpanded(next);
-    if (defaultExpanded) {
+    if (defaultExpanded || expandWhenHasData) {
       sessionCollapsedDrawerMap.set(sessionKey, !next);
     }
+    onExpandedChange?.(next);
     if (next) {
       if (isHiddenMode) {
         if (!loading && (!hasLoaded || (syncedSnapshot?.positions.length || 0) === 0 || Boolean(errorMsg))) {
@@ -1183,14 +1380,17 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   }
 
   if (!canReadPositions) {
+    const unreadableText = isPrivate
+      ? '无法读取持仓信息：本程序不能读取私域带单员任何持仓数据信号'
+      : '无法读取持仓信息：带单员已隐藏持仓/权限受限，需通过小号只读 API 监听';
     if (defaultExpanded) {
       return (
-        <div className="rounded-xl bg-amber-950/30 border border-amber-500/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <div className="flex items-center gap-2 text-amber-200">
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold text-amber-300 shrink-0">
-              隐藏/受限
+        <div className="rounded-xl bg-rose-950/30 border border-rose-500/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2 text-rose-200">
+            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/45 text-[10px] font-bold text-rose-200 shrink-0">
+              无法读取持仓信息
             </span>
-            <span>🔒 带单员已隐藏持仓/权限受限，需通过小号只读 API 监听</span>
+            <span>🔒 {unreadableText}</span>
           </div>
         </div>
       );
@@ -1201,19 +1401,20 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         <button
           type="button"
           disabled
-          title="带单员已隐藏持仓/权限受限，需通过小号只读 API 监听"
-          className="px-2.5 py-1 rounded-lg bg-slate-900/70 border border-slate-800 text-[11px] font-semibold text-amber-300/70 cursor-not-allowed opacity-80 inline-flex items-center gap-1"
+          title={unreadableText}
+          className="px-2.5 py-1 rounded-lg bg-rose-950/40 border border-rose-500/40 text-[11px] font-bold text-rose-200 cursor-not-allowed opacity-90 inline-flex items-center gap-1"
         >
-          🔒 隐藏持仓/受限
+          🔒 无法读取持仓信息
         </button>
-        <span className="text-[11px] text-slate-500">
-          需通过小号只读 API 监听
+        <span className="text-[11px] text-slate-400">
+          {isPrivate ? '本程序不能读取私域带单员任何持仓数据信号' : '需通过小号只读 API 监听'}
         </span>
       </div>
     );
   }
 
-  const collapsedLabel = defaultExpanded ? '📊 展开持仓 ▾' : '📊 查看当前持仓 ▾';
+  const collapsedLabel =
+    defaultExpanded || expandWhenHasData ? '📊 展开持仓 ▾' : '📊 查看当前持仓 ▾';
   const exchangeLabel = exchange === 'OKX' ? '欧易 OKX' : '币安 Binance';
   const combinedPrivacyText = `${String(displayNoticeMsg || '')} ${String(displayErrorMsg || '')}`.trim();
 
@@ -1270,6 +1471,15 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         : binanceCopyWalletInfo
       : null;
 
+  const isSyncedUnreadable = Boolean(
+    usingSyncedSnapshot &&
+      displayPositions.length === 0 &&
+      (syncedSnapshot?.positionReadable === false || syncedSnapshot?.signalSourceTier === 'UNREADABLE')
+  );
+  const isSyncedTier1PublicDirect = Boolean(
+    usingSyncedSnapshot && syncedSnapshot?.signalSourceTier === 'PUBLIC_LEAD_DIRECT'
+  );
+
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-1.5">
@@ -1288,20 +1498,26 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           {displayHasLoaded && displayPosStatus === 'ok' && !displayErrorMsg && (
             <span
               className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${
-                displayPositions.length === 0
-                  ? effectiveCopyWalletInfo
-                    ? 'bg-amber-950/70 text-amber-200 border border-amber-500/40'
-                    : 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
-                  : 'bg-slate-800 text-cyan-300'
+                isSyncedUnreadable
+                  ? 'bg-rose-950/75 text-rose-200 border border-rose-500/45'
+                  : displayPositions.length === 0
+                    ? effectiveCopyWalletInfo
+                      ? 'bg-amber-950/70 text-amber-200 border border-amber-500/40'
+                      : 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-slate-800 text-cyan-300'
               }`}
             >
-              {displayPositions.length === 0
-                ? effectiveCopyWalletInfo
-                  ? `跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U · 只读受限`
-                  : isHiddenMode
-                    ? 'fapi空仓·已探测'
-                    : '空仓·已公开'
-                : displayPositions.length}
+              {isSyncedUnreadable
+                ? '无法读取持仓信息'
+                : displayPositions.length === 0
+                  ? isSyncedTier1PublicDirect
+                    ? '空仓·公域直读'
+                    : effectiveCopyWalletInfo
+                      ? `无法读取持仓信息 · 跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U`
+                      : isHiddenMode
+                        ? 'fapi空仓·已探测'
+                        : '空仓·已公开'
+                  : displayPositions.length}
             </span>
           )}
           {isCooldownWithSnapshot && (
@@ -1310,25 +1526,25 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
             </span>
           )}
           {displayHasLoaded && displayPosStatus === 'hidden' && (
-            <span className="px-1.5 py-0.2 rounded bg-amber-950/70 text-[10px] font-semibold text-amber-300 border border-amber-500/35">
-              隐藏/受限
+            <span className="px-1.5 py-0.2 rounded bg-rose-950/75 text-[10px] font-semibold text-rose-200 border border-rose-500/45">
+              无法读取持仓信息
             </span>
           )}
           {displayHasLoaded && displayPosStatus === 'error' && !isCooldownWithSnapshot && (
             <span className="px-1.5 py-0.2 rounded bg-rose-950/70 text-[10px] font-semibold text-rose-300 border border-rose-500/35">
               {isRateLimitedError || /90801003|429|限流|冷却/i.test(String(displayErrorMsg || ''))
                 ? '限流·可重试'
-                : '拉取失败'}
+                : '无法读取持仓信息'}
             </span>
           )}
         </button>
 
         {isFullPrivacyHidden && (
           <span
-            title={`${exchangeLabel}：${displayErrorMsg || displayNoticeMsg || '该带单员已隐藏实时持仓或存在隐私权限限制'}`}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-950/60 border border-amber-500/45 text-[10px] font-bold text-amber-300 whitespace-nowrap shrink-0"
+            title={`${exchangeLabel}：${displayErrorMsg || displayNoticeMsg || '无法读取持仓信息'}`}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-950/60 border border-rose-500/45 text-[10px] font-bold text-rose-200 whitespace-nowrap shrink-0"
           >
-            🔒 带单员隐藏持仓
+            🔒 无法读取持仓信息
           </span>
         )}
         {!isFullPrivacyHidden && hasPartialPrivacyHidden && (
@@ -1346,24 +1562,34 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-1.5">
             <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-400">
               <span className="font-bold text-slate-200">
-                {isHiddenMode ? '小号只读探测持仓' : '实时公开持仓'} ({exchange === 'OKX' ? '欧易' : '币安'})
+                {isSyncedTier1PublicDirect
+                  ? '一级路由·公域带单直读持仓'
+                  : isHiddenMode
+                    ? '二级路由·跟单号只读探测持仓'
+                    : '实时公开持仓'} ({exchange === 'OKX' ? '欧易' : '币安'})
               </span>
               {usingSyncedSnapshot ? (
                 <span
                   className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                    effectiveCopyWalletInfo
-                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
-                      : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    isSyncedUnreadable
+                      ? 'bg-rose-500/15 border-rose-500/45 text-rose-200'
+                      : effectiveCopyWalletInfo
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                        : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
                   }`}
                 >
                   {syncedSnapshot?.isRateLimitedCooldown ? '上次监听快照' : '监听实况同步'} ·{' '}
                   {displayPositions.length > 0
                     ? `${displayPositions.length} 个活跃仓位`
-                    : effectiveCopyWalletInfo
-                      ? `普通合约0仓 · 跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U (API只读受限)`
-                      : isHiddenMode
-                        ? '普通合约无持仓'
-                        : '空仓'}
+                    : isSyncedUnreadable
+                      ? '无法读取持仓信息'
+                      : isSyncedTier1PublicDirect
+                        ? '公域直读当前空仓'
+                        : effectiveCopyWalletInfo
+                          ? `无法读取持仓信息 · 跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U`
+                          : isHiddenMode
+                            ? '普通合约无持仓'
+                            : '空仓'}
                 </span>
               ) : (
                 displayHasLoaded &&
@@ -1379,7 +1605,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
                     {displayPositions.length > 0
                       ? `${displayPositions.length} 个活跃仓位`
                       : effectiveCopyWalletInfo
-                        ? `普通合约0仓 · 跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U (API只读受限)`
+                        ? `无法读取持仓信息 · 跟单钱包 ${effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)}U`
                         : isHiddenMode
                           ? '普通合约无持仓'
                           : '空仓'}
@@ -1457,8 +1683,8 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
           )}
 
           {displayNoticeMsg && !displayErrorMsg && (
-            <div className="py-1.5 px-2.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 leading-relaxed">
-              ⚠️ {displayNoticeMsg}
+            <div className="py-1.5 px-2.5 rounded-lg bg-slate-800/70 border border-slate-700/80 text-[11px] text-slate-300 leading-relaxed">
+              ℹ️ {displayNoticeMsg}
             </div>
           )}
 
@@ -1475,24 +1701,32 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
               <RefreshCw size={12} className="animate-spin text-cyan-400" />
               正在拉取最新持仓...
             </div>
-          ) : displayPosStatus === 'hidden' ? (
-            <div className="py-2 px-2.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[11px] text-amber-200 flex items-start justify-between gap-2">
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-bold text-amber-300">
-                  🔒 带单员已隐藏持仓/权限受限
+          ) : displayPosStatus === 'hidden' || isSyncedUnreadable ? (
+            <div className="py-2.5 px-3 rounded-lg bg-rose-950/35 border border-rose-500/45 text-[11px] text-rose-100 flex items-start justify-between gap-2">
+              <div className="space-y-1 min-w-0">
+                <div className="font-black text-rose-300 flex items-center gap-1.5">
+                  <span>🔴 无法读取持仓信息</span>
+                  {effectiveCopyWalletInfo && (
+                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-mono">
+                      跟单钱包 {effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)} USDT
+                    </span>
+                  )}
                 </div>
-                <div className="text-[10.5px] text-amber-100/90 leading-snug break-words">
-                  {displayErrorMsg || '实时持仓接口返回未公开或无权查看'}
+                <div className="text-[10.5px] text-rose-100/90 leading-snug break-words">
+                  {syncedSnapshot?.positionUnreadableReason ||
+                    displayErrorMsg ||
+                    displayNoticeMsg ||
+                    '带单员实时持仓未公开或受限，且小号只读接口无法读取目标持仓'}
                 </div>
-                <div className="text-[10px] text-amber-300/80">
-                  说明：榜单缓存可能与实时隐私状态不一致，免 API 无法直连读取，如需监听请改用小号只读 API。
+                <div className="text-[10px] text-amber-300/90">
+                  声明：本程序不能读取私域带单员任何持仓数据信号；若在手机 App 人工跟单私域带单，后台仅记录小号自身开平仓与资金流水。
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => void fetchPositions(true)}
-                className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-bold shrink-0 cursor-pointer"
-                title="重新核验带单员是否已重新公开持仓"
+                className="px-2 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/35 text-rose-100 font-bold shrink-0 cursor-pointer"
+                title="重新核验持仓是否可读"
               >
                 重检
               </button>
@@ -1502,7 +1736,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
               <div className="py-2 px-2.5 rounded-lg bg-rose-950/35 border border-rose-500/35 text-[11px] text-rose-200 flex items-start justify-between gap-2">
                 <div className="space-y-0.5 min-w-0">
                   <div className="font-bold text-rose-300">
-                    ❌ 拉取失败/限流（可重试）
+                    ❌ 无法读取持仓信息（可重试）
                   </div>
                   <div className="text-[10.5px] text-rose-200/90 leading-snug break-words">
                     {displayErrorMsg || '接口请求失败，无法读取实时持仓'}
@@ -1520,24 +1754,30 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
             </div>
           ) : displayPosStatus === 'ok' && displayPositions.length === 0 ? (
             effectiveCopyWalletInfo ? (
-              <div className="py-2.5 px-3 rounded-lg bg-amber-950/30 border border-amber-500/40 text-left space-y-1">
-                <div className="text-[11px] font-bold text-amber-200">
-                  💼 普通合约 (fapi) 空仓 · 跟单子钱包已有余额 ({effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)} USDT)，持仓受只读 API 限制不可直读
+              <div className="py-2.5 px-3 rounded-lg bg-rose-950/30 border border-rose-500/40 text-left space-y-1">
+                <div className="text-[11px] font-black text-rose-300">
+                  🔴 无法读取持仓信息 · 小号普通合约空仓 / 跟单钱包余额 {effectiveCopyWalletInfo.copyWalletUsdt.toFixed(2)} USDT
                 </div>
-                <div className="text-[10.5px] text-slate-300 leading-relaxed">
-                  小号在币安 App 跟单私域项目开出的仓位位于隔离的「跟单子钱包 (Copy Trading)」，不会进入普通合约 (/fapi/v2/positionRisk)；且币安官方只读接口 (/sapi/v1/copyTrading/futures/userStatus
-                  {effectiveCopyWalletInfo.sapiNote ? `：${effectiveCopyWalletInfo.sapiNote}` : ''}) 不返回跟随者跟单子钱包持仓明细，因此并非真正空仓。
+                <div className="text-[10.5px] text-amber-200/90 leading-snug">
+                  本程序不能读取私域带单员任何持仓数据信号；若在手机 App 人工跟单私域带单，后台仅记录小号自身可获取的开平仓、收益及资金变动。
                 </div>
               </div>
             ) : (
               <div className="py-2.5 px-3 rounded-lg bg-emerald-950/25 border border-emerald-500/25 text-center space-y-0.5">
                 <div className="text-[11px] font-bold text-emerald-300">
-                  ✅ {isHiddenMode ? '普通合约 (fapi) 当前空仓（已连通探测）' : '当前空仓（已公开）'}
+                  ✅{' '}
+                  {isSyncedTier1PublicDirect
+                    ? '一级公域直读：带单员当前空仓'
+                    : isHiddenMode
+                      ? '普通合约 (fapi) 当前空仓（已连通探测）'
+                      : '当前空仓（已公开）'}
                 </div>
                 <div className="text-[10px] text-slate-400">
-                  {isHiddenMode
-                    ? '小号普通合约与跟单钱包均暂未发现活跃仓位（若 App 刚刚开仓，请核对上方提示与跟单钱包余额）'
-                    : '公开持仓接口返回成功，该带单员当前暂无活跃持仓'}
+                  {isSyncedTier1PublicDirect
+                    ? '公域持仓通道直连正常，带单员当前暂无活跃持仓（小号后台同步余额与流水）'
+                    : isHiddenMode
+                      ? '小号普通合约与跟单钱包均暂未发现活跃仓位（若带单员已隐藏持仓或为私域带单，程序无法读取私域持仓）'
+                      : '公开持仓接口返回成功，该带单员当前暂无活跃持仓'}
                 </div>
               </div>
             )
@@ -5097,7 +5337,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
 
                       {trader.isPrivate && (
                         <span
-                          title="私域带单员需在手机 App 中添加并输入带单员邀请码；本程序核心功能是读取开平仓数据信息"
+                          title="本程序不能读取私域带单员任何持仓数据信号；私域带单员需在手机 App 中添加并输入邀请码操作"
                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/15 text-indigo-200 border border-indigo-400/45"
                         >
                           🔒 私域
@@ -5244,7 +5484,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
 
                     {trader.isPrivate && (
                       <div className="px-2 py-1 rounded-md bg-amber-950/40 border border-amber-500/40 text-[10.5px] text-amber-200 leading-snug">
-                        🔒 <strong>私域带单员：</strong>需在<strong>手机 App</strong> 中添加并输入带单员邀请码（本程序核心功能为读取开平仓数据信息）
+                        🔒 <strong>私域带单声明：</strong><strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；需在<strong>手机 App</strong> 中添加并输入带单员邀请码。
                       </div>
                     )}
 
@@ -5362,7 +5602,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
 
                               {trader.isPrivate && (
                                 <div className="p-2 rounded-lg bg-amber-950/35 border border-amber-500/40 text-[10.5px] text-amber-200 leading-relaxed">
-                                  🔒 <strong>私域带单提示：</strong>侦察兵要跟单私域带单员，必须在<strong>手机 App</strong> 上添加并输入邀请码验证；本程序针对跟单私域带单员的核心功能是<strong>读取开平仓数据信息</strong>。
+                                  🔒 <strong>私域带单声明：</strong><strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；私域带单员需在<strong>手机 App</strong> 上添加并输入邀请码验证。
                                 </div>
                               )}
 
@@ -5425,6 +5665,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                         exchange={trader.exchange}
                         traderId={trader.traderId}
                         isPositionPublic={trader.isPositionPublic}
+                        isPrivate={trader.isPrivate}
                         onPositionsStatusChange={(status, meta) => {
                           const key = `${trader.exchange}_${trader.traderId}`;
                           setRuntimePrivacyHiddenMap((prev) => {
@@ -5707,7 +5948,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                             )}
                             {fav.isPrivate && (
                               <span
-                                title="私域带单员需在手机 App 中添加并输入带单员邀请码；本程序核心功能是读取开平仓数据信息"
+                                title="本程序不能读取私域带单员任何持仓数据信号；私域带单员需在手机 App 中添加并输入邀请码"
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-500/15 text-indigo-200 border border-indigo-400/45"
                               >
                                 🔒 私域
@@ -5829,7 +6070,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
 
                         {fav.isPrivate && (
                           <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 leading-snug">
-                            🔒 <strong>私域带单员：</strong>需在<strong>手机 App</strong> 中添加并输入带单员邀请码（本程序核心功能为读取开平仓数据信息）
+                            🔒 <strong>私域带单声明：</strong><strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；需在<strong>手机 App</strong> 中添加并输入带单员邀请码。
                           </div>
                         )}
 
@@ -5923,7 +6164,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
 
                                   {fav.isPrivate && (
                                     <div className="p-2 rounded-lg bg-amber-950/35 border border-amber-500/40 text-[10.5px] text-amber-200 leading-relaxed">
-                                      🔒 <strong>私域带单提示：</strong>侦察兵要跟单私域带单员，必须在<strong>手机 App</strong> 上添加并输入邀请码验证；本程序针对跟单私域带单员的核心功能是<strong>读取开平仓数据信息</strong>。
+                                      🔒 <strong>私域带单声明：</strong><strong className="text-rose-300">本程序不能读取私域带单员任何持仓数据信号</strong>；私域带单员需在<strong>手机 App</strong> 上添加并输入邀请码验证。
                                     </div>
                                   )}
 
@@ -5986,6 +6227,7 @@ export const LeadTraderSearchModal: React.FC<LeadTraderSearchModalProps> = ({
                             exchange={fav.exchange}
                             traderId={fav.traderId}
                             isPositionPublic={fav.isPositionPublic}
+                            isPrivate={fav.isPrivate}
                             defaultExpanded={false}
                             autoLoad={false}
                           />

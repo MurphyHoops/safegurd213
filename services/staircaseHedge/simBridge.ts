@@ -1,0 +1,1411 @@
+/**
+ * 3. 阶梯防爆换仓循环 — 浏览器模拟盘适配桥接层 (7 节点独立原 A / 原 B 子账本版)
+ * 仅运行于模拟盘链路，严禁引入 Node 原生模块 (fs/path)。
+ *
+ * 职责：
+ * 1. 维护每个模拟币种的 HedgeCycleState（含 sevenNodeState 独立原 A / 原 B / 对冲子账本）内存态与专属缓存；
+ * 2. 读取 klineMultiTfStore 1h K 线并保留显式降级状态与提示；
+ * 3. 严格区分同币种下的 legA、独立子账本 legB、反向对冲 hedgePos，绝不在合并/晋升条件达成前混仓；
+ * 4. 调用 runStaircaseTick 逐节点补齐推进，并串行执行砍 A、开/补 B、开/平对冲、合并/补足、全平重建动作。
+ */
+import { Position, PositionSide } from '../../types';
+import { klineMultiTfStore } from '../klineMultiTfStore';
+import { normalizeSymbol } from '../symbolUtils';
+import {
+  calcFourStepAmountFromTotal,
+  clearStaircaseBrowserCache,
+  createPendingDirectionState,
+  evaluate1hAmplitude,
+  type AmplitudeRangeConfig,
+  type Direction,
+  type HedgeCycleState,
+  type Kline1hSample,
+  type OrderExecutionReport,
+} from './strategyEngine';
+import {
+  DEFAULT_STAIRCASE_CONFIG,
+  createInitialSevenNodeState,
+  getOppositeSide,
+  runStaircaseTick,
+  type StaircaseConfig,
+  type StaircaseCycleState,
+  type StaircaseDecision,
+} from './sevenNodeCycle';
+import {
+  buildSevenNodeParamsFromTier,
+  calcAvg1HKlineAmplitude,
+  normalizeFourTierVolatilityConfig,
+  resolveVolatilityTier,
+  type FourTierVolatilityConfig,
+  type ResolvedTierThresholds,
+} from './fourTierVolatility';
+
+export const STAIRCASE_SIM_STATE_STORAGE_KEY = 'staircase_hedge_sim_state_v1';
+export const SEVEN_NODE_LEG_B_PREFIX = 'SEVEN_B_';
+export const SEVEN_NODE_LEG_B_TAG = '七节点子账本B';
+
+export interface StaircaseSimExecutionActions {
+  /** 在模拟盘开立/追加反手对冲仓，返回是否成功落地 */
+  openHedge: (
+    mainPos: Position,
+    hedgeSide: PositionSide,
+    amountU: number,
+    markPrice: number,
+    reason: string
+  ) => boolean;
+  /** 仅平掉对冲仓，返回是否已移除 */
+  closeHedge: (hedgePos: Position, reason: string) => boolean;
+  /** 仅平掉主仓，返回是否已移除 */
+  closeMain: (mainPos: Position, reason: string) => boolean;
+  /** 原子双向全平，返回是否已清空 */
+  closePair: (mainPos: Position, hedgePos: Position, reason: string) => boolean;
+  /** 向已有主仓补入金额 */
+  addMainLeg: (
+    mainPos: Position,
+    addAmountU: number,
+    markPrice: number,
+    reason: string
+  ) => { filledQty: number; avgPrice: number; filledAmountU: number } | null;
+  /** 换仓反手开立新主仓 */
+  reverseOpenMain: (
+    symbol: string,
+    side: PositionSide,
+    amountU: number,
+    markPrice: number,
+    reason: string
+  ) => { filledQty: number; avgPrice: number; filledAmountU: number } | null;
+  /** 部分清退主仓数量 */
+  trimMain?: (
+    mainPos: Position,
+    closeQty: number,
+    markPrice: number,
+    reason: string
+  ) => { filledQty: number; avgPrice: number; filledAmountU: number } | null;
+  /** 7 节点专用：砍仓原 A 指定金额（节点 7 可归零） */
+  cutMainA?: (
+    mainPos: Position,
+    cutAmountU: number,
+    markPrice: number,
+    reason: string
+  ) => { filledQty: number; avgPrice: number; filledAmountU: number } | null;
+  /** 7 节点专用：新开或补入独立子账本原 B（严禁与原 A 合并） */
+  openOrAddSubLedgerB?: (
+    symbol: string,
+    side: PositionSide,
+    addAmountU: number,
+    markPrice: number,
+    reason: string
+  ) => { filledQty: number; avgPrice: number; filledAmountU: number } | null;
+  /** 7 节点专用：合并原 B 至原 A、节点 7 晋升原 B 为 A，或节点 1/3/5 补足原 A 至初始金额 */
+  mergeBIntoMainA?: (
+    symbol: string,
+    side: PositionSide,
+    mainPos: Position | null,
+    legBPos: Position | null,
+    restoreToAmountU: number | null,
+    promoteBToA: boolean,
+    markPrice: number,
+    reason: string
+  ) => boolean;
+  /** 7 节点专用：节点 7 续跌达标时全平该币 A/B/对冲 并新建原 A（reopenAmountU<=0 时仅全平不重开） */
+  fullClearAndReopenA?: (
+    symbol: string,
+    side: PositionSide,
+    reopenAmountU: number,
+    markPrice: number,
+    reason: string
+  ) => boolean;
+  /** 可选：读取实时持仓数组（防止跳节点连续动作时复用循环前旧快照） */
+  getLivePositions?: () => Position[];
+  /** 可选日志回调 */
+  onLog?: (level: 'INFO' | 'WARNING' | 'SUCCESS', message: string) => void;
+}
+
+export type StaircaseLiveOrderPurpose =
+  | 'CUT_A'
+  | 'OPEN_HEDGE'
+  | 'OPEN_B'
+  | 'ADD_B'
+  | 'CLOSE_HEDGE'
+  | 'CLOSE_MAIN'
+  | 'RESTORE_A'
+  | 'REOPEN_A';
+
+export interface StaircaseLiveOrderRequest {
+  symbol: string;
+  exchange: 'BINANCE' | 'OKX';
+  side: PositionSide;
+  action: 'OPEN' | 'CLOSE';
+  quantity?: number;
+  amountUsdt?: number;
+  leverage: number;
+  reason: string;
+  purpose: StaircaseLiveOrderPurpose;
+}
+
+export interface StaircaseLiveOrderResult {
+  success: boolean;
+  filledQty: number;
+  avgPrice: number;
+  filledAmountU: number;
+  orderId?: string;
+  error?: string;
+}
+
+export interface StaircaseSimTickResult {
+  symbol: string;
+  state: HedgeCycleState;
+  events: string[];
+  reports: OrderExecutionReport[];
+  decisions?: StaircaseDecision[];
+  actionTaken: boolean;
+}
+
+function toPositionSide(dir: Direction): PositionSide {
+  return dir === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+}
+
+function toDirection(side: PositionSide): Direction {
+  return side === PositionSide.SHORT ? 'SHORT' : 'LONG';
+}
+
+function calcPositionAmountU(p: Position, fallbackPrice: number): number {
+  const costU = Number(p.cost_usdt);
+  if (Number.isFinite(costU) && costU > 0) return costU;
+  const initU = Number(p.initialAmountUsdt);
+  if (Number.isFinite(initU) && initU > 0) return initU;
+  const marginU = Number(p.margin);
+  if (Number.isFinite(marginU) && marginU > 0) return marginU;
+  const qty = Number(p.amount || 0);
+  const price = Number(p.entryPrice || p.markPrice || fallbackPrice || 0);
+  const derived = qty * price;
+  return Number.isFinite(derived) && derived > 0 ? derived : 0;
+}
+
+function isLegBPosition(p: Position): boolean {
+  return (
+    String(p.entryId || '').startsWith(SEVEN_NODE_LEG_B_PREFIX) ||
+    String(p.triggerReason || '').includes(SEVEN_NODE_LEG_B_TAG)
+  );
+}
+
+function makeOrderReport(
+  symbol: string,
+  action: string,
+  status: OrderExecutionReport['status'],
+  filledQty: number,
+  avgPrice: number,
+  filledAmountU: number,
+  now: number,
+  error?: string
+): OrderExecutionReport {
+  const id = `SN_${symbol}_${action}_${now}`;
+  return {
+    intentId: id,
+    clientOrderId: id.slice(0, 32),
+    status,
+    filledQty,
+    avgPrice,
+    filledAmountU,
+    executedAt: now,
+    error,
+  };
+}
+
+function readKlines1hFromStore(symbol: string): Kline1hSample[] {
+  try {
+    const raw = klineMultiTfStore.getKlinesSync(symbol, '1h', 1);
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    return raw
+      .map((k) => ({
+        open: Number(k.open),
+        high: Number(k.high),
+        low: Number(k.low),
+        close: Number(k.close),
+        openTime: Number(k.time),
+      }))
+      .filter((k) => Number.isFinite(k.high) && Number.isFinite(k.low) && k.low > 0 && k.high >= k.low);
+  } catch {
+    return [];
+  }
+}
+
+export class StaircaseSimBridge {
+  private readonly states = new Map<string, HedgeCycleState>();
+  private readonly lastDegradedLogAt = new Map<string, number>();
+  private readonly liveInFlight = new Set<string>();
+  private readonly liveFailureBackoffUntil = new Map<string, number>();
+  private readonly getKlines1h: (symbol: string) => Kline1hSample[];
+  private readonly persistToStorage: boolean;
+
+  constructor(options?: {
+    getKlines1h?: (symbol: string) => Kline1hSample[];
+    persistToStorage?: boolean;
+  }) {
+    this.getKlines1h = options?.getKlines1h ?? readKlines1hFromStore;
+    this.persistToStorage = options?.persistToStorage ?? true;
+    if (this.persistToStorage) {
+      this.hydrateFromStorage();
+    }
+  }
+
+  private hydrateFromStorage(): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      const raw = window.localStorage.getItem(STAIRCASE_SIM_STATE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, HedgeCycleState>;
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [sym, st] of Object.entries(parsed)) {
+        if (st && typeof st === 'object' && st.symbol) {
+          this.states.set(normalizeSymbol(sym), st);
+        }
+      }
+    } catch {
+      // 忽略损坏缓存
+    }
+  }
+
+  private persistToStorageSafe(): void {
+    if (!this.persistToStorage || typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      const obj: Record<string, HedgeCycleState> = {};
+      for (const [sym, st] of this.states.entries()) {
+        obj[sym] = st;
+      }
+      window.localStorage.setItem(STAIRCASE_SIM_STATE_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // 忽略隐私模式/配额异常
+    }
+  }
+
+  public getSymbolState(symbol: string): HedgeCycleState | null {
+    return this.states.get(normalizeSymbol(symbol)) ?? null;
+  }
+
+  public getAllStates(): Record<string, HedgeCycleState> {
+    const out: Record<string, HedgeCycleState> = {};
+    for (const [sym, st] of this.states.entries()) {
+      out[sym] = st;
+    }
+    return out;
+  }
+
+  public resetSymbol(symbol: string): void {
+    const norm = normalizeSymbol(symbol);
+    this.states.delete(norm);
+    this.lastDegradedLogAt.delete(norm);
+    this.liveInFlight.delete(norm);
+    this.liveFailureBackoffUntil.delete(norm);
+    this.persistToStorageSafe();
+  }
+
+  public resetAll(): void {
+    this.states.clear();
+    this.lastDegradedLogAt.clear();
+    this.liveInFlight.clear();
+    this.liveFailureBackoffUntil.clear();
+    clearStaircaseBrowserCache();
+  }
+
+  /**
+   * 同步 7 节点子账本状态至外层 HedgeCycleState（兼容现有 UI 监控面板展示）
+   */
+  private syncOuterState(
+    base: HedgeCycleState,
+    sn: StaircaseCycleState,
+    now: number,
+    completedRounds: number,
+    baseAmountU: number,
+    stageOverride?: HedgeCycleState['stage']
+  ): HedgeCycleState {
+    const mainTotalU = Math.round((sn.legA.amountU + sn.legB.amountU) * 100) / 100;
+    const mainTotalQty = sn.legA.qty + sn.legB.qty;
+    const legs = [];
+    if (sn.legA.amountU > 0 && sn.legA.qty > 0) {
+      legs.push({
+        legIndex: 1,
+        entryPrice: sn.legA.entryPrice,
+        amountU: sn.legA.amountU,
+        qty: sn.legA.qty,
+        openedAt: now,
+      });
+    }
+    if (sn.legB.amountU > 0 && sn.legB.qty > 0) {
+      legs.push({
+        legIndex: legs.length + 1,
+        entryPrice: sn.legB.avgEntryPrice,
+        amountU: sn.legB.amountU,
+        qty: sn.legB.qty,
+        openedAt: now,
+      });
+    }
+
+    const weightedMainAvg =
+      mainTotalQty > 0
+        ? (sn.legA.qty * sn.legA.entryPrice + sn.legB.qty * sn.legB.avgEntryPrice) / mainTotalQty
+        : sn.legA.entryPrice;
+
+    const maxRounds = Math.max(1, base.maxRounds || 2);
+    const resolvedStage: HedgeCycleState['stage'] =
+      stageOverride ??
+      (completedRounds >= maxRounds && mainTotalQty <= 0 && sn.hedge.qty <= 0
+        ? 'ALL_DONE'
+        : 'RUNNING');
+
+    return {
+      ...base,
+      enabled: true,
+      slotTotalAmountU: baseAmountU,
+      fourStepAmountsU: calcFourStepAmountFromTotal(baseAmountU),
+      currentDirection: sn.side,
+      currentRound:
+        resolvedStage === 'ALL_DONE'
+          ? maxRounds
+          : Math.min(maxRounds, Math.max(1, completedRounds + 1)),
+      completedRounds,
+      stage: resolvedStage,
+      mainPosition:
+        mainTotalQty > 0 || sn.legA.entryPrice > 0
+          ? {
+              direction: sn.side,
+              sideTag: 'MAIN',
+              legs,
+              avgEntryPrice: weightedMainAvg,
+              totalAmountU: mainTotalU,
+              totalQty: mainTotalQty,
+              peakProfitPct: 0,
+              peakPrice: sn.legA.entryPrice,
+              adoptedFromExisting: true,
+              initialQty: sn.legA.qty,
+              positionTag: sn.legA.tag,
+            }
+          : null,
+      hedgePosition:
+        sn.hedge.amountU > 0 && sn.hedge.qty > 0
+          ? {
+              direction: getOppositeSide(sn.side),
+              sideTag: 'HEDGE',
+              legs: [
+                {
+                  legIndex: 1,
+                  entryPrice: sn.hedge.avgEntryPrice,
+                  amountU: sn.hedge.amountU,
+                  qty: sn.hedge.qty,
+                  openedAt: now,
+                },
+              ],
+              avgEntryPrice: sn.hedge.avgEntryPrice,
+              totalAmountU: sn.hedge.amountU,
+              totalQty: sn.hedge.qty,
+              peakProfitPct:
+                sn.hedge.amountU > 0 ? (sn.hedge.peakProfitU / sn.hedge.amountU) * 100 : 0,
+              peakPrice: sn.hedge.avgEntryPrice,
+            }
+          : null,
+      sevenNodeState: sn,
+      pendingIntents: [],
+      lastReconciledAt: now,
+      updatedAt: now,
+    };
+  }
+
+  /**
+   * 对单个模拟币种执行一次「7 节点独立原 A / 原 B 子账本」推进与模拟下单
+   */
+  public stepSymbol(params: {
+    symbol: string;
+    sameSymbolPositions: Position[];
+    markPrice: number;
+    maxRounds?: number;
+    slotTotalAmountU?: number;
+    sevenNodeConfig?: Partial<StaircaseConfig>;
+    amplitudeRange?: AmplitudeRangeConfig;
+    fourTierVolatilityConfig?: Partial<FourTierVolatilityConfig>;
+    enabled: boolean;
+    now?: number;
+    actions: StaircaseSimExecutionActions;
+  }): StaircaseSimTickResult | null {
+    const normSym = normalizeSymbol(params.symbol);
+    const now = params.now ?? Date.now();
+    const markPrice = Number(params.markPrice || 0);
+
+    if (!params.enabled) {
+      if (this.states.size > 0) {
+        this.resetAll();
+      }
+      return null;
+    }
+
+    if (!(markPrice > 0) || !Number.isFinite(markPrice)) {
+      return null;
+    }
+
+    const activePos = params.sameSymbolPositions.filter(
+      (p) => p && Number(p.amount) > 0 && !p.isBeingClosed && !p.isClosing
+    );
+    const existingState = this.states.get(normSym) ?? null;
+
+    if (activePos.length === 0) {
+      return null;
+    }
+
+    // 达到最大换仓轮次后停止继续触发自动化动作
+    if (existingState?.stage === 'ALL_DONE') {
+      return {
+        symbol: normSym,
+        state: existingState,
+        events: ['ALL_DONE'],
+        reports: [],
+        actionTaken: false,
+      };
+    }
+
+    // 严格区分 legA / 独立子账本 legB / 反向对冲 hedgePos
+    let legAPos =
+      activePos.find((p) => !p.mainPositionId && !isLegBPosition(p)) ?? null;
+    let legBPos =
+      activePos.find((p) => !p.mainPositionId && isLegBPosition(p)) ?? null;
+    const refSide: PositionSide | null = legAPos
+      ? legAPos.side
+      : legBPos
+        ? legBPos.side
+        : existingState?.sevenNodeState
+          ? toPositionSide(existingState.sevenNodeState.side)
+          : activePos[0].side;
+    let hedgePos =
+      activePos.find((p) => Boolean(p.mainPositionId) || (refSide && p.side !== refSide)) ?? null;
+
+    // 仅存在单一反向持仓时安全兜底（避免空指针）
+    if (!legAPos && !legBPos && !existingState?.sevenNodeState && hedgePos) {
+      legAPos = hedgePos;
+      hedgePos = null;
+    }
+
+    // 读取 1h K 线并保留显式降级状态
+    let klines1h: Kline1hSample[] = [];
+    let klines1hError: string | null = null;
+    try {
+      klines1h = this.getKlines1h(normSym);
+    } catch (err: unknown) {
+      klines1hError = err instanceof Error ? err.message : String(err);
+    }
+    const ampEval = evaluate1hAmplitude(klines1h, 12, klines1hError, params.amplitudeRange);
+    if (ampEval.degraded) {
+      const prevLogAt = this.lastDegradedLogAt.get(normSym) ?? 0;
+      if (now - prevLogAt >= 60_000) {
+        this.lastDegradedLogAt.set(normSym, now);
+        params.actions.onLog?.('WARNING', `[阶梯防爆] ${normSym} ${ampEval.notice}`);
+      }
+    }
+
+    const baseAmountU = Math.max(
+      0,
+      Number(params.sevenNodeConfig?.baseAmountU) > 0
+        ? Number(params.sevenNodeConfig!.baseAmountU)
+        : existingState?.slotTotalAmountU && existingState.slotTotalAmountU > 0
+          ? existingState.slotTotalAmountU
+          : Number(params.slotTotalAmountU) > 0
+            ? Number(params.slotTotalAmountU)
+            : legAPos
+              ? calcPositionAmountU(legAPos, markPrice)
+              : legBPos
+                ? calcPositionAmountU(legBPos, markPrice)
+                : 100
+    );
+
+    // 12 根 1H K 线平均振幅（(high-low)/open）4 档动态参数匹配
+    const klinesWithOpen = klines1h.filter(
+      (k): k is { open: number; high: number; low: number } =>
+        Boolean(k && Number.isFinite(k.open) && (k.open as number) > 0 && Number.isFinite(k.high) && Number.isFinite(k.low) && k.high >= k.low)
+    );
+    const hasExplicitFourTier = params.fourTierVolatilityConfig !== undefined;
+    const fourTierCfg = hasExplicitFourTier
+      ? normalizeFourTierVolatilityConfig(params.fourTierVolatilityConfig)
+      : null;
+    const shouldApplyFourTier = Boolean(
+      (fourTierCfg && fourTierCfg.enabled) ||
+        (!hasExplicitFourTier && klinesWithOpen.length > 0)
+    );
+    let fourTierAvgAmplitude: number | undefined;
+    let resolvedTier: ResolvedTierThresholds | undefined;
+    let tierOverrides: Partial<StaircaseConfig> = {};
+
+    if (shouldApplyFourTier) {
+      const activeFourTierCfg = fourTierCfg ?? normalizeFourTierVolatilityConfig(null);
+      fourTierAvgAmplitude = calcAvg1HKlineAmplitude(klinesWithOpen, 12);
+      resolvedTier = resolveVolatilityTier(fourTierAvgAmplitude, activeFourTierCfg);
+      const mapped = buildSevenNodeParamsFromTier(resolvedTier);
+      tierOverrides = {
+        activeTierId: mapped.activeTierId,
+        activeTierLabel: mapped.activeTierLabel,
+        cutRatio: mapped.cutRatio,
+        hedgeOpenRatio: mapped.hedgeOpenRatio,
+        legBAddRatio: mapped.legBAddRatio,
+        longNodeThresholds: mapped.longNodeThresholds,
+        shortNodeThresholds: mapped.shortNodeThresholds,
+      };
+    }
+
+    const cfg: StaircaseConfig = {
+      ...DEFAULT_STAIRCASE_CONFIG,
+      ...(existingState?.sevenNodeConfig ?? {}),
+      ...tierOverrides,
+      ...(params.sevenNodeConfig ?? {}),
+      baseAmountU,
+    };
+
+    const maxRounds = Math.max(1, Math.floor(Number(params.maxRounds ?? 2) || 2));
+    let outerState: HedgeCycleState =
+      existingState ??
+      createPendingDirectionState({
+        symbol: normSym,
+        slotTotalAmountU: baseAmountU,
+        maxRounds,
+        enabled: true,
+        avg1hAmplitudePct:
+          fourTierAvgAmplitude !== undefined
+            ? Math.round(fourTierAvgAmplitude * 10000) / 100
+            : ampEval.avg1hAmplitudePct,
+        amplitudeStatus: ampEval.status,
+        amplitudeNotice: ampEval.notice,
+        now,
+      });
+
+    outerState = {
+      ...outerState,
+      avg1hAmplitudePct:
+        fourTierAvgAmplitude !== undefined && klinesWithOpen.length > 0
+          ? Math.round(fourTierAvgAmplitude * 10000) / 100
+          : ampEval.avg1hAmplitudePct,
+      activeStep: ampEval.activeStep,
+      amplitudeStatus: ampEval.status,
+      amplitudeDegraded: ampEval.degraded,
+      amplitudeNotice: ampEval.notice,
+      sevenNodeConfig: cfg,
+      fourTierAvgAmplitude,
+      resolvedVolatilityTier: resolvedTier,
+      maxRounds,
+    };
+
+    const events: string[] = [];
+    if (ampEval.degraded) {
+      events.push(`AMPLITUDE_DEGRADED:${ampEval.status}`);
+    }
+
+    // 首次接管：从现有 legA 初始化 7 节点子账本（不发重复开仓）
+    let snState: StaircaseCycleState | null = outerState.sevenNodeState ?? null;
+    if (!snState) {
+      const seedPos = legAPos ?? legBPos;
+      if (!seedPos) return null;
+      const seedDir = toDirection(seedPos.side);
+      const seedAmt = calcPositionAmountU(seedPos, markPrice);
+      const seedEntry = Number(seedPos.entryPrice || markPrice);
+      const seedQty = Number(seedPos.amount || (seedEntry > 0 ? seedAmt / seedEntry : 0));
+      snState = createInitialSevenNodeState({
+        side: seedDir,
+        baseAmountU,
+        entryPrice: seedEntry,
+        qty: seedQty,
+      });
+      events.push(`ADOPTED_SEVEN_NODE_A:${seedDir}`);
+    } else {
+      // 以当前真实持仓数量/均价校对（保留账本内 realizedCutLossU/debtAmountU/peakProfitU/currentNode）
+      if (legAPos && legAPos.amount > 0 && legAPos.entryPrice > 0) {
+        snState = {
+          ...snState,
+          legA: {
+            ...snState.legA,
+            qty: Number(legAPos.amount),
+            amountU: Math.round(calcPositionAmountU(legAPos, markPrice) * 100) / 100,
+            entryPrice: Number(legAPos.entryPrice),
+          },
+        };
+      }
+      if (legBPos && legBPos.amount > 0 && legBPos.entryPrice > 0) {
+        snState = {
+          ...snState,
+          legB: {
+            ...snState.legB,
+            qty: Number(legBPos.amount),
+            amountU: Math.round(calcPositionAmountU(legBPos, markPrice) * 100) / 100,
+            avgEntryPrice: Number(legBPos.entryPrice),
+          },
+        };
+      }
+      if (hedgePos && hedgePos.amount > 0 && hedgePos.entryPrice > 0) {
+        snState = {
+          ...snState,
+          hedge: {
+            ...snState.hedge,
+            qty: Number(hedgePos.amount),
+            amountU: Math.round(calcPositionAmountU(hedgePos, markPrice) * 100) / 100,
+            avgEntryPrice: Number(hedgePos.entryPrice),
+          },
+        };
+      }
+    }
+
+    const tick = runStaircaseTick(snState, markPrice, cfg);
+    const reports: OrderExecutionReport[] = [];
+    let actionTaken = false;
+    let completedRounds = outerState.completedRounds;
+    let finalSn = snState;
+
+    for (const d of tick.decisions) {
+      if (d.action === 'HOLD') {
+        events.push('HOLD');
+        finalSn = d.nextState;
+        break;
+      }
+
+      const nodeTag = d.nodeTriggered ? `节点${d.nodeTriggered}` : `节点${d.nextState.currentNode}`;
+      const mainSide = toPositionSide(d.nextState.side);
+      const hedgeSide = toPositionSide(getOppositeSide(d.nextState.side));
+
+      if (d.action === 'CUT_A_AND_OPEN_HEDGE') {
+        const lastLegASnapshot = legAPos ? { ...legAPos } : null;
+        let cutOk = true;
+        if (d.orders.cutLegAU && d.orders.cutLegAU > 0) {
+          if (!legAPos) {
+            reports.push(makeOrderReport(normSym, 'CUT_A', 'REJECTED', 0, markPrice, 0, now, '未找到原A仓位'));
+            cutOk = false;
+          } else if (params.actions.cutMainA) {
+            const res = params.actions.cutMainA(
+              legAPos,
+              d.orders.cutLegAU,
+              markPrice,
+              `阶梯防爆7节点${nodeTag}砍仓原A(对冲): ${d.reason}`
+            );
+            if (res && res.filledQty > 0) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CUT_A', 'FILLED', res.filledQty, res.avgPrice, res.filledAmountU, now));
+            } else {
+              cutOk = false;
+              reports.push(makeOrderReport(normSym, 'CUT_A', 'FAILED', 0, markPrice, 0, now, 'cutMainA 未完成减仓'));
+            }
+          } else if (params.actions.trimMain && d.orders.cutLegAQty) {
+            const res = params.actions.trimMain(
+              legAPos,
+              d.orders.cutLegAQty,
+              markPrice,
+              `阶梯防爆7节点${nodeTag}砍仓原A(对冲): ${d.reason}`
+            );
+            if (res && res.filledQty > 0) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CUT_A', 'FILLED', res.filledQty, res.avgPrice, res.filledAmountU, now));
+            } else {
+              cutOk = false;
+            }
+          } else {
+            cutOk = false;
+            reports.push(makeOrderReport(normSym, 'CUT_A', 'REJECTED', 0, markPrice, 0, now, '未提供 cutMainA/trimMain'));
+          }
+        }
+
+        // 刷新最新持仓引用，防止节点 7 砍掉 A 后仍把已删除对象当锚点
+        if (cutOk && params.actions.getLivePositions) {
+          const fresh = params.actions.getLivePositions().filter(
+            (p) => p && normalizeSymbol(p.symbol) === normSym && Number(p.amount) > 0 && !p.isBeingClosed && !p.isClosing
+          );
+          legAPos = fresh.find((p) => !p.mainPositionId && !isLegBPosition(p)) ?? null;
+          legBPos = fresh.find((p) => !p.mainPositionId && isLegBPosition(p)) ?? legBPos;
+          hedgePos = fresh.find((p) => Boolean(p.mainPositionId) || (refSide && p.side !== refSide)) ?? hedgePos;
+        }
+
+        let hedgeOk = true;
+        if (cutOk && d.orders.openHedgeU && d.orders.openHedgeU > 0) {
+          const anchorPos = legAPos ?? legBPos ?? lastLegASnapshot;
+          if (!anchorPos) {
+            hedgeOk = false;
+            reports.push(makeOrderReport(normSym, 'OPEN_HEDGE', 'REJECTED', 0, markPrice, 0, now, '未找到对冲锚点主仓'));
+          } else {
+            const ok = params.actions.openHedge(
+              anchorPos,
+              hedgeSide,
+              d.orders.openHedgeU,
+              markPrice,
+              `阶梯防爆7节点${nodeTag}对冲: ${d.reason}`
+            );
+            if (ok) {
+              actionTaken = true;
+              const qty = markPrice > 0 ? d.orders.openHedgeU / markPrice : 0;
+              reports.push(makeOrderReport(normSym, 'OPEN_HEDGE', 'FILLED', qty, markPrice, d.orders.openHedgeU, now));
+              const latestPool = params.actions.getLivePositions
+                ? params.actions.getLivePositions().filter((p) => normalizeSymbol(p.symbol) === normSym)
+                : params.sameSymbolPositions;
+              hedgePos =
+                latestPool.find((p) => p.side === hedgeSide && p.amount > 0 && !p.isBeingClosed) ??
+                hedgePos;
+            } else {
+              hedgeOk = false;
+              reports.push(makeOrderReport(normSym, 'OPEN_HEDGE', 'FAILED', 0, markPrice, 0, now, 'openHedge 失败'));
+            }
+          }
+        }
+
+        if (cutOk && hedgeOk) {
+          finalSn = d.nextState;
+          events.push(`NODE_${d.nodeTriggered}:CUT_A_AND_OPEN_HEDGE`);
+          params.actions.onLog?.('INFO', `[阶梯防爆7节点] ${normSym} ${d.reason}`);
+        } else {
+          break;
+        }
+      } else if (d.action === 'OPEN_B_SUBLEDGER' || d.action === 'ADD_TO_B_SUBLEDGER') {
+        const addU = d.orders.addLegBU ?? 0;
+        if (addU > 0 && params.actions.openOrAddSubLedgerB) {
+          const res = params.actions.openOrAddSubLedgerB(
+            normSym,
+            mainSide,
+            addU,
+            markPrice,
+            `阶梯防爆7节点${nodeTag}[${SEVEN_NODE_LEG_B_TAG}]: ${d.reason}`
+          );
+          if (res && res.filledQty > 0) {
+            actionTaken = true;
+            reports.push(makeOrderReport(normSym, d.action, 'FILLED', res.filledQty, res.avgPrice, res.filledAmountU, now));
+            finalSn = d.nextState;
+            events.push(`NODE_${d.nodeTriggered}:${d.action}`);
+            params.actions.onLog?.('INFO', `[阶梯防爆7节点] ${normSym} ${d.reason}`);
+          } else {
+            reports.push(makeOrderReport(normSym, d.action, 'FAILED', 0, markPrice, 0, now, 'openOrAddSubLedgerB 失败'));
+            break;
+          }
+        } else {
+          reports.push(makeOrderReport(normSym, d.action, 'REJECTED', 0, markPrice, 0, now, '未提供 openOrAddSubLedgerB'));
+          break;
+        }
+      } else if (
+        d.action === 'UNWIND_HEDGE_AND_RESTORE_NORMAL' ||
+        d.action === 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE'
+      ) {
+        let closeOk = true;
+        if (d.orders.closeHedgeU && d.orders.closeHedgeU > 0 && hedgePos) {
+          closeOk = params.actions.closeHedge(
+            hedgePos,
+            `阶梯防爆7节点${nodeTag}解套平对冲: ${d.reason}`
+          );
+          if (closeOk) {
+            actionTaken = true;
+            reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FILLED', Number(hedgePos.amount || 0), markPrice, calcPositionAmountU(hedgePos, markPrice), now));
+            hedgePos = null;
+          } else {
+            reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FAILED', 0, markPrice, 0, now, 'closeHedge 失败'));
+          }
+        }
+        if (closeOk && params.actions.mergeBIntoMainA) {
+          const ok = params.actions.mergeBIntoMainA(
+            normSym,
+            mainSide,
+            legAPos,
+            legBPos,
+            d.orders.restoreLegAU ?? null,
+            Boolean(d.orders.promoteBToA),
+            markPrice,
+            `阶梯防爆7节点${nodeTag}还原普通仓位(对冲): ${d.reason}`
+          );
+          if (!ok) {
+            reports.push(makeOrderReport(normSym, 'RESTORE_A', 'FAILED', 0, markPrice, 0, now, 'mergeBIntoMainA 失败'));
+            break;
+          }
+          actionTaken = true;
+        }
+        if (closeOk) {
+          finalSn = d.nextState;
+          events.push(`NODE_${d.nodeTriggered}:${d.action}`);
+          params.actions.onLog?.('SUCCESS', `[阶梯防爆7节点] ${normSym} ${d.reason}`);
+        } else {
+          break;
+        }
+      } else if (d.action === 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT') {
+        const nextCompleted = completedRounds + 1;
+        const shouldReopen = nextCompleted < maxRounds;
+        const reopenAmtU = shouldReopen ? (d.orders.reopenLegAU ?? baseAmountU) : 0;
+
+        if (params.actions.fullClearAndReopenA) {
+          const ok = params.actions.fullClearAndReopenA(
+            normSym,
+            mainSide,
+            reopenAmtU,
+            markPrice,
+            shouldReopen
+              ? `阶梯防爆7节点全平重建(对冲): ${d.reason}`
+              : `阶梯防爆7节点全平收尾(已达最大轮次${maxRounds}): ${d.reason}`
+          );
+          if (ok) {
+            actionTaken = true;
+            completedRounds = nextCompleted;
+            if (shouldReopen) {
+              finalSn = d.nextState;
+              reports.push(makeOrderReport(normSym, 'FULL_CLEAR_REOPEN_A', 'FILLED', markPrice > 0 ? reopenAmtU / markPrice : 0, markPrice, reopenAmtU, now));
+              events.push('NODE_7:FULL_CLEAR_AND_REOPEN_A');
+              params.actions.onLog?.('SUCCESS', `[阶梯防爆7节点] ${normSym} ${d.reason}`);
+            } else {
+              finalSn = {
+                ...d.nextState,
+                currentNode: 0,
+                legA: { amountU: 0, qty: 0, entryPrice: markPrice, realizedCutLossU: 0, unrealizedPnlU: 0, debtAmountU: 0, tag: 'NORMAL' },
+                legB: { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 },
+                hedge: { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 },
+              };
+              reports.push(makeOrderReport(normSym, 'FULL_CLEAR_ALL_DONE', 'FILLED', 0, markPrice, 0, now));
+              events.push('NODE_7:FULL_CLEAR_ALL_DONE');
+              params.actions.onLog?.('SUCCESS', `[阶梯防爆7节点] ${normSym} 已达最大换仓轮次(${maxRounds})，全平收尾不再续开`);
+              break;
+            }
+          } else {
+            reports.push(makeOrderReport(normSym, 'FULL_CLEAR_REOPEN_A', 'FAILED', 0, markPrice, 0, now, 'fullClearAndReopenA 失败'));
+            break;
+          }
+        } else {
+          reports.push(makeOrderReport(normSym, 'FULL_CLEAR_REOPEN_A', 'REJECTED', 0, markPrice, 0, now, '未提供 fullClearAndReopenA'));
+          break;
+        }
+      }
+    }
+
+    const stageOverride: HedgeCycleState['stage'] | undefined =
+      completedRounds >= maxRounds &&
+      finalSn.legA.amountU <= 0 &&
+      finalSn.legB.amountU <= 0 &&
+      finalSn.hedge.amountU <= 0
+        ? 'ALL_DONE'
+        : undefined;
+    const syncedState = this.syncOuterState(outerState, finalSn, now, completedRounds, baseAmountU, stageOverride);
+    this.states.set(normSym, syncedState);
+    this.persistToStorageSafe();
+
+    return {
+      symbol: normSym,
+      state: syncedState,
+      events,
+      reports,
+      decisions: tick.decisions,
+      actionTaken,
+    };
+  }
+
+  /**
+   * 实盘 7 节点异步推进器（与模拟盘共用同一套 4 档阈值、7 节点状态机与最大轮次规则）。
+   * 核心实盘保障：
+   * 1. 单币在途互斥锁 + 失败退避，杜绝重复下单；
+   * 2. 交易所净持仓模式下保留独立原 A / 原 B 子账本，禁止被交易所均价污染合并；
+   * 3. 严格先等交易所成交确认，再推进状态机与落盘。
+   */
+  public async stepLiveSymbol(params: {
+    symbol: string;
+    sameSymbolPositions: Position[];
+    markPrice: number;
+    exchange: 'BINANCE' | 'OKX';
+    leverage: number;
+    maxRounds?: number;
+    slotTotalAmountU?: number;
+    sevenNodeConfig?: Partial<StaircaseConfig>;
+    amplitudeRange?: AmplitudeRangeConfig;
+    fourTierVolatilityConfig?: Partial<FourTierVolatilityConfig>;
+    enabled: boolean;
+    now?: number;
+    executeOrder: (req: StaircaseLiveOrderRequest) => Promise<StaircaseLiveOrderResult>;
+    onLog?: (level: 'INFO' | 'WARNING' | 'SUCCESS', message: string) => void;
+    onStateSynced?: (symbol: string, state: HedgeCycleState) => void;
+  }): Promise<StaircaseSimTickResult | null> {
+    const normSym = normalizeSymbol(params.symbol);
+    const now = params.now ?? Date.now();
+    const markPrice = Number(params.markPrice || 0);
+
+    if (!params.enabled) {
+      return null;
+    }
+    if (!(markPrice > 0) || !Number.isFinite(markPrice)) {
+      return null;
+    }
+    if (this.liveInFlight.has(normSym)) {
+      return null;
+    }
+    const backoffUntil = this.liveFailureBackoffUntil.get(normSym) ?? 0;
+    if (now < backoffUntil) {
+      return null;
+    }
+
+    const activePos = params.sameSymbolPositions.filter(
+      (p) => p && Number(p.amount) > 0 && !p.isBeingClosed && !p.isClosing
+    );
+    const existingState = this.states.get(normSym) ?? null;
+
+    // 交易所两侧都已清空（例如用户手动在 App 全部平仓）：自动清理陈旧状态
+    if (activePos.length === 0) {
+      if (existingState && existingState.stage !== 'ALL_DONE') {
+        this.resetSymbol(normSym);
+      }
+      return null;
+    }
+    if (existingState?.stage === 'ALL_DONE') {
+      return {
+        symbol: normSym,
+        state: existingState,
+        events: ['ALL_DONE'],
+        reports: [],
+        actionTaken: false,
+      };
+    }
+
+    const existingSide = existingState?.sevenNodeState
+      ? toPositionSide(existingState.sevenNodeState.side)
+      : null;
+    const mainPos = existingSide
+      ? activePos.find((p) => p.side === existingSide) ?? null
+      : activePos.find((p) => !p.mainPositionId) ?? activePos[0];
+    const mainSide: PositionSide = existingSide ?? mainPos?.side ?? activePos[0].side;
+    const hedgeSide: PositionSide = mainSide === PositionSide.LONG ? PositionSide.SHORT : PositionSide.LONG;
+    const hedgePos = activePos.find((p) => p.side === hedgeSide) ?? null;
+
+    // 读取 1h K 线与 4 档动态配置
+    let klines1h: Kline1hSample[] = [];
+    let klines1hError: string | null = null;
+    try {
+      klines1h = this.getKlines1h(normSym);
+    } catch (err: unknown) {
+      klines1hError = err instanceof Error ? err.message : String(err);
+    }
+    const ampEval = evaluate1hAmplitude(klines1h, 12, klines1hError, params.amplitudeRange);
+    if (ampEval.degraded) {
+      const prevLogAt = this.lastDegradedLogAt.get(normSym) ?? 0;
+      if (now - prevLogAt >= 60_000) {
+        this.lastDegradedLogAt.set(normSym, now);
+        params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${ampEval.notice}`);
+      }
+    }
+
+    const baseAmountU = Math.max(
+      0,
+      Number(params.sevenNodeConfig?.baseAmountU) > 0
+        ? Number(params.sevenNodeConfig!.baseAmountU)
+        : existingState?.slotTotalAmountU && existingState.slotTotalAmountU > 0
+          ? existingState.slotTotalAmountU
+          : Number(params.slotTotalAmountU) > 0
+            ? Number(params.slotTotalAmountU)
+            : mainPos
+              ? calcPositionAmountU(mainPos, markPrice)
+              : 100
+    );
+
+    const klinesWithOpen = klines1h.filter(
+      (k): k is { open: number; high: number; low: number } =>
+        Boolean(k && Number.isFinite(k.open) && (k.open as number) > 0 && Number.isFinite(k.high) && Number.isFinite(k.low) && k.high >= k.low)
+    );
+    const hasExplicitFourTier = params.fourTierVolatilityConfig !== undefined;
+    const fourTierCfg = hasExplicitFourTier
+      ? normalizeFourTierVolatilityConfig(params.fourTierVolatilityConfig)
+      : null;
+    const shouldApplyFourTier = Boolean(
+      (fourTierCfg && fourTierCfg.enabled) ||
+        (!hasExplicitFourTier && klinesWithOpen.length > 0)
+    );
+    let fourTierAvgAmplitude: number | undefined;
+    let resolvedTier: ResolvedTierThresholds | undefined;
+    let tierOverrides: Partial<StaircaseConfig> = {};
+    if (shouldApplyFourTier) {
+      const activeFourTierCfg = fourTierCfg ?? normalizeFourTierVolatilityConfig(null);
+      fourTierAvgAmplitude = calcAvg1HKlineAmplitude(klinesWithOpen, 12);
+      resolvedTier = resolveVolatilityTier(fourTierAvgAmplitude, activeFourTierCfg);
+      const mapped = buildSevenNodeParamsFromTier(resolvedTier);
+      tierOverrides = {
+        activeTierId: mapped.activeTierId,
+        activeTierLabel: mapped.activeTierLabel,
+        cutRatio: mapped.cutRatio,
+        hedgeOpenRatio: mapped.hedgeOpenRatio,
+        legBAddRatio: mapped.legBAddRatio,
+        longNodeThresholds: mapped.longNodeThresholds,
+        shortNodeThresholds: mapped.shortNodeThresholds,
+      };
+    }
+
+    const cfg: StaircaseConfig = {
+      ...DEFAULT_STAIRCASE_CONFIG,
+      ...(existingState?.sevenNodeConfig ?? {}),
+      ...tierOverrides,
+      ...(params.sevenNodeConfig ?? {}),
+      baseAmountU,
+    };
+
+    const maxRounds = Math.max(1, Math.floor(Number(params.maxRounds ?? 2) || 2));
+    let outerState: HedgeCycleState =
+      existingState ??
+      createPendingDirectionState({
+        symbol: normSym,
+        slotTotalAmountU: baseAmountU,
+        maxRounds,
+        enabled: true,
+        avg1hAmplitudePct:
+          fourTierAvgAmplitude !== undefined
+            ? Math.round(fourTierAvgAmplitude * 10000) / 100
+            : ampEval.avg1hAmplitudePct,
+        amplitudeStatus: ampEval.status,
+        amplitudeNotice: ampEval.notice,
+        now,
+      });
+
+    outerState = {
+      ...outerState,
+      avg1hAmplitudePct:
+        fourTierAvgAmplitude !== undefined && klinesWithOpen.length > 0
+          ? Math.round(fourTierAvgAmplitude * 10000) / 100
+          : ampEval.avg1hAmplitudePct,
+      activeStep: ampEval.activeStep,
+      amplitudeStatus: ampEval.status,
+      amplitudeDegraded: ampEval.degraded,
+      amplitudeNotice: ampEval.notice,
+      sevenNodeConfig: cfg,
+      fourTierAvgAmplitude,
+      resolvedVolatilityTier: resolvedTier,
+      maxRounds,
+    };
+
+    const events: string[] = [];
+    if (ampEval.degraded) {
+      events.push(`AMPLITUDE_DEGRADED:${ampEval.status}`);
+    }
+
+    // 实盘子账本初始化与保护：仅在节点 0（尚未产生 B 或对冲）时与交易所持仓同步；
+    // 进入节点 1+ 后绝不用交易所净持仓覆盖 legA/legB！
+    let snState: StaircaseCycleState | null = outerState.sevenNodeState ?? null;
+    if (!snState) {
+      const seedPos = mainPos ?? activePos[0];
+      const seedDir = toDirection(seedPos.side);
+      const seedEntry = Number(seedPos.entryPrice || markPrice);
+      const seedAmt = calcPositionAmountU(seedPos, markPrice);
+      const seedQty = Number(seedPos.amount || (seedEntry > 0 ? seedAmt / seedEntry : 0));
+      snState = createInitialSevenNodeState({
+        side: seedDir,
+        baseAmountU,
+        entryPrice: seedEntry,
+        qty: seedQty,
+      });
+      events.push(`LIVE_ADOPTED_SEVEN_NODE_A:${seedDir}`);
+    } else if (
+      snState.currentNode === 0 &&
+      snState.legB.amountU <= 0 &&
+      snState.hedge.amountU <= 0 &&
+      mainPos &&
+      mainPos.amount > 0 &&
+      mainPos.entryPrice > 0
+    ) {
+      snState = {
+        ...snState,
+        legA: {
+          ...snState.legA,
+          qty: Number(mainPos.amount),
+          amountU: Math.round(calcPositionAmountU(mainPos, markPrice) * 100) / 100,
+          entryPrice: Number(mainPos.entryPrice),
+        },
+        originalAEntryPrice: Number(mainPos.entryPrice),
+      };
+    }
+
+    const tick = runStaircaseTick(snState, markPrice, cfg);
+    const firstDecision = tick.decisions[0];
+    if (!firstDecision || firstDecision.action === 'HOLD') {
+      const nextSn = firstDecision ? firstDecision.nextState : snState;
+      const synced = this.syncOuterState(outerState, nextSn, now, outerState.completedRounds, baseAmountU);
+      this.states.set(normSym, synced);
+      this.persistToStorageSafe();
+      return {
+        symbol: normSym,
+        state: synced,
+        events: [...events, 'HOLD'],
+        reports: [],
+        decisions: tick.decisions,
+        actionTaken: false,
+      };
+    }
+
+    // 进入实盘下单阶段：加单币在途锁
+    this.liveInFlight.add(normSym);
+    const reports: OrderExecutionReport[] = [];
+    let actionTaken = false;
+    let completedRounds = outerState.completedRounds;
+    let finalSn = snState;
+    let failed = false;
+
+    try {
+      for (const d of tick.decisions) {
+        if (d.action === 'HOLD') {
+          events.push('HOLD');
+          finalSn = d.nextState;
+          break;
+        }
+
+        const nodeTag = d.nodeTriggered ? `节点${d.nodeTriggered}` : `节点${d.nextState.currentNode}`;
+        const dMainSide = toPositionSide(d.nextState.side);
+        const dHedgeSide = toPositionSide(getOppositeSide(d.nextState.side));
+        const lev = Math.max(1, Math.floor(params.leverage || 20));
+
+        if (d.action === 'CUT_A_AND_OPEN_HEDGE') {
+          let cutOk = true;
+          const cutQty = d.orders.cutLegAQty ?? (d.orders.cutLegAU && markPrice > 0 ? d.orders.cutLegAU / markPrice : 0);
+          if (cutQty > 0) {
+            const cutRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dMainSide,
+              action: 'CLOSE',
+              quantity: cutQty,
+              leverage: lev,
+              purpose: 'CUT_A',
+              reason: `阶梯防爆7节点实盘${nodeTag}砍仓原A: ${d.reason}`,
+            });
+            if (cutRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CUT_A', 'FILLED', cutRes.filledQty, cutRes.avgPrice, cutRes.filledAmountU, now));
+            } else {
+              cutOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'CUT_A', 'FAILED', 0, markPrice, 0, now, cutRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${nodeTag} 砍仓原A失败: ${cutRes.error || '未知原因'}`);
+            }
+          }
+
+          let hedgeOk = true;
+          if (cutOk && d.orders.openHedgeU && d.orders.openHedgeU > 0) {
+            const hRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dHedgeSide,
+              action: 'OPEN',
+              amountUsdt: d.orders.openHedgeU,
+              leverage: lev,
+              purpose: 'OPEN_HEDGE',
+              reason: `阶梯防爆7节点实盘${nodeTag}开/加对冲: ${d.reason}`,
+            });
+            if (hRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'OPEN_HEDGE', 'FILLED', hRes.filledQty, hRes.avgPrice, hRes.filledAmountU, now));
+            } else {
+              hedgeOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'OPEN_HEDGE', 'FAILED', 0, markPrice, 0, now, hRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${nodeTag} 开/加对冲失败: ${hRes.error || '未知原因'}`);
+            }
+          }
+
+          if (cutOk && hedgeOk) {
+            finalSn = d.nextState;
+            events.push(`LIVE_NODE_${d.nodeTriggered}:CUT_A_AND_OPEN_HEDGE`);
+            params.onLog?.('INFO', `[阶梯防爆实盘] ${normSym} ${d.reason}`);
+          } else {
+            break;
+          }
+        } else if (d.action === 'OPEN_B_SUBLEDGER' || d.action === 'ADD_TO_B_SUBLEDGER') {
+          const addU = d.orders.addLegBU ?? 0;
+          if (addU > 0) {
+            const bRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dMainSide,
+              action: 'OPEN',
+              amountUsdt: addU,
+              leverage: lev,
+              purpose: d.action === 'OPEN_B_SUBLEDGER' ? 'OPEN_B' : 'ADD_B',
+              reason: `阶梯防爆7节点实盘${nodeTag}[${SEVEN_NODE_LEG_B_TAG}]: ${d.reason}`,
+            });
+            if (bRes.success) {
+              actionTaken = true;
+              finalSn = d.nextState;
+              reports.push(makeOrderReport(normSym, d.action, 'FILLED', bRes.filledQty, bRes.avgPrice, bRes.filledAmountU, now));
+              events.push(`LIVE_NODE_${d.nodeTriggered}:${d.action}`);
+              params.onLog?.('INFO', `[阶梯防爆实盘] ${normSym} ${d.reason}`);
+            } else {
+              failed = true;
+              reports.push(makeOrderReport(normSym, d.action, 'FAILED', 0, markPrice, 0, now, bRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${nodeTag} 原B下单失败: ${bRes.error || '未知原因'}`);
+              break;
+            }
+          }
+        } else if (
+          d.action === 'UNWIND_HEDGE_AND_RESTORE_NORMAL' ||
+          d.action === 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE'
+        ) {
+          let closeOk = true;
+          if (d.orders.closeHedgeU && d.orders.closeHedgeU > 0 && hedgePos) {
+            const cRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dHedgeSide,
+              action: 'CLOSE',
+              leverage: lev,
+              purpose: 'CLOSE_HEDGE',
+              reason: `阶梯防爆7节点实盘${nodeTag}平对冲解套: ${d.reason}`,
+            });
+            if (cRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FILLED', cRes.filledQty, cRes.avgPrice, cRes.filledAmountU, now));
+            } else {
+              closeOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FAILED', 0, markPrice, 0, now, cRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${nodeTag} 平对冲失败: ${cRes.error || '未知原因'}`);
+            }
+          }
+
+          if (closeOk && d.orders.restoreLegAU && d.orders.restoreLegAU > 0) {
+            const rRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dMainSide,
+              action: 'OPEN',
+              amountUsdt: d.orders.restoreLegAU,
+              leverage: lev,
+              purpose: 'RESTORE_A',
+              reason: `阶梯防爆7节点实盘${nodeTag}补足原A恢复普通仓位: ${d.reason}`,
+            });
+            if (rRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'RESTORE_A', 'FILLED', rRes.filledQty, rRes.avgPrice, rRes.filledAmountU, now));
+            } else {
+              closeOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'RESTORE_A', 'FAILED', 0, markPrice, 0, now, rRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} ${nodeTag} 补足原A失败: ${rRes.error || '未知原因'}`);
+            }
+          }
+
+          if (closeOk) {
+            finalSn = d.nextState;
+            events.push(`LIVE_NODE_${d.nodeTriggered}:${d.action}`);
+            params.onLog?.('SUCCESS', `[阶梯防爆实盘] ${normSym} ${d.reason}`);
+          } else {
+            break;
+          }
+        } else if (d.action === 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT') {
+          let clearOk = true;
+          if (mainPos && mainPos.amount > 0) {
+            const cmRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dMainSide,
+              action: 'CLOSE',
+              leverage: lev,
+              purpose: 'CLOSE_MAIN',
+              reason: `阶梯防爆7节点实盘全平主仓: ${d.reason}`,
+            });
+            if (cmRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_MAIN', 'FILLED', cmRes.filledQty, cmRes.avgPrice, cmRes.filledAmountU, now));
+            } else {
+              clearOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_MAIN', 'FAILED', 0, markPrice, 0, now, cmRes.error));
+            }
+          }
+          if (clearOk && hedgePos && hedgePos.amount > 0) {
+            const chRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dHedgeSide,
+              action: 'CLOSE',
+              leverage: lev,
+              purpose: 'CLOSE_HEDGE',
+              reason: `阶梯防爆7节点实盘全平对冲: ${d.reason}`,
+            });
+            if (chRes.success) {
+              actionTaken = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FILLED', chRes.filledQty, chRes.avgPrice, chRes.filledAmountU, now));
+            } else {
+              clearOk = false;
+              failed = true;
+              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FAILED', 0, markPrice, 0, now, chRes.error));
+            }
+          }
+
+          if (!clearOk) {
+            break;
+          }
+
+          const nextCompleted = completedRounds + 1;
+          const shouldReopen = nextCompleted < maxRounds;
+          if (shouldReopen) {
+            const reopenAmtU = d.orders.reopenLegAU ?? baseAmountU;
+            const roRes = await params.executeOrder({
+              symbol: normSym,
+              exchange: params.exchange,
+              side: dMainSide,
+              action: 'OPEN',
+              amountUsdt: reopenAmtU,
+              leverage: lev,
+              purpose: 'REOPEN_A',
+              reason: `阶梯防爆7节点实盘全平重建原A: ${d.reason}`,
+            });
+            if (roRes.success) {
+              actionTaken = true;
+              completedRounds = nextCompleted;
+              finalSn = createInitialSevenNodeState({
+                side: d.nextState.side,
+                baseAmountU: reopenAmtU,
+                entryPrice: roRes.avgPrice > 0 ? roRes.avgPrice : markPrice,
+                qty: roRes.filledQty > 0 ? roRes.filledQty : undefined,
+              });
+              reports.push(makeOrderReport(normSym, 'FULL_CLEAR_REOPEN_A', 'FILLED', roRes.filledQty, roRes.avgPrice, roRes.filledAmountU, now));
+              events.push('LIVE_NODE_7:FULL_CLEAR_AND_REOPEN_A');
+              params.onLog?.('SUCCESS', `[阶梯防爆实盘] ${normSym} 全平重建原A成功`);
+            } else {
+              failed = true;
+              completedRounds = nextCompleted;
+              finalSn = {
+                ...d.nextState,
+                currentNode: 0,
+                legA: { amountU: 0, qty: 0, entryPrice: markPrice, realizedCutLossU: 0, unrealizedPnlU: 0, debtAmountU: 0, tag: 'NORMAL' },
+                legB: { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 },
+                hedge: { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 },
+              };
+              reports.push(makeOrderReport(normSym, 'REOPEN_A', 'FAILED', 0, markPrice, 0, now, roRes.error));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} 全平成功但重建原A失败: ${roRes.error || '未知原因'}`);
+              break;
+            }
+          } else {
+            completedRounds = nextCompleted;
+            finalSn = {
+              ...d.nextState,
+              currentNode: 0,
+              legA: { amountU: 0, qty: 0, entryPrice: markPrice, realizedCutLossU: 0, unrealizedPnlU: 0, debtAmountU: 0, tag: 'NORMAL' },
+              legB: { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 },
+              hedge: { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 },
+            };
+            reports.push(makeOrderReport(normSym, 'FULL_CLEAR_ALL_DONE', 'FILLED', 0, markPrice, 0, now));
+            events.push('LIVE_NODE_7:FULL_CLEAR_ALL_DONE');
+            params.onLog?.('SUCCESS', `[阶梯防爆实盘] ${normSym} 已达最大换仓轮次(${maxRounds})，全平收尾不再续开`);
+            break;
+          }
+        }
+      }
+
+      if (failed) {
+        this.liveFailureBackoffUntil.set(normSym, now + 5000);
+      } else {
+        this.liveFailureBackoffUntil.delete(normSym);
+      }
+
+      const stageOverride: HedgeCycleState['stage'] | undefined =
+        completedRounds >= maxRounds &&
+        finalSn.legA.amountU <= 0 &&
+        finalSn.legB.amountU <= 0 &&
+        finalSn.hedge.amountU <= 0
+          ? 'ALL_DONE'
+          : undefined;
+      const syncedState = this.syncOuterState(outerState, finalSn, now, completedRounds, baseAmountU, stageOverride);
+      this.states.set(normSym, syncedState);
+      this.persistToStorageSafe();
+      params.onStateSynced?.(normSym, syncedState);
+
+      return {
+        symbol: normSym,
+        state: syncedState,
+        events,
+        reports,
+        decisions: tick.decisions,
+        actionTaken,
+      };
+    } finally {
+      this.liveInFlight.delete(normSym);
+    }
+  }
+}

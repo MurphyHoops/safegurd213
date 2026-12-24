@@ -45,6 +45,7 @@ import {
 } from '../../src/copySignal/copySignalTypes';
 import { SystemSettings } from '../../types';
 import {
+  clearPositionsDrawerCollapsedState,
   RadarViewTab,
   TraderLivePositionsDrawer,
 } from '../LeadTraderSearchModal';
@@ -1456,11 +1457,14 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                 extra.boundTrader?.traderId ||
                 '';
               const isHiddenApi = extra.connectionMode === 'HIDDEN_API';
-              const resolvedIsPublic =
-                !isHiddenApi &&
-                (extra.boundTrader
-                  ? extra.boundTrader.isPositionPublic
-                  : Boolean(resolvedTraderId));
+              const primaryTargetForVisibility = activeOrDrainingTargets[0];
+              const resolvedIsPublic = Boolean(
+                resolvedTraderId &&
+                  (primaryTargetForVisibility?.isPositionPublic ??
+                    (extra.boundTrader
+                      ? extra.boundTrader.isPositionPublic !== false
+                      : scout.leadInfo?.positionShow !== false))
+              );
 
               const runMode: 'SIMULATION' | 'LIVE' =
                 extra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
@@ -1507,6 +1511,9 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                       lastSuccessAt: slotTask.lastSuccessAt,
                       lastProbeAt: slotTask.lastProbeAt,
                       channelLabel: slotTask.channelStatusLabel,
+                      signalSourceTier: slotTask.signalSourceTier,
+                      positionReadable: slotTask.positionReadable,
+                      positionUnreadableReason: slotTask.positionUnreadableReason,
                       okxProbeTrace: slotTask.lastProbeTrace || scout.okxProbeTrace,
                       balanceSummary:
                         typeof slotTask.subAccountAvailableUsdt === 'number' ||
@@ -1553,7 +1560,6 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                 extra
               );
               const defaultExCap = getDefaultVirtualCapitalByExchange(resolvedExchange);
-              const isPositionsExpanded = Boolean(expandedPositionsMap[scout.id]);
               const isEditingCap = editingCapitalScoutId === scout.id;
 
               const primaryOrPrivateTarget =
@@ -1601,6 +1607,26 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                 slotTask?.exchange === 'BINANCE'
                   ? String(slotTask?.binanceCopyWalletError || '').trim()
                   : '';
+
+              // 有跟单持仓或跟单探测数据时默认展开；无数据时保持简洁折叠；用户手动切换后在当前会话内保留其选择
+              const hasScoutFollowData = Boolean(
+                aggregatedTrackedCount > 0 ||
+                  (syncedSnapshot && syncedSnapshot.positions.length > 0) ||
+                  (Array.isArray(scout.detectedPositions) && scout.detectedPositions.length > 0) ||
+                  copyWalletBal !== null ||
+                  (isHiddenApi &&
+                    Boolean(
+                      syncedSnapshot?.balanceSummary &&
+                        ((syncedSnapshot.balanceSummary.totalBalance || 0) > 0 ||
+                          (syncedSnapshot.balanceSummary.availableMargin || 0) > 0 ||
+                          (syncedSnapshot.balanceSummary.fundingBalance || 0) > 0)
+                    ))
+              );
+              const manualExpandedState = expandedPositionsMap[scout.id];
+              const isPositionsExpanded =
+                typeof manualExpandedState === 'boolean'
+                  ? manualExpandedState
+                  : hasScoutFollowData;
 
               const channelDotClass = isHiddenApi
                 ? hiddenBadge?.tone === 'WS'
@@ -1697,30 +1723,59 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         )}
                       </div>
 
-                      {/* 3. 通道状态灯（免API / 小号WS） */}
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${
-                          isHiddenApi
-                            ? 'bg-amber-500/10 border-amber-500/35 text-amber-300'
-                            : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
-                        }`}
-                        title={
-                          isHiddenApi
-                            ? hiddenBadge?.badgeText || '小号只读 API (WS)'
-                            : '公开持仓免 API 直连'
-                        }
-                      >
-                        <span className={`w-2 h-2 rounded-full ${channelDotClass}`} />
-                        {isHiddenApi ? (
-                          <>
-                            <KeyRound size={11} /> 小号WS
-                          </>
-                        ) : (
-                          <>
-                            <ShieldCheck size={11} /> 免API
-                          </>
-                        )}
-                      </span>
+                      {/* 3. 通道状态灯（一级公域直读 / 二级小号WS / 无法读取） */}
+                      {(() => {
+                        const isTier1PublicDirect = slotTask?.signalSourceTier === 'PUBLIC_LEAD_DIRECT';
+                        const isUnreadableSlot =
+                          slotTask?.positionReadable === false || slotTask?.signalSourceTier === 'UNREADABLE';
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${
+                              isUnreadableSlot
+                                ? 'bg-rose-500/15 border-rose-500/45 text-rose-200'
+                                : isTier1PublicDirect
+                                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                                  : isHiddenApi
+                                    ? 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+                                    : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                            }`}
+                            title={
+                              isUnreadableSlot
+                                ? slotTask?.positionUnreadableReason || '无法读取持仓信息'
+                                : isTier1PublicDirect
+                                  ? isHiddenApi
+                                    ? '一级路由：带单员公域直读（小号仅后台记账与流水同步）'
+                                    : '一级路由：公开持仓免 API 直连'
+                                  : isHiddenApi
+                                    ? hiddenBadge?.badgeText || '二级路由：小号只读 API (WS)'
+                                    : '公开持仓免 API 直连'
+                            }
+                          >
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                isUnreadableSlot ? 'bg-rose-400' : channelDotClass
+                              }`}
+                            />
+                            {isUnreadableSlot ? (
+                              <>
+                                <ShieldAlert size={11} /> 无法读取持仓信息
+                              </>
+                            ) : isTier1PublicDirect ? (
+                              <>
+                                <ShieldCheck size={11} /> {isHiddenApi ? '公域直读·小号记账' : '公域直读'}
+                              </>
+                            ) : isHiddenApi ? (
+                              <>
+                                <KeyRound size={11} /> 小号WS
+                              </>
+                            ) : (
+                              <>
+                                <ShieldCheck size={11} /> 免API
+                              </>
+                            )}
+                          </span>
+                        );
+                      })()}
 
                       {/* 4. 运行状态标签（未启动 / 🧪 模拟中 / 💰 实盘中）+ 源持仓/异常提示 */}
                       {isLiveRunning ? (
@@ -1741,11 +1796,11 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
 
                       {(slotPrivateEval.isPrivate || needsPrivateInviteAction) && (
                         <span
-                          title="侦察兵要跟单私域带单员，必须在手机 App 上进行添加和邀请码验证；本程序针对跟单私域带单员的核心功能是读取开平仓数据信息"
+                          title="本程序不能读取私域带单员任何持仓数据信号；私域带单员需在手机 App 中添加并输入邀请码操作"
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 bg-indigo-500/15 border-indigo-400/45 text-indigo-200"
                         >
                           <KeyRound size={10} />
-                          🔒 私域 · 需App加码
+                          🔒 {slotPrivateEval.isPrivate ? '私域 · 不读持仓' : '隐藏 · 需小号'}
                         </span>
                       )}
 
@@ -1765,6 +1820,28 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                             Boolean(copyWalletErr) &&
                             aggregatedTrackedCount === 0
                         );
+                        const isSlotUnreadable = Boolean(
+                          slotTask &&
+                            aggregatedTrackedCount === 0 &&
+                            (slotTask.positionReadable === false || slotTask.signalSourceTier === 'UNREADABLE')
+                        );
+
+                        if (isSlotUnreadable && slotTask) {
+                          return (
+                            <span
+                              title={
+                                slotTask.positionUnreadableReason ||
+                                slotTask.lastError ||
+                                slotTask.channelErrorDetail ||
+                                '无法读取持仓信息'
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 bg-rose-500/15 border-rose-500/45 text-rose-200"
+                            >
+                              🔴 无法读取持仓信息
+                              {copyWalletBal !== null ? ` · 钱包 ${copyWalletBal.toFixed(2)}U` : ''}
+                            </span>
+                          );
+                        }
 
                         if (slotTask && (slotTask.lastError || (slotTask.channelErrorDetail && !slotTask.okx59263FallbackActive))) {
                           return (
@@ -1773,22 +1850,22 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold shrink-0 ${
                                 slotTask.lastError
                                   ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                                  : isBinanceCopyWalletRestricted || isBinanceCopyWalletBlocked
-                                    ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
-                                    : slotPrivateEval.isPrivate
+                                  : isBinanceCopyWalletRestricted
+                                    ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-200'
+                                    : isBinanceCopyWalletBlocked || slotPrivateEval.isPrivate
                                       ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
                                       : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                               }`}
                             >
                               {slotTask.lastError
-                                ? '⚠️ 拉取异常'
+                                ? '🔴 无法读取持仓信息'
                                 : isBinanceCopyWalletRestricted
-                                  ? `💼 跟单钱包 ${copyWalletBal !== null ? `${copyWalletBal.toFixed(2)}U · ` : ''}持仓只读受限`
+                                  ? `🔴 无法读持仓 · 钱包 ${copyWalletBal !== null ? `${copyWalletBal.toFixed(2)}U` : ''}`
                                   : isBinanceCopyWalletBlocked
-                                    ? '🟡 跟单钱包读取受限'
+                                    ? 'ℹ️ 钱包读取受限'
                                     : slotPrivateEval.isPrivate
-                                      ? '⚠️ App未同步/私域'
-                                      : '⚠️ 隔离提示'}
+                                      ? '🔒 私域 · 不可读持仓'
+                                      : 'ℹ️ 通道提示'}
                             </span>
                           );
                         }
@@ -1983,9 +2060,19 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         type="button"
                         onClick={() => {
                           onSelectScoutId(scout.id);
+                          const currentExpanded =
+                            typeof expandedPositionsMap[scout.id] === 'boolean'
+                              ? expandedPositionsMap[scout.id]
+                              : hasScoutFollowData;
+                          const nextExpanded = !currentExpanded;
+                          if (nextExpanded) {
+                            clearPositionsDrawerCollapsedState(
+                              `bound:${scout.id}:${resolvedExchange}:${resolvedTraderId}`
+                            );
+                          }
                           setExpandedPositionsMap((prev) => ({
                             ...prev,
-                            [scout.id]: !prev[scout.id],
+                            [scout.id]: nextExpanded,
                           }));
                         }}
                         className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
@@ -2068,7 +2155,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                             />
                             {tPrivateEval.isPrivate && (
                               <span
-                                title="私域带单需在手机 App 中添加并输入带单员邀请码；本程序核心功能是读取开平仓数据信息"
+                                title="本程序不能读取私域带单员任何持仓数据信号；私域带单员需在手机 App 中添加并输入邀请码"
                                 className="text-[10px] font-mono px-1.5 py-0.2 rounded border bg-indigo-500/20 border-indigo-400/45 text-indigo-200"
                               >
                                 🔒 私域
@@ -2110,6 +2197,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         exchange={resolvedExchange}
                         traderId={resolvedTraderId}
                         isPositionPublic={resolvedIsPublic}
+                        isPrivate={slotPrivateEval.isPrivate}
                         connectionMode={extra.connectionMode}
                         hiddenApiCredentials={{
                           apiKey: scout.apiKey,
@@ -2352,20 +2440,26 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     className={`px-2.5 py-1 rounded-lg border font-bold ${
                       publicCooldownSec > 0
                         ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
-                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                          : activeMonitorTask?.status === 'ERROR'
-                            ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                        : activeMonitorTask?.positionReadable === false ||
+                            activeMonitorTask?.signalSourceTier === 'UNREADABLE'
+                          ? 'bg-rose-500/15 border-rose-500/45 text-rose-200'
+                          : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                            : activeMonitorTask?.status === 'ERROR'
+                              ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                              : 'bg-slate-800 border-slate-700 text-slate-300'
                     }`}
                   >
                     {publicCooldownSec > 0
                       ? `🟡 触发币安防限流退避冷却中 (${publicCooldownSec}s)`
-                      : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
-                        ? '🟢 公开持仓安全轮询在线（全局错峰防限流）'
-                        : activeMonitorTask?.status === 'ERROR'
-                          ? '🔴 公域采集异常'
-                          : '⚪ 公域直连待启动'}
+                      : activeMonitorTask?.positionReadable === false ||
+                          activeMonitorTask?.signalSourceTier === 'UNREADABLE'
+                        ? '🔴 无法读取持仓信息'
+                        : activeScout.enabled && activeMonitorTask?.status === 'RUNNING'
+                          ? '🟢 公开持仓安全轮询在线（全局错峰防限流）'
+                          : activeMonitorTask?.status === 'ERROR'
+                            ? '🔴 无法读取持仓信息（公域采集异常）'
+                            : '⚪ 公域直连待启动'}
                   </span>
                   <span className="text-slate-400 font-mono">
                     信号源交易所：{activeExtra.uiExchange === 'OKX' ? '欧易 OKX' : '币安 Binance'}

@@ -1,4 +1,5 @@
 import { AppSettings } from '../types';
+import { DEFAULT_FOUR_TIER_VOLATILITY_CONFIG } from '../services/staircaseHedge/fourTierVolatility';
 
 export const DEFAULT_SETTINGS: AppSettings = {
     profit: {
@@ -106,6 +107,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
         callbackStopLoss: 2,
         staircaseAntiLiqEnabled: false,
         staircaseMaxRounds: 2,
+        staircaseProfitBufferPct: 5,
+        staircaseHedgeDrawdownPct: 5,
+        staircaseAmpMinPct: 1.5,
+        staircaseAmpMaxPct: 3.0,
+        staircaseNodeTriggerStartPct: 4,
+        staircaseFourTierConfig: DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
         amputationEnabled: false,
         amputationTriggerProfit: 2,
         amputationRatio: 50,

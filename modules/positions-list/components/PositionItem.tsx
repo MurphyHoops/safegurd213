@@ -109,8 +109,60 @@ function formatSingleHedgeReason(trimmed: string, hedgeSettings?: any): string {
     return '';
 }
 
+function formatStaircaseCompactReason(rawReason: string, hedgedPos?: Position): string | null {
+    if (!rawReason.includes('阶梯防爆') && !rawReason.includes('阶梯换仓')) {
+        return null;
+    }
+
+    if (rawReason.includes('解套还原')) {
+        return rawReason.includes('清退新增') ? '解套还原 · 清退增仓' : '解套还原 · 平对冲';
+    }
+
+    const roundMatch = rawReason.match(/第\s*(\d+)\s*轮/);
+    const round = roundMatch ? roundMatch[1] : '1';
+
+    const stepMatch = rawReason.match(/第\s*(\d+)\s*\/\s*(\d+)\s*阶/);
+    const step = stepMatch ? stepMatch[1] : '1';
+    const totalSteps = stepMatch ? stepMatch[2] : '4';
+
+    const sideAmountMatch = rawReason.match(/\(\s*(LONG|SHORT)(?:\s+([\d.]+)\s*U?)?\s*\)/i);
+    const side = sideAmountMatch
+        ? sideAmountMatch[1].toUpperCase()
+        : hedgedPos
+          ? (hedgedPos.side === PositionSide.LONG ? 'LONG' : 'SHORT')
+          : '';
+
+    let amountNum: number | null = null;
+    if (sideAmountMatch && sideAmountMatch[2]) {
+        const parsed = Number(sideAmountMatch[2]);
+        if (Number.isFinite(parsed) && parsed > 0) amountNum = parsed;
+    } else if (hedgedPos) {
+        const inferred = Number(hedgedPos.cost_usdt) > 0
+            ? Number(hedgedPos.cost_usdt)
+            : Number(hedgedPos.amount || 0) * Number(hedgedPos.entryPrice || hedgedPos.markPrice || 0);
+        if (Number.isFinite(inferred) && inferred > 0) amountNum = inferred;
+    }
+    const amountText = amountNum !== null
+        ? (Math.abs(amountNum - Math.round(amountNum)) < 0.005
+            ? `${Math.round(amountNum)}U`
+            : `${amountNum.toFixed(2).replace(/\.?0+$/, '')}U`)
+        : '';
+
+    const lossMatch = rawReason.match(/主仓浮亏\s*([\d.]+)%/);
+    const lossText = lossMatch ? `（亏${lossMatch[1]}%）` : '';
+
+    const head = `第${round}轮 · ${step}/${totalSteps}阶对冲`;
+    const meta = [side, amountText].filter(Boolean).join(' ');
+    return `${head}${meta ? ` ${meta}` : ''}${lossText}`;
+}
+
 function formatHedgeTriggerDisplay(triggerReason?: string, hedgedPos?: Position, hedgeSettings?: any): string {
     const rawReason = triggerReason || '';
+
+    const staircaseCompact = formatStaircaseCompactReason(rawReason, hedgedPos);
+    if (staircaseCompact) {
+        return staircaseCompact;
+    }
 
     // 如果包含具体原因（包括多条件组合 | ），进行拆分格式化
     if (rawReason && rawReason !== '自动防爆对冲' && rawReason !== '对冲策略触发' && rawReason !== '实盘发现/触发开仓') {
@@ -467,9 +519,9 @@ export const PositionItem: React.FC<Props> = React.memo(({
             <div className="w-[40%] flex items-center justify-end gap-2 shrink-0">
                 {/* When hedged: Show activated hedge trigger condition in the right-side area */}
                 {isHedgedActive ? (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1 min-w-0 max-w-full overflow-hidden">
                         <div 
-                            className={`flex rounded-sm px-2 py-0.5 items-center gap-1 whitespace-nowrap font-bold text-[9px] ${
+                            className={`flex rounded-sm px-1.5 py-0.5 items-center gap-1 whitespace-nowrap font-bold text-[9px] leading-tight shrink-0 max-w-full overflow-hidden ${
                                 (p.mainPositionId || hasActiveOpposingHedge)
                                     ? 'bg-purple-950/40 border border-purple-800/50 text-purple-300 shadow-[0_0_8px_rgba(168,85,247,0.15)]'
                                     : 'bg-amber-950/30 border border-amber-800/40 text-amber-300'
@@ -481,7 +533,7 @@ export const PositionItem: React.FC<Props> = React.memo(({
                             }
                         >
                             <Shield size={10} className={(p.mainPositionId || hasActiveOpposingHedge) ? "text-purple-400 shrink-0" : "text-amber-400 shrink-0"} />
-                            <span>
+                            <span className="truncate">
                                 {(p.mainPositionId || hasActiveOpposingHedge)
                                     ? formatHedgeTriggerDisplay(hedgeTriggerReason || p.triggerReason, p, globalHedgingSettings)
                                     : ((p.cumulativeHedgeProfit && p.cumulativeHedgeProfit > 0) ? `对冲已止盈 (+${p.cumulativeHedgeProfit.toFixed(1)}U)` : '对冲已平仓离场')}

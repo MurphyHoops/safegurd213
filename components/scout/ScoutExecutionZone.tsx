@@ -1292,17 +1292,36 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
           </div>
 
           {/* 2. 交易所选项 */}
-          <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-3.5 space-y-2.5 flex flex-col justify-between">
+          <div
+            className={`rounded-xl bg-slate-900/75 border p-3.5 space-y-2.5 flex flex-col justify-between transition-colors ${
+              mainAccountExchange === 'OKX' ? 'border-sky-500/40' : 'border-amber-500/40'
+            }`}
+          >
             <div className="space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-black text-amber-200 shrink-0">
+                  <span
+                    className={`inline-flex items-center justify-center w-5 h-5 rounded-full border text-[11px] font-black shrink-0 ${
+                      mainAccountExchange === 'OKX'
+                        ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                        : 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                    }`}
+                  >
                     2
                   </span>
                   <span className="text-xs font-black text-white">交易所选项</span>
                 </div>
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-amber-200">
-                  <Lock size={11} className="text-amber-400" />
+                <span
+                  className={`inline-flex items-center gap-1 text-[10.5px] font-bold ${
+                    mainAccountExchange === 'OKX' ? 'text-sky-300' : 'text-amber-200'
+                  }`}
+                >
+                  <Lock
+                    size={11}
+                    className={
+                      mainAccountExchange === 'OKX' ? 'text-sky-400' : 'text-amber-400'
+                    }
+                  />
                   <span>{mainAccountExchange === 'OKX' ? '欧易' : '币安'}</span>
                 </span>
               </div>
@@ -1322,13 +1341,20 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                 aria-checked={mainAccountExchange === 'BINANCE'}
                 disabled={!canUpdateMainSettings}
                 onClick={() => handleMainExchangeSelect('BINANCE')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
                   mainAccountExchange === 'BINANCE'
                     ? 'bg-amber-500/20 border border-amber-400/70 text-amber-200'
-                    : 'border border-transparent text-slate-400 hover:text-slate-200'
+                    : 'border border-transparent bg-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                🟡 币安
+                <span
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 transition-all ${
+                    mainAccountExchange === 'BINANCE'
+                      ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)] ring-2 ring-amber-300/40'
+                      : 'bg-slate-600'
+                  }`}
+                />
+                <span>币安</span>
               </button>
               <button
                 type="button"
@@ -1336,13 +1362,20 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                 aria-checked={mainAccountExchange === 'OKX'}
                 disabled={!canUpdateMainSettings}
                 onClick={() => handleMainExchangeSelect('OKX')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
                   mainAccountExchange === 'OKX'
                     ? 'bg-sky-500/20 border border-sky-400/70 text-sky-200'
-                    : 'border border-transparent text-slate-400 hover:text-slate-200'
+                    : 'border border-transparent bg-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                ⚫ 欧易
+                <span
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 transition-all ${
+                    mainAccountExchange === 'OKX'
+                      ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.85)] ring-2 ring-sky-300/40'
+                      : 'bg-slate-600'
+                  }`}
+                />
+                <span>欧易</span>
               </button>
             </div>
           </div>

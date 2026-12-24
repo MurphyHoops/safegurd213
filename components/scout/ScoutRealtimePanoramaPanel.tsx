@@ -514,6 +514,7 @@ const TargetStatusStrip: React.FC<{
         const isWarn =
           trg.stateKind === 'HIDDEN_PUBLIC' ||
           trg.stateKind === 'COPY_WALLET_RESTRICTED' ||
+          trg.stateKind === 'UNREADABLE' ||
           trg.stateKind === 'ERROR' ||
           trg.stateKind === 'RATE_LIMITED';
         const isIpErr = trg.stateKind === 'ERROR' && isOkxIpWhitelistError(undefined, trg.stateText);
@@ -521,10 +522,10 @@ const TargetStatusStrip: React.FC<{
           <div
             key={trg.key}
             className={`px-3 py-2 rounded-xl border space-y-1.5 text-[11px] ${
-              trg.stateKind === 'HIDDEN_PUBLIC' || trg.stateKind === 'COPY_WALLET_RESTRICTED'
-                ? 'bg-amber-950/30 border-amber-500/40 text-amber-200'
-                : trg.stateKind === 'ERROR'
-                  ? 'bg-rose-950/30 border-rose-500/40 text-rose-200'
+              trg.stateKind === 'UNREADABLE' || trg.stateKind === 'ERROR'
+                ? 'bg-rose-950/35 border-rose-500/45 text-rose-200'
+                : trg.stateKind === 'HIDDEN_PUBLIC' || trg.stateKind === 'COPY_WALLET_RESTRICTED'
+                  ? 'bg-amber-950/30 border-amber-500/40 text-amber-200'
                   : trg.stateKind === 'RATE_LIMITED'
                     ? 'bg-amber-950/25 border-amber-500/35 text-amber-200'
                     : 'bg-slate-900/70 border-slate-800 text-slate-300'
@@ -535,7 +536,14 @@ const TargetStatusStrip: React.FC<{
                 {trg.stateKind === 'HIDDEN_PUBLIC' ? (
                   <EyeOff size={13} className="text-amber-400 shrink-0" />
                 ) : isWarn ? (
-                  <AlertTriangle size={13} className="text-amber-400 shrink-0" />
+                  <AlertTriangle
+                    size={13}
+                    className={
+                      trg.stateKind === 'UNREADABLE' || trg.stateKind === 'ERROR'
+                        ? 'text-rose-400 shrink-0'
+                        : 'text-amber-400 shrink-0'
+                    }
+                  />
                 ) : (
                   <Wifi size={13} className="text-cyan-400 shrink-0" />
                 )}
@@ -561,6 +569,11 @@ const TargetStatusStrip: React.FC<{
                       className="text-cyan-300 font-semibold max-w-[160px]"
                       iconSize={10}
                     />
+                    {trg.stateKind === 'UNREADABLE' && (
+                      <span className="px-1.5 py-0.2 rounded bg-rose-500/20 border border-rose-500/45 text-rose-200 text-[9px] font-black">
+                        无法读取持仓信息
+                      </span>
+                    )}
                     {trg.targetStatus === 'DRAINING_CLOSE_ONLY' && (
                       <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
                         仅平仓收尾
@@ -568,7 +581,7 @@ const TargetStatusStrip: React.FC<{
                     )}
                   </div>
                   <div
-                    className={`text-[10px] opacity-90 ${isIpErr ? 'break-words' : 'truncate'}`}
+                    className={`text-[10px] opacity-90 ${isIpErr || trg.stateKind === 'UNREADABLE' ? 'break-words' : 'truncate'}`}
                     title={trg.stateText}
                   >
                     {trg.stateText}

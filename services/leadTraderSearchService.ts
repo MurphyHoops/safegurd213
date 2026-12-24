@@ -161,10 +161,13 @@ interface OkxStatsCacheEntry {
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟（300s）榜单与详情强缓存
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟详情/统计缓存
 const MAX_CACHE_ENTRIES = 80;
-const BINANCE_THROTTLE_MS = 3000; // 全局单车道串行请求最小间隔 3.0 秒
+const BINANCE_THROTTLE_MS = 3000; // 榜单搜索单车道最小间隔 3.0 秒
 const BINANCE_THROTTLE_JITTER_MS = 500; // 0~500ms 随机抖动，规避机械频率风控
-const BINANCE_DIRECT_POS_CACHE_TTL_MS = 5000; // 公开带单持仓短时共享缓存 5 秒，防多处同时查询撞击 90801003
-const BINANCE_COOLDOWN_STEPS_MS = [60_000, 120_000]; // 90801003 / HTTP 429 指数退避冷却阶梯（60s -> 120s）
+const BINANCE_POSITIONS_THROTTLE_MS = 1200; // 活跃侦察兵持仓追踪独立车道最小间隔 1.2 秒（与雷达搜索解耦，严守防 90801003 安全底线）
+const BINANCE_POSITIONS_JITTER_MS = 200; // 0~200ms 轻微抖动
+const BINANCE_DIRECT_POS_CACHE_TTL_MS = 1200; // 公开带单持仓短时共享缓存 1.2 秒，防撞击限流同时消除陈旧读
+const BINANCE_COOLDOWN_STEPS_MS = [45_000, 90_000]; // 榜单搜索 90801003 / HTTP 429 冷却阶梯（45s -> 90s）
+const BINANCE_POS_COOLDOWN_STEPS_MS = [12_000, 25_000, 45_000]; // 活跃持仓追踪独立轻退避阶梯（12s -> 25s -> 45s）
 const MAX_BINANCE_DETAIL_ENRICH_PER_CALL = 3; // 单次默认列表最多串行补全 3 条未缓存详情，避免突发请求过密触发 90801003
 const MAX_BINANCE_KEYWORD_DETAIL_ENRICH = 2; // 关键词直搜最多补全前 2 条详情，避免高延迟与额外限流风险
 const UPSTREAM_TIMEOUT_MS = 9000;
@@ -201,6 +204,10 @@ let lastBinanceRequestAt = 0;
 let binanceThrottleChain: Promise<void> = Promise.resolve();
 let binanceRateLimitStreak = 0;
 let binanceCooldownUntil = 0;
+let lastBinancePosRequestAt = 0;
+let binancePosThrottleChain: Promise<void> = Promise.resolve();
+let binancePosRateLimitStreak = 0;
+let binancePosCooldownUntil = 0;
 let activePriorityBinanceSearchCount = 0;
 
 class BinanceRateLimitError extends Error {
@@ -244,6 +251,24 @@ export function getBinanceRateLimitState(): {
   };
 }
 
+export function getBinancePositionRateLimitState(): {
+  active: boolean;
+  remainingMs: number;
+  cooldownUntil: number;
+  streak: number;
+  message: string;
+} {
+  const now = Date.now();
+  const remainingMs = Math.max(0, binancePosCooldownUntil - now);
+  return {
+    active: remainingMs > 0,
+    remainingMs,
+    cooldownUntil: binancePosCooldownUntil,
+    streak: binancePosRateLimitStreak,
+    message: BINANCE_RATE_LIMIT_FRIENDLY_MSG,
+  };
+}
+
 export function triggerBinanceRateLimitCooldown(): {
   cooldownMs: number;
   cooldownUntil: number;
@@ -269,9 +294,41 @@ export function triggerBinanceRateLimitCooldown(): {
   };
 }
 
+export function triggerBinancePositionRateLimitCooldown(): {
+  cooldownMs: number;
+  cooldownUntil: number;
+  streak: number;
+} {
+  const now = Date.now();
+  if (binancePosCooldownUntil > now + 3000) {
+    return {
+      cooldownMs: binancePosCooldownUntil - now,
+      cooldownUntil: binancePosCooldownUntil,
+      streak: binancePosRateLimitStreak,
+    };
+  }
+  const idx = Math.min(binancePosRateLimitStreak, BINANCE_POS_COOLDOWN_STEPS_MS.length - 1);
+  const cooldownMs = BINANCE_POS_COOLDOWN_STEPS_MS[idx];
+  binancePosRateLimitStreak = Math.min(
+    binancePosRateLimitStreak + 1,
+    BINANCE_POS_COOLDOWN_STEPS_MS.length
+  );
+  binancePosCooldownUntil = now + cooldownMs;
+  return {
+    cooldownMs,
+    cooldownUntil: binancePosCooldownUntil,
+    streak: binancePosRateLimitStreak,
+  };
+}
+
 export function resetBinanceRateLimitCooldown(): void {
   binanceRateLimitStreak = 0;
   binanceCooldownUntil = 0;
+}
+
+export function resetBinancePositionRateLimitCooldown(): void {
+  binancePosRateLimitStreak = 0;
+  binancePosCooldownUntil = 0;
 }
 
 function pruneCache(cache: Map<string, CacheEntry>) {
@@ -303,11 +360,42 @@ function pruneMapByExpiry<T extends { expiresAt: number }>(cache: Map<string, T>
 }
 
 /**
- * 币安公域接口（bapi）全局唯一单车道硬限流队列：
- * 最大并发 = 1，最小请求间隔 >= 2700ms + 0~350ms 随机抖动；
- * 触发 90801003 / 429 后进入 60s -> 120s 全局冷却，排队中的请求立即拦截中止。
+ * 币安公域接口（bapi）双车道隔离限流器：
+ * - SEARCH 车道：榜单搜索与详情补全，间隔 3.0s，触发 90801003 进入 45s -> 90s 搜索冷却
+ * - POSITIONS 车道：活跃侦察兵开/平仓实时追踪，间隔 1.5s，独立轻冷却 12s -> 25s -> 45s，绝不被雷达搜索连累卡死几分钟
  */
-function acquireBinanceThrottleSlot(): Promise<void> {
+function acquireBinanceThrottleSlot(lane: 'SEARCH' | 'POSITIONS' = 'SEARCH'): Promise<void> {
+  if (lane === 'POSITIONS') {
+    const preCheck = getBinancePositionRateLimitState();
+    if (preCheck.active) {
+      return Promise.reject(
+        new BinanceRateLimitError(BINANCE_RATE_LIMIT_FRIENDLY_MSG, preCheck.remainingMs)
+      );
+    }
+    const next = binancePosThrottleChain.then(async () => {
+      const cdBefore = getBinancePositionRateLimitState();
+      if (cdBefore.active) {
+        throw new BinanceRateLimitError(BINANCE_RATE_LIMIT_FRIENDLY_MSG, cdBefore.remainingMs);
+      }
+      const now = Date.now();
+      const jitterMs = Math.floor(Math.random() * BINANCE_POSITIONS_JITTER_MS);
+      const waitMs = Math.max(
+        0,
+        lastBinancePosRequestAt + BINANCE_POSITIONS_THROTTLE_MS + jitterMs - now
+      );
+      if (waitMs > 0) {
+        await sleep(waitMs);
+      }
+      const cdAfter = getBinancePositionRateLimitState();
+      if (cdAfter.active) {
+        throw new BinanceRateLimitError(BINANCE_RATE_LIMIT_FRIENDLY_MSG, cdAfter.remainingMs);
+      }
+      lastBinancePosRequestAt = Date.now();
+    });
+    binancePosThrottleChain = next.catch(() => {});
+    return next;
+  }
+
   const preCheck = getBinanceRateLimitState();
   if (preCheck.active) {
     return Promise.reject(
@@ -1516,7 +1604,7 @@ async function enrichBinanceDetails(
     : MAX_BINANCE_DETAIL_ENRICH_PER_CALL;
   const toFetch = pendingIds.slice(0, maxEnrich);
   for (const id of toFetch) {
-    if (getBinanceRateLimitState().active) {
+    if (getBinanceRateLimitState().active || getBinancePositionRateLimitState().active) {
       break;
     }
     if (!isPrioritySearch && activePriorityBinanceSearchCount > 0) {
@@ -3762,7 +3850,7 @@ export async function fetchBinancePublicLeadPositionsDirect(
     }
   }
 
-  const cd = getBinanceRateLimitState();
+  const cd = getBinancePositionRateLimitState();
   if (cd.active) {
     return {
       success: false,
@@ -3784,8 +3872,8 @@ export async function fetchBinancePublicLeadPositionsDirect(
 
   const runPromise = (async (): Promise<BinanceDirectPositionsResult> => {
     try {
-      // 强制接入全局 3.0s 串行节流器，避免多槽位或“验证连接”与后台轮询并发撞击币安接口
-      await acquireBinanceThrottleSlot();
+      // 走独立的 POSITIONS 车道（1.5s 串行节流），避免被雷达榜单搜索及详情补全队列阻塞或连带冷却
+      await acquireBinanceThrottleSlot('POSITIONS');
 
     const url = `https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId=${encodeURIComponent(
       cleanId
@@ -3805,7 +3893,7 @@ export async function fetchBinancePublicLeadPositionsDirect(
     );
 
     if (isBinanceRateLimitPayload(res.status, res.data, res.rawText)) {
-      const triggered = triggerBinanceRateLimitCooldown();
+      const triggered = triggerBinancePositionRateLimitCooldown();
       return {
         success: false,
         status: 429,
@@ -3852,7 +3940,7 @@ export async function fetchBinancePublicLeadPositionsDirect(
       };
     }
 
-    resetBinanceRateLimitCooldown();
+    resetBinancePositionRateLimitCooldown();
 
     const rawRows: any[] = Array.isArray(res.data?.data)
       ? res.data.data
@@ -4216,7 +4304,7 @@ export async function getLeadTraderPositions(
   };
 
   if (normalizedExchange === 'BINANCE') {
-    const cd = getBinanceRateLimitState();
+    const cd = getBinancePositionRateLimitState();
     if (cd.active) {
       return attachLastSnapshot({
         success: false,

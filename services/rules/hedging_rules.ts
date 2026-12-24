@@ -16,6 +16,9 @@ export function checkHedgingRules(
     // 1. 基础开关检查
     if (!hedgeSettings.enabled) return false;
 
+    // 🔒 [互斥保护] 开启「3. 阶梯防爆换仓循环」时停用模块 2 通用防爆自动对冲，严禁双对冲冲突下单
+    if (settings.stopLoss?.staircaseAntiLiqEnabled) return false;
+
     // 🔒 [在途平仓物理绝对拦截 (In-Flight Closing Guard)]
     // 若该仓位正处于平仓在途中 (已向币安发出平仓指令但尚未收到最终成交确认)，100% 物理绝对拦截任何对冲开仓！
     if (position.isClosing || position.isBeingClosed || (position as any).pendingClose) {

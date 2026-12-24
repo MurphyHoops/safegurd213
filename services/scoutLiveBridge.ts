@@ -224,6 +224,7 @@ class ScoutLiveBridge {
   private changeListeners = new Set<() => void>();
   private notifyTimer: NodeJS.Timeout | null = null;
   private loaded = false;
+  private reconcileZeroStreak = new Map<string, number>();
 
   constructor() {
     this.loadFromDisk();
@@ -1716,14 +1717,34 @@ class ScoutLiveBridge {
         continue;
       }
 
-      // 刚开仓 12 秒内避免因实盘同步延迟误核销
-      if (now - slot.openedAt < 12000) continue;
-      if (amt <= 0) {
-        slot.status = 'CLOSED_EXTERNALLY';
-        slot.closedAt = now;
-        slot.closeReason = '主账号实际持仓已归零（外部或防爆仓引擎已平仓）';
-        changed = true;
+      if (amt > 0) {
+        this.reconcileZeroStreak.delete(slot.slotId);
+        continue;
       }
+
+      const hasPendingOpenOrAdd = this.commands.some(
+        (c) =>
+          c.slotId === slot.slotId &&
+          (c.action === 'OPEN' || c.action === 'ADD') &&
+          c.status === 'PENDING'
+      );
+      if (hasPendingOpenOrAdd || now - slot.openedAt < 3500) {
+        continue;
+      }
+
+      if (now - slot.openedAt < 12000) {
+        const nextZeroStreak = (this.reconcileZeroStreak.get(slot.slotId) || 0) + 1;
+        this.reconcileZeroStreak.set(slot.slotId, nextZeroStreak);
+        if (nextZeroStreak < 2) {
+          continue;
+        }
+      }
+
+      this.reconcileZeroStreak.delete(slot.slotId);
+      slot.status = 'CLOSED_EXTERNALLY';
+      slot.closedAt = now;
+      slot.closeReason = '主账号实际持仓已归零（外部或防爆仓引擎已平仓）';
+      changed = true;
     }
 
     if (changed) {
