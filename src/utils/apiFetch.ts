@@ -152,6 +152,96 @@ async function probeLocalBackendHealth(): Promise<boolean> {
   return task;
 }
 
+export interface ServerIpResult {
+  success: boolean;
+  ip?: string;
+  rateLimited?: boolean;
+}
+
+const apiCooldownUntilByScope = new Map<string, number>();
+const apiConsecutive429ByScope = new Map<string, number>();
+
+export function getApiRateLimitRemainingMs(scope: string): number {
+  const until = apiCooldownUntilByScope.get(scope) || 0;
+  return until > Date.now() ? until - Date.now() : 0;
+}
+
+export function isApiRateLimited(scope: string): boolean {
+  return getApiRateLimitRemainingMs(scope) > 0;
+}
+
+export function markApiRateLimited(
+  scope: string,
+  resp?: Response | null,
+  baseMs = 15000,
+  maxMs = 90000
+): number {
+  const prevStreak = apiConsecutive429ByScope.get(scope) || 0;
+  const nextStreak = prevStreak + 1;
+  apiConsecutive429ByScope.set(scope, nextStreak);
+  const retryAfter = resp ? parseRetryAfterMs(resp, maxMs) ?? 0 : 0;
+  const expWait = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, nextStreak - 1)));
+  const jitter = Math.floor(Math.random() * 1000);
+  const waitMs = Math.max(expWait, retryAfter) + jitter;
+  apiCooldownUntilByScope.set(scope, Date.now() + waitMs);
+  return waitMs;
+}
+
+export function clearApiRateLimit(scope: string): void {
+  apiConsecutive429ByScope.delete(scope);
+  apiCooldownUntilByScope.delete(scope);
+}
+
+const SERVER_IP_CACHE_TTL_MS = 45000;
+const SERVER_IP_SCOPE = 'server-ip';
+let serverIpInFlight: Promise<ServerIpResult> | null = null;
+let cachedServerIp: { ip: string; ts: number } | null = null;
+
+export async function fetchServerIpShared(force = false): Promise<ServerIpResult> {
+  const now = Date.now();
+  if (!force && cachedServerIp && now - cachedServerIp.ts < SERVER_IP_CACHE_TTL_MS) {
+    return { success: true, ip: cachedServerIp.ip };
+  }
+  if (!force && isApiRateLimited(SERVER_IP_SCOPE)) {
+    return cachedServerIp
+      ? { success: true, ip: cachedServerIp.ip, rateLimited: true }
+      : { success: false, rateLimited: true };
+  }
+  if (serverIpInFlight) {
+    return serverIpInFlight;
+  }
+
+  const task = (async (): Promise<ServerIpResult> => {
+    try {
+      const res = await fetch(resolveApiUrl('/api/server-ip'));
+      if (res.status === 429) {
+        markApiRateLimited(SERVER_IP_SCOPE, res, 20000, 90000);
+        return cachedServerIp
+          ? { success: true, ip: cachedServerIp.ip, rateLimited: true }
+          : { success: false, rateLimited: true };
+      }
+      if (!res.ok) {
+        return { success: false };
+      }
+      const data = await res.json().catch(() => null);
+      if (data && data.success && data.ip) {
+        clearApiRateLimit(SERVER_IP_SCOPE);
+        const ip = String(data.ip).trim();
+        cachedServerIp = { ip, ts: Date.now() };
+        return { success: true, ip };
+      }
+      return { success: false };
+    } catch {
+      return { success: false };
+    } finally {
+      serverIpInFlight = null;
+    }
+  })();
+
+  serverIpInFlight = task;
+  return task;
+}
+
 export async function resilientFetch(
   inputPath: string,
   options: ResilientFetchOptions = {}
@@ -166,6 +256,7 @@ export async function resilientFetch(
   } = options;
 
   const targetUrl = resolveApiUrl(inputPath);
+  const scopeKey = `resilient:${String(inputPath || '').split('?')[0]}`;
   const maxAttempts = Math.max(1, 1 + Math.max(0, retries));
   let lastError: unknown = null;
 
@@ -199,6 +290,13 @@ export async function resilientFetch(
         ...fetchInit,
         ...(controller ? { signal: controller.signal } : {}),
       });
+      if (resp.status === 429) {
+        markApiRateLimited(scopeKey, resp, 12000, 60000);
+        return resp;
+      }
+      if (resp.ok) {
+        clearApiRateLimit(scopeKey);
+      }
       if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt + 1 < maxAttempts) {
         await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt)));
         continue;

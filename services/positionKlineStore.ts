@@ -336,6 +336,12 @@ class PositionKlineStore {
       }
     }
 
+    if (posList.length > 0) {
+      // 阶梯防爆 12 根 1H 均幅 4 档动态参数统一依赖 1h K 线
+      logicalTfs.add('1h');
+      nativeTfs.add('1h');
+    }
+
     return { nativeTfs, logicalTfs, needs600For10m };
   }
 

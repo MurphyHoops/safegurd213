@@ -6,6 +6,7 @@ import { normalizeSymbol, resolvePrice } from '../../services/symbolUtils';
 import { ArrowUp, ArrowDown, List, Trash2, AlertCircle, AlertTriangle, Zap, RefreshCw, WifiOff, Activity, Brain, Settings, History, TrendingUp, BarChart2, ShieldCheck, Lock, Unlock } from 'lucide-react';
 import { EmptyPositions } from './components/EmptyPositions';
 import { PositionItem } from './components/PositionItem';
+import { ZeroedLegARow } from './components/ZeroedLegARow';
 import { PositionSettingsModal } from './components/PositionSettingsModal';
 import { AddPositionModal } from './components/AddPositionModal';
 import { SyncControlDropdown } from './components/SyncControlDropdown';
@@ -41,7 +42,8 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
     onUpdateSettings,
     networkStatus,
     isOnline,
-    manuallyClosedSymbols
+    manuallyClosedSymbols,
+    staircaseStates
 }) => {
     const [sortKey, setSortKey] = useState<'PNL_PCT' | 'AMOUNT' | 'PNL_AMOUNT'>('PNL_PCT');
     const [sortMode, setSortMode] = useState<'DESC' | 'ASC'>('DESC');
@@ -155,8 +157,10 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
     const [activeTab, setActiveTab] = useState<'LIVE' | 'BACKTEST'>('LIVE');
     const [latestReport, setLatestReport] = useState<any>(null);
 
-    const btPositions = positions.filter(p => p.isBacktestRecord && (p.amount || 0) > 0.0001);
-    const livePositionsFiltered = positions.filter(p => !p.isBacktestRecord && (p.amount || 0) > 0.0001);
+    const safePositions = Array.isArray(positions) ? positions.filter(Boolean) : [];
+    const safeRealPrices = realPrices && typeof realPrices === 'object' ? realPrices : {};
+    const btPositions = safePositions.filter(p => p.isBacktestRecord && (p.amount || 0) > 0.0001);
+    const livePositionsFiltered = safePositions.filter(p => !p.isBacktestRecord && (p.amount || 0) > 0.0001);
     const hasBacktestPositions = btPositions.length > 0;
 
     // Auto-switch to BACKTEST tab ONLY if there are active backtest positions AND NO live positions
@@ -177,7 +181,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
             try {
                 await backtestDb.init();
                 const reports = await backtestDb.getReports();
-                if (reports && reports.length > 0) {
+                if (Array.isArray(reports) && reports.length > 0) {
                     setLatestReport(reports[0]);
                 }
             } catch (err) {
@@ -198,9 +202,9 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
         shortCount,
         hedgePairsCount,
         activeStrategies
-    } = usePositionsListLogic(activePositionsList, realPrices, sortKey, sortMode, settings, isListOrderLocked);
+    } = usePositionsListLogic(activePositionsList, safeRealPrices, sortKey, sortMode, settings, isListOrderLocked);
 
-    const strategiesDisplay = activeStrategies.length > 0 ? `(${activeStrategies.join(', ')})` : '';
+    const strategiesDisplay = Array.isArray(activeStrategies) && activeStrategies.length > 0 ? `(${activeStrategies.join(', ')})` : '';
 
     let stdLongWinCount = 0;
     let stdLongLossCount = 0;
@@ -214,7 +218,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
         const isLong = p.side === PositionSide.LONG;
         const isShort = p.side === PositionSide.SHORT;
 
-        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, realPrices, p.markPrice || p.entryPrice);
+        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
         let pCalcLive = pLivePrice;
         if (p.entryPrice > 0 && pLivePrice > 0) {
             const ratio = pLivePrice / p.entryPrice;
@@ -246,7 +250,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
         const isLong = p.side === PositionSide.LONG;
         const isShort = p.side === PositionSide.SHORT;
 
-        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, realPrices, p.markPrice || p.entryPrice);
+        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
         let pCalcLive = pLivePrice;
         if (p.entryPrice > 0 && pLivePrice > 0) {
             const ratio = pLivePrice / p.entryPrice;
@@ -316,8 +320,8 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                 onVerifyPosition={onVerifyPosition}
                                 settings={settings}
                                 onUpdateSettings={onUpdateSettings}
-                                activePositions={positions}
-                                realPrices={realPrices}
+                                activePositions={safePositions}
+                                realPrices={safeRealPrices}
                             />
                             {/* ⚡ 智能补仓 / DCA 策略控制入口 (位于当前持仓下方展开) */}
                             <button
@@ -583,9 +587,14 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                         </div>
                                     </div>
                                     <div className="text-center pt-2 border-t border-slate-800/30">
-                                        <span className="text-[9px] font-mono text-slate-500 uppercase tracking-widest">
-                                            币种: {latestReport.symbols.slice(0, 4).join(', ')}{latestReport.symbols.length > 4 ? ` 等 ${latestReport.symbols.length}个` : ''}
-                                        </span>
+                                        {(() => {
+                                            const reportSymbols = Array.isArray(latestReport?.symbols) ? latestReport.symbols : [];
+                                            return (
+                                                <span className="text-[9px] font-mono text-slate-500 uppercase tracking-widest">
+                                                    币种: {reportSymbols.length > 0 ? reportSymbols.slice(0, 4).join(', ') : '--'}{reportSymbols.length > 4 ? ` 等 ${reportSymbols.length}个` : ''}
+                                                </span>
+                                            );
+                                        })()}
                                     </div>
                                 </div>
                             )}
@@ -603,11 +612,12 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                             查看全部持仓 ({sortedPositions.length})
                         </button>
                     </div>
-                ) : (
-                    filteredPositions.map((p, idx) => {
+                ) : (() => {
+                    const renderedZeroedLegASymbols = new Set<string>();
+                    return filteredPositions.map((p, idx) => {
                         const livePrice = p.isBacktestRecord 
                             ? (p.markPrice || p.entryPrice) 
-                            : resolvePrice(p.symbol, realPrices, p.markPrice || p.entryPrice);
+                            : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
                         
                         // RE-CALCULATE Live PnL in UI for instant feedback (Simulator tick handles logic, but UI shows real-time)
                         let calcLivePrice = livePrice;
@@ -631,24 +641,37 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                         const isThisHedge = !!p.mainPositionId || p.entryId?.startsWith('HEDGE_');
                         if (isThisHedge) {
                             hedgePos = p;
-                            mainPos = positions.find(x => x.entryId === p.mainPositionId || (normalizeSymbol(x.symbol) === pNormSym && x.side !== p.side && !x.mainPositionId && !x.entryId?.startsWith('HEDGE_')));
+                            mainPos = safePositions.find(x => x.entryId === p.mainPositionId || (normalizeSymbol(x.symbol) === pNormSym && x.side !== p.side && !x.mainPositionId && !x.entryId?.startsWith('HEDGE_')));
                         } else {
                             mainPos = p;
-                            hedgePos = positions.find(x => x.mainPositionId === p.entryId || (normalizeSymbol(x.symbol) === pNormSym && x.side !== p.side && (x.mainPositionId || x.entryId?.startsWith('HEDGE_') || x.isHedged)));
+                            hedgePos = safePositions.find(x => x.mainPositionId === p.entryId || (normalizeSymbol(x.symbol) === pNormSym && x.side !== p.side && (x.mainPositionId || x.entryId?.startsWith('HEDGE_') || x.isHedged)));
                         }
+
+                        const staircaseState = activeTab === 'LIVE' ? staircaseStates?.[pNormSym] : undefined;
+                        const snState = staircaseState?.sevenNodeState;
+                        const isStaircaseActiveCycle = Boolean(
+                            snState &&
+                            snState.currentNode >= 1 &&
+                            staircaseState?.stage !== 'ALL_DONE' &&
+                            (snState.hedge.amountU > 0 || snState.legB.amountU > 0)
+                        );
+                        const staircaseRealizedLossU = isStaircaseActiveCycle && snState
+                            ? Math.max(snState.legA.realizedCutLossU || 0, snState.legA.debtAmountU || 0)
+                            : 0;
 
                         // 判定是否处于正在防爆对冲状态：
                         // 1. 存在对冲对手单 (hedgePos 存在且数量 > 0)；
                         // 2. 本身为对冲仓位 (p.mainPositionId) 或主仓已触发对冲标记 (p.isHedged)；
                         // 3. 处于断臂砍仓等待补仓的对冲周期 (p.isAmputated 且数量 > 0)；
-                        // 4. 存在单币累计负债或对冲亏损 (p.cumulativeAmputationLoss > 0 或 p.cumulativeHedgeLoss > 0)
+                        // 4. 存在单币累计负债或对冲亏损 (p.cumulativeAmputationLoss > 0 或 p.cumulativeHedgeLoss > 0 或 7节点实亏 > 0)
                         const isUnderActiveHedge = !p.isUnshackled && (
                             !!hedgePos || 
                             !!p.mainPositionId || 
                             !!p.isHedged || 
                             (!!p.isAmputated && (p.amputatedAmount || 0) > 0) ||
                             (p.cumulativeAmputationLoss || 0) > 0 ||
-                            (p.cumulativeHedgeLoss || 0) > 0
+                            (p.cumulativeHedgeLoss || 0) > 0 ||
+                            isStaircaseActiveCycle
                         );
 
                         const isHedgedMode = isUnderActiveHedge;
@@ -657,30 +680,34 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                         let totalDebt = 0;
                         let showHedgeStats = false;
                         
-                        if (isHedgedMode && mainPos) {
+                        if (isHedgedMode && (mainPos || staircaseRealizedLossU > 0)) {
                             showHedgeStats = true;
-                                const mLivePrice = mainPos.isBacktestRecord 
-                                    ? (mainPos.markPrice || mainPos.entryPrice) 
-                                    : resolvePrice(mainPos.symbol, realPrices, mainPos.markPrice || mainPos.entryPrice);
-                                const mDiff = mainPos.side === PositionSide.LONG ? mLivePrice - mainPos.entryPrice : mainPos.entryPrice - mLivePrice;
-                                const mPnl = mDiff * mainPos.amount;
+                                let mPnl = 0;
+                                if (mainPos) {
+                                    const mLivePrice = mainPos.isBacktestRecord 
+                                        ? (mainPos.markPrice || mainPos.entryPrice) 
+                                        : resolvePrice(mainPos.symbol, safeRealPrices, mainPos.markPrice || mainPos.entryPrice);
+                                    const mDiff = mainPos.side === PositionSide.LONG ? mLivePrice - mainPos.entryPrice : mainPos.entryPrice - mLivePrice;
+                                    mPnl = mDiff * mainPos.amount;
+                                }
                                 
                                 let hPnl = 0;
                                 if (hedgePos) {
                                     const hLivePrice = hedgePos.isBacktestRecord 
                                         ? (hedgePos.markPrice || hedgePos.entryPrice) 
-                                        : resolvePrice(hedgePos.symbol, realPrices, hedgePos.markPrice || hedgePos.entryPrice);
+                                        : resolvePrice(hedgePos.symbol, safeRealPrices, hedgePos.markPrice || hedgePos.entryPrice);
                                     const hDiff = hedgePos.side === PositionSide.LONG ? hLivePrice - hedgePos.entryPrice : hedgePos.entryPrice - hLivePrice;
                                     hPnl = hDiff * hedgePos.amount;
                                 }
 
                                 const symbolAmputationLoss = Math.max(
-                                    mainPos.cumulativeAmputationLoss || 0,
-                                    hedgePos ? (hedgePos.cumulativeAmputationLoss || 0) : 0
+                                    mainPos?.cumulativeAmputationLoss || 0,
+                                    hedgePos ? (hedgePos.cumulativeAmputationLoss || 0) : 0,
+                                    staircaseRealizedLossU
                                 );
 
                                 const cumulativeLoss = 
-                                    (mainPos.cumulativeHedgeLoss || 0) + 
+                                    (mainPos?.cumulativeHedgeLoss || 0) + 
                                     symbolAmputationLoss;
 
                                 // Strategy 3: Callback Profit Clear (蚂蚁搬家)
@@ -706,40 +733,122 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                 }
                         }
 
-                        return (
-                            <PositionItem 
-                                key={`${p.symbol}-${p.side}-${p.entryId}-${idx}`}
-                                p={p}
-                                idx={idx}
-                                livePrice={livePrice}
-                                currentPnl={currentPnl}
-                                currentPnlPct={currentPnlPct}
-                                showHedgeStats={showHedgeStats}
-                                totalDebt={totalDebt}
-                                isHedgedMode={isHedgedMode}
-                                isModule1Active={isModule1Active}
-                                hasAmmo={hasAmmo}
-                                onOpenChart={onOpenChart}
-                                onShowHistory={onShowHistory}
-                                onClosePosition={onClosePosition}
-                                onOpenSettings={(pos) => setSettingsTargetPosition(pos)}
-                                onAddPosition={(pos) => setAddPositionTarget(pos)}
-                                onVerifyPosition={onVerifyPosition}
-                                onManualHedge={onManualHedge}
-                                onManualAmputate={onManualAmputate}
-                                onManualRefill={onManualRefill}
-                                onManualClosePair={onManualClosePair}
-                                aiSmartMasterEnabled={settings?.profit?.aiSmartMasterEnabled}
-                                globalProfitSettings={settings?.profit}
-                                globalHedgingSettings={settings?.hedging}
-                                isManuallyClosed={manuallyClosedSymbols.has(p.symbol)}
-                                hasCustomSettings={!!p.customProfitSettings}
-                                hedgeTriggerReason={p.triggerReason || hedgePos?.triggerReason || mainPos?.triggerReason}
-                                hasActiveOpposingHedge={!!hedgePos}
-                            />
+                        const isLegBEntry = Boolean(p.entryId?.startsWith('SEVEN_B_') || p.triggerReason?.includes('七节点子账本B'));
+                        let staircaseLegLabel: string | undefined;
+                        if (isStaircaseActiveCycle && snState && !isThisHedge) {
+                            if (isLegBEntry) {
+                                staircaseLegLabel = '原仓位 B (子账本)';
+                            } else if (snState.legA.amountU <= 0 && snState.legB.amountU > 0) {
+                                staircaseLegLabel = '原仓位 B · 对冲中';
+                            } else if (snState.legA.amountU > 0) {
+                                staircaseLegLabel = '原仓位 A · 对冲中';
+                            }
+                        }
+
+                        const shouldShowZeroedLegA = Boolean(
+                            staircaseState &&
+                            snState &&
+                            isStaircaseActiveCycle &&
+                            snState.legA.amountU <= 0 &&
+                            !renderedZeroedLegASymbols.has(pNormSym) &&
+                            (positionFilter === 'ALL' || positionFilter === 'HEDGE')
                         );
-                    })
-                )}
+
+                        let zeroedRowElement: React.ReactNode = null;
+                        if (shouldShowZeroedLegA && staircaseState && snState) {
+                            renderedZeroedLegASymbols.add(pNormSym);
+                            const symPositions = activePositionsList.filter(x => normalizeSymbol(x.symbol) === pNormSym);
+                            const symHedgeSide = snState.side === 'LONG' ? PositionSide.SHORT : PositionSide.LONG;
+                            const symMainSide = snState.side === 'LONG' ? PositionSide.LONG : PositionSide.SHORT;
+                            const symHedgePos = symPositions.find(
+                                x => !!x.mainPositionId || x.entryId?.startsWith('HEDGE_') || x.side === symHedgeSide
+                            );
+                            const symLegBPos = symPositions.find(
+                                x => x.entryId?.startsWith('SEVEN_B_') || x.triggerReason?.includes('七节点子账本B')
+                            ) ?? symPositions.find(
+                                x => !x.mainPositionId && !x.entryId?.startsWith('HEDGE_') && x.side === symMainSide
+                            );
+
+                            const normLegPrice = (refEntry: number) => {
+                                if (!(refEntry > 0) || !(livePrice > 0)) return livePrice;
+                                const ratio = livePrice / refEntry;
+                                if (ratio > 500) return livePrice / 1000;
+                                if (ratio < 0.002) return livePrice * 1000;
+                                return livePrice;
+                            };
+
+                            const hPrice = normLegPrice(symHedgePos?.entryPrice || snState.hedge.avgEntryPrice || 0);
+                            const symHedgePnlU = symHedgePos && symHedgePos.entryPrice > 0 && hPrice > 0
+                                ? (symHedgePos.side === PositionSide.LONG
+                                    ? hPrice - symHedgePos.entryPrice
+                                    : symHedgePos.entryPrice - hPrice) * symHedgePos.amount
+                                : (snState.hedge.qty > 0 && snState.hedge.avgEntryPrice > 0 && hPrice > 0
+                                    ? (symHedgeSide === PositionSide.LONG
+                                        ? hPrice - snState.hedge.avgEntryPrice
+                                        : snState.hedge.avgEntryPrice - hPrice) * snState.hedge.qty
+                                    : Number(snState.hedge.pnlU || 0));
+
+                            const bPrice = normLegPrice(symLegBPos?.entryPrice || snState.legB.avgEntryPrice || 0);
+                            const symLegBPnlU = symLegBPos && symLegBPos.entryPrice > 0 && bPrice > 0
+                                ? (symLegBPos.side === PositionSide.LONG
+                                    ? bPrice - symLegBPos.entryPrice
+                                    : symLegBPos.entryPrice - bPrice) * symLegBPos.amount
+                                : (snState.legB.qty > 0 && snState.legB.avgEntryPrice > 0 && bPrice > 0
+                                    ? (symMainSide === PositionSide.LONG
+                                        ? bPrice - snState.legB.avgEntryPrice
+                                        : snState.legB.avgEntryPrice - bPrice) * snState.legB.qty
+                                    : Number(snState.legB.unrealizedPnlU || 0));
+
+                            zeroedRowElement = (
+                                <ZeroedLegARow
+                                    symbol={p.symbol}
+                                    state={staircaseState}
+                                    livePrice={calcLivePrice}
+                                    hedgePnlU={symHedgePnlU}
+                                    legBPnlU={symLegBPnlU}
+                                    onShowHistory={onShowHistory}
+                                    onOpenChart={onOpenChart}
+                                />
+                            );
+                        }
+
+                        return (
+                            <React.Fragment key={`${p.symbol}-${p.side}-${p.entryId}-${idx}`}>
+                                {zeroedRowElement}
+                                <PositionItem 
+                                    p={p}
+                                    idx={idx}
+                                    livePrice={livePrice}
+                                    currentPnl={currentPnl}
+                                    currentPnlPct={currentPnlPct}
+                                    showHedgeStats={showHedgeStats}
+                                    totalDebt={totalDebt}
+                                    isHedgedMode={isHedgedMode}
+                                    isModule1Active={isModule1Active}
+                                    hasAmmo={hasAmmo}
+                                    onOpenChart={onOpenChart}
+                                    onShowHistory={onShowHistory}
+                                    onClosePosition={onClosePosition}
+                                    onOpenSettings={(pos) => setSettingsTargetPosition(pos)}
+                                    onAddPosition={(pos) => setAddPositionTarget(pos)}
+                                    onVerifyPosition={onVerifyPosition}
+                                    onManualHedge={onManualHedge}
+                                    onManualAmputate={onManualAmputate}
+                                    onManualRefill={onManualRefill}
+                                    onManualClosePair={onManualClosePair}
+                                    aiSmartMasterEnabled={settings?.profit?.aiSmartMasterEnabled}
+                                    globalProfitSettings={settings?.profit}
+                                    globalHedgingSettings={settings?.hedging}
+                                    isManuallyClosed={Boolean(manuallyClosedSymbols?.has(p.symbol))}
+                                    hasCustomSettings={!!p.customProfitSettings}
+                                    hedgeTriggerReason={p.triggerReason || hedgePos?.triggerReason || mainPos?.triggerReason}
+                                    hasActiveOpposingHedge={!!hedgePos}
+                                    staircaseLegLabel={staircaseLegLabel}
+                                />
+                            </React.Fragment>
+                        );
+                    });
+                })()}
             </div>
 
             {/* ⚡ 智能补仓 / DCA 策略参数控制面板 (嵌入在当前持仓列表正下方，彻底不遮挡持仓) */}
@@ -748,8 +857,8 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                     <DcaInlineCard 
                         settings={settings}
                         onUpdateSettings={onUpdateSettings}
-                        activePositions={positions}
-                        realPrices={realPrices}
+                        activePositions={safePositions}
+                        realPrices={safeRealPrices}
                         onManualDca={onManualRefill}
                         onClose={() => setIsDcaOpen(false)}
                     />
@@ -783,7 +892,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                 <AddPositionModal 
                     isOpen={!!addPositionTarget}
                     position={addPositionTarget}
-                    livePrice={addPositionTarget ? (realPrices[normalizeSymbol(addPositionTarget.symbol)] || addPositionTarget.markPrice) : 0}
+                    livePrice={addPositionTarget ? (safeRealPrices[normalizeSymbol(addPositionTarget.symbol)] || addPositionTarget.markPrice) : 0}
                     walletBalance={walletBalance}
                     onClose={() => setAddPositionTarget(null)}
                     onConfirmAddPosition={(symbol, side, amountUsdt, customPrice) => {

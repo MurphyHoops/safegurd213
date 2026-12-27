@@ -97,7 +97,14 @@ import {
 import { dualExchangeWsClient } from './src/realtime/dualExchangeWsClient';
 import { scoutRealtimeEventBus } from './src/realtime/scoutRealtimeEventBus';
 import { scoutSseClient } from './src/realtime/scoutSseClient';
-import { parseRetryAfterMs, resilientFetch } from './src/utils/apiFetch';
+import {
+    clearApiRateLimit,
+    fetchServerIpShared,
+    isApiRateLimited,
+    markApiRateLimited,
+    parseRetryAfterMs,
+    resilientFetch
+} from './src/utils/apiFetch';
 import { sanitizeApiCredential } from './utils/binanceIpWhitelist';
 
 const arePositionsEqual = (prev: Position[], next: Position[]): boolean => {
@@ -300,19 +307,24 @@ const AppContent: React.FC = () => {
     
     // Stabilize positions array to prevent infinite loops in effects
     const combinedPositions = React.useMemo(() => {
+        const safePositions = Array.isArray(positions) ? positions : [];
+        const safeBacktestPositions = Array.isArray(backtestPositions) ? backtestPositions : [];
         const isOkxSimActive = !!settings.system.okxSimulated && (settings.system.activeExchange || 'BINANCE') === 'OKX';
         if (settings.system.realTrading || isOkxSimActive) {
-            return positions.filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
+            return safePositions.filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
         }
-        return [...positions, ...backtestPositions].filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
+        return [...safePositions, ...safeBacktestPositions].filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
     }, [settings.system.realTrading, settings.system.okxSimulated, settings.system.activeExchange, positions, backtestPositions]);
 
     // 🛡️ 交易日志专用持仓快照：保留 0.1 U 等极小残值（只要 > 0 即视为未完全平仓），防止残值仓位在日志中被误标为“已完结仓位”
     const tradeLogPositions = React.useMemo(() => {
+        const safePositions = Array.isArray(positions) ? positions : [];
+        const safeBacktestPositions = Array.isArray(backtestPositions) ? backtestPositions : [];
+        const safeRawExchangePositions = Array.isArray(rawExchangePositions) ? rawExchangePositions : [];
         const isOkxSimActive = !!settings.system.okxSimulated && (settings.system.activeExchange || 'BINANCE') === 'OKX';
         const baseList = (settings.system.realTrading || isOkxSimActive)
-            ? positions
-            : [...positions, ...backtestPositions];
+            ? safePositions
+            : [...safePositions, ...safeBacktestPositions];
         const mergedMap = new Map<string, Position>();
         for (const p of baseList) {
             if (!p || (p.amount || 0) <= 0 || p.isAmputatedToZero || p.isBeingClosed) continue;
@@ -320,7 +332,7 @@ const AppContent: React.FC = () => {
             mergedMap.set(key, p);
         }
         if (settings.system.realTrading || isOkxSimActive) {
-            for (const ep of rawExchangePositions) {
+            for (const ep of safeRawExchangePositions) {
                 if (!ep || (ep.amount || 0) <= 0 || ep.isAmputatedToZero || ep.isBeingClosed) continue;
                 const key = `${ep.exchange || 'BINANCE'}_${normalizeSymbol(ep.symbol)}_${ep.side}`;
                 if (!mergedMap.has(key)) {
@@ -352,7 +364,7 @@ const AppContent: React.FC = () => {
     // 🛡️ [STREAM LOG TO DISK]: 异步流式持久化到后台磁盘 trading_audit.log，解除渲染进程常驻内存负担
     const streamLogToDisk = useCallback((entry: LogEntry) => {
         try {
-            if (typeof fetch !== 'undefined') {
+            if (typeof fetch !== 'undefined' && !isApiRateLimited('logger-stream')) {
                 fetch('/api/logger/stream', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -363,7 +375,15 @@ const AppContent: React.FC = () => {
                         category: entry.category,
                         chainId: entry.chainId
                     })
-                }).catch(() => {});
+                })
+                    .then((res) => {
+                        if (res.status === 429) {
+                            markApiRateLimited('logger-stream', res, 15000, 60000);
+                        } else if (res.ok) {
+                            clearApiRateLimit('logger-stream');
+                        }
+                    })
+                    .catch(() => {});
             }
         } catch (_) {}
     }, []);
@@ -594,7 +614,9 @@ const AppContent: React.FC = () => {
     }, []);
 
     // --- SYNC 35-IP LRU WHITELIST & MODE FLAG WITH SERVER ---
+    const ipWhitelistHydratedRef = useRef<boolean>(false);
     useEffect(() => {
+        let cancelled = false;
         const onWhitelistUpdated = (e: any) => {
             const nextPool = Array.isArray(e?.detail?.pool) ? e.detail.pool : getIpWhitelist();
             setIpWhitelistState(nextPool);
@@ -603,29 +625,39 @@ const AppContent: React.FC = () => {
             }
         };
         window.addEventListener(IP_WHITELIST_UPDATED_EVENT, onWhitelistUpdated);
-        hydrateIpWhitelistFromServer().then((merged) => {
-            setIpWhitelistState(merged);
-            syncIpWhitelistToServer(
-                merged,
-                Boolean(settingsRef.current.system.realTrading && (settingsRef.current.system.activeExchange || 'BINANCE') !== 'OKX')
-            );
-        });
+        // 启动错峰 2.8s 再拉取并同步白名单，避免首帧并发触发 HTTP 429
+        const hydrateTimer = setTimeout(() => {
+            if (cancelled) return;
+            hydrateIpWhitelistFromServer().then((merged) => {
+                if (cancelled) return;
+                ipWhitelistHydratedRef.current = true;
+                setIpWhitelistState(merged);
+                void syncIpWhitelistToServer(
+                    merged,
+                    Boolean(settingsRef.current.system.realTrading && (settingsRef.current.system.activeExchange || 'BINANCE') !== 'OKX')
+                );
+            }).catch(() => {
+                ipWhitelistHydratedRef.current = true;
+            });
+        }, 2800);
         return () => {
+            cancelled = true;
+            clearTimeout(hydrateTimer);
             window.removeEventListener(IP_WHITELIST_UPDATED_EVENT, onWhitelistUpdated);
         };
     }, []);
 
     useEffect(() => {
-        syncIpWhitelistToServer(ipWhitelistState, isBinanceRealMode);
+        if (!ipWhitelistHydratedRef.current) return;
+        void syncIpWhitelistToServer(ipWhitelistState, isBinanceRealMode);
     }, [isBinanceRealMode, ipWhitelistState]);
 
     // --- IP CHANGE MONITOR & ALERTS (ROLLING 35-IP LRU + REAL-TRADING GATE + 60s DEBOUNCE) ---
     useEffect(() => {
         const checkServerIp = async () => {
+            if (typeof document !== 'undefined' && document.hidden) return;
             try {
-                const res = await fetch('/api/server-ip');
-                if (!res.ok) return;
-                const data = await res.json();
+                const data = await fetchServerIpShared(false);
                 if (data && data.success && data.ip) {
                     const currentIp = String(data.ip).trim();
                     setCurrentServerIp(currentIp);
@@ -684,8 +716,12 @@ const AppContent: React.FC = () => {
             }
         };
 
-        checkServerIp();
-        const ipCheckInterval = setInterval(checkServerIp, 30000);
+        const ipBootTimer = setTimeout(() => {
+            void checkServerIp();
+        }, 2500);
+        const ipCheckInterval = setInterval(() => {
+            void checkServerIp();
+        }, 60000);
 
         // 监听全局币安 API -2015 错误事件（仅在币安实盘开启且超过 60s 防抖周期时提示）
         const handleIpEvent = (e: any) => {
@@ -719,6 +755,7 @@ const AppContent: React.FC = () => {
         window.addEventListener('savior_ip_change_alert', handleIpEvent);
 
         return () => {
+            clearTimeout(ipBootTimer);
             clearInterval(ipCheckInterval);
             window.removeEventListener('savior_ip_change_alert', handleIpEvent);
         };
@@ -1241,21 +1278,30 @@ const AppContent: React.FC = () => {
             } catch (_) {}
         };
 
+        let bootForensicTimer: any = null;
+        let bootCrashTimer: any = null;
+        let bootLoadPosTimer: any = null;
+
         const initSystem = () => {
             console.log("[Boot] Initializing system services (Non-blocking)...");
             try {
-                // 🛡️ 启动轻量级高频心跳看门狗与飞行记录仪
+                // 🛡️ 启动轻量级心跳看门狗与飞行记录仪（内部已错峰延迟启动）
                 startHeartbeatWatchdog();
                 startClientForensicProbe();
                 recordFlightAction('BOOT_INIT', '主系统引导加载，黑匣子飞行记录仪已启动');
-                checkLastForensicMetrics();
 
                 // 立即推高就绪标识，解除首屏阻塞
                 setIsInitializing(false);
 
-                // 🛡️ [非阻塞后台流]: 检查上次崩溃/非正常退出记录与物理磁盘持仓恢复
-                Promise.allSettled([
-                    fetch('/api/telemetry/last-crash', { signal: AbortSignal.timeout(1500) })
+                // 🛡️ [非阻塞错峰后台流]: 错开启动首帧，避免重启瞬间并发请求打满网关触发 Rate exceeded
+                bootForensicTimer = setTimeout(() => {
+                    bootForensicTimer = null;
+                    void checkLastForensicMetrics();
+                }, 6000);
+
+                bootCrashTimer = setTimeout(() => {
+                    bootCrashTimer = null;
+                    fetch('/api/telemetry/last-crash', { signal: AbortSignal.timeout(2500) })
                         .then(res => res.ok ? res.json() : null)
                         .then(crashJson => {
                             if (crashJson && crashJson.hasCrash && crashJson.crash) {
@@ -1264,10 +1310,13 @@ const AppContent: React.FC = () => {
                                     actions: crashJson.flightActions || getFlightBuffer()
                                 });
                             }
-                        }).catch(() => {}),
+                        }).catch(() => {});
+                }, 4500);
 
-                    (!positionsRef.current || positionsRef.current.length === 0)
-                        ? fetch('/api/daemon/load-state?key=positions', { signal: AbortSignal.timeout(1500) })
+                bootLoadPosTimer = setTimeout(() => {
+                    bootLoadPosTimer = null;
+                    ((!positionsRef.current || positionsRef.current.length === 0)
+                        ? fetch('/api/daemon/load-state?key=positions', { signal: AbortSignal.timeout(2500) })
                             .then(res => res.ok ? res.json() : null)
                             .then(dJson => {
                                 if (dJson && Array.isArray(dJson.positions) && dJson.positions.length > 0) {
@@ -1343,8 +1392,8 @@ const AppContent: React.FC = () => {
                                     }
                                 }
                             }).catch(() => {})
-                        : Promise.resolve()
-                ]).catch(() => {});
+                        : Promise.resolve()).catch(() => {});
+                }, 1200);
 
                 // Ensure audio is ready in background
                 audioService.checkAndResume().catch((e) => {
@@ -1366,11 +1415,13 @@ const AppContent: React.FC = () => {
         let isIntentionalClose = false;
         let hasConnectedOnce = false;
         let disconnectLogTimer: any = null;
+        let wsReconnectAttempts = 0;
 
         const connectWebSocket = () => {
             ws = new WebSocket(resolveWsUrl());
             
             ws.onopen = () => {
+                wsReconnectAttempts = 0;
                 console.log('✅ Connected to Trading Engine Server');
                 logger.info('WS', 'WebSocket 交易引擎已连接');
                 
@@ -1474,9 +1525,12 @@ const AppContent: React.FC = () => {
                     }, 4000);
                 }
                 
-                // Try to reconnect every 2.5 seconds
+                // Exponential backoff reconnect (2.5s -> 5s -> 10s -> 20s -> max 30s + jitter)
                 clearTimeout(reconnectTimer);
-                reconnectTimer = setTimeout(connectWebSocket, 2500);
+                wsReconnectAttempts += 1;
+                const backoffDelay = Math.min(30000, 2500 * Math.pow(2, Math.max(0, wsReconnectAttempts - 1)));
+                const jitter = Math.floor(Math.random() * 1000);
+                reconnectTimer = setTimeout(connectWebSocket, backoffDelay + jitter);
             };
             
             ws.onerror = (error) => {
@@ -1485,11 +1539,14 @@ const AppContent: React.FC = () => {
             };
         };
 
-        // 🚀 非阻塞延迟 50ms 建立 WebSocket，保障首屏 DOM Paint 100% 秒级优先完成
-        const bootWsTimer = setTimeout(connectWebSocket, 50);
+        // 🚀 非阻塞错峰延迟 350ms 建立 WebSocket，保障首屏 DOM Paint 与网关启动余量
+        const bootWsTimer = setTimeout(connectWebSocket, 350);
 
         return () => {
             isIntentionalClose = true;
+            clearTimeout(bootForensicTimer);
+            clearTimeout(bootCrashTimer);
+            clearTimeout(bootLoadPosTimer);
             clearTimeout(bootWsTimer);
             clearInterval(heartbeatInterval);
             clearTimeout(reconnectTimer);
@@ -1527,12 +1584,12 @@ const AppContent: React.FC = () => {
                 }
             }
 
-            // 4. THROTTLE UI UPDATE: Max 2 times per second (500ms) when visible, 3000ms when hidden
-            // 🔒 按照生产规范，增加 500ms 节流，避免每个 Tick 都触发全界面 setState 渲染
+            // 4. THROTTLE UI UPDATE: Max 1 time per second (1000ms) when visible, 5000ms when hidden
+            // 后台逻辑线程 (simulatorRef.updateRealPrices / tick) 已在上一步全速更新，此处仅节流根组件 UI 广播以降低 GC 抖动与全树重渲染压力
             const now = Date.now();
             const isTabHidden = typeof document !== 'undefined' && document.hidden;
-            const throttleLimit = isTabHidden ? 3000 : 500;
-            if (now - lastUiUpdateRef.current > throttleLimit) {
+            const throttleLimit = isTabHidden ? 5000 : 1000;
+            if (Object.keys(normalized).length > 0 && now - lastUiUpdateRef.current > throttleLimit) {
                 lastUiUpdateRef.current = now;
                 const schedule = typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame : (fn: () => void) => setTimeout(fn, 0);
                 schedule(() => {
@@ -1639,6 +1696,10 @@ const AppContent: React.FC = () => {
             // AND it is currently enabled.
             if (modified && newStopLoss.fuseEnabled === true) {
                 newStopLoss.fuseEnabled = false;
+            }
+            if (newStopLoss.staircaseAntiLiqEnabled && newStopLoss.fuseEnabled) {
+                newStopLoss.fuseEnabled = false;
+                modified = true;
             }
 
             const newSystem = { ...prev.system };
@@ -3075,10 +3136,10 @@ const AppContent: React.FC = () => {
             });
         };
 
-        // Initial instant sync (100ms)
+        // Initial staggered sync (1500ms) to avoid boot request burst
         const timer = setTimeout(() => {
             fetchRealState(false, true, true);
-        }, 100);
+        }, 1500);
 
         // Adaptive fallback loop: 45s quiet reconciliation when UserDataStream WS is connected, 5s fast fallback if WS drops/errored
         let lastBinanceRestSyncAt = Date.now();
@@ -3403,7 +3464,7 @@ const AppContent: React.FC = () => {
 
         const initTimer = setTimeout(() => {
             fetchOkxState();
-        }, 500);
+        }, 2200);
         // Adaptive fallback loop: 20s reconciliation when OKX Private WS is healthy, 3s fast fallback if WS drops
         const interval = setInterval(() => {
             const wsHealthy = dualExchangeWsClient.isMainChannelConnected('OKX');
@@ -4685,9 +4746,9 @@ const AppContent: React.FC = () => {
         if (!isManualOp && customQty !== undefined && ratio !== undefined) {
             const currentPositions = simulatorRef.current ? simulatorRef.current.getPositions() : positions;
             
-            // 🔒 [震荡磨损保护熔断检查]
+            // 🔒 [震荡磨损保护熔断检查]（启动阶梯防爆换仓循环时自动失效）
             const maxAmpCount = Math.max(0, ...currentPositions.filter(p => normalizeSymbol(p.symbol) === cleanSymbol).map(p => p.amputationCount || 0));
-            if (settingsRef.current.stopLoss?.fuseEnabled && maxAmpCount >= (settingsRef.current.stopLoss?.maxHedgeRetries || 3)) {
+            if (!settingsRef.current.stopLoss?.staircaseAntiLiqEnabled && settingsRef.current.stopLoss?.fuseEnabled && maxAmpCount >= (settingsRef.current.stopLoss?.maxHedgeRetries || 3)) {
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog("WARNING", `🛡️ [震荡磨损保护熔断] ${cleanSymbol} 砍仓次数已达上限(${maxAmpCount}次)，停止继续砍仓！`);
                 }
@@ -5680,6 +5741,8 @@ const AppContent: React.FC = () => {
         const isRefillOrBOrder = req.purpose === 'OPEN_B' || req.purpose === 'ADD_B' || req.purpose === 'RESTORE_A';
         const isReopenOrder = req.purpose === 'REOPEN_A';
         const refPrice = priceRegistry.getPrice(cleanSymbol) || realPrices[cleanSymbol] || 0;
+        const stairCidPrefix = isOpen ? 'STR_' : isCutOrder ? 'AMP_S_' : 'CLS_S_';
+        const stairClientOrderId = `${stairCidPrefix}${cleanSymbol.slice(0, 8)}_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`.slice(0, 36);
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 25000);
@@ -5715,6 +5778,8 @@ const AppContent: React.FC = () => {
                         quantity: req.quantity,
                         amountUsdt: req.amountUsdt,
                         leverage: Math.max(1, Math.floor(req.leverage || 20)),
+                        clientOrderId: stairClientOrderId,
+                        isStaircaseOrder: true,
                         isHedge: isHedgeOrder,
                         isAmputation: isCutOrder,
                         isRefill: isRefillOrBOrder,
@@ -5736,12 +5801,23 @@ const AppContent: React.FC = () => {
                         : filledQty > 0 && avgPrice > 0
                             ? filledQty * avgPrice
                             : Number(req.amountUsdt || 0);
+                const orderIdStr = resData.orderId ? String(resData.orderId) : undefined;
+                if (orderIdStr && simulatorRef.current) {
+                    simulatorRef.current.registerExecutedOrderId(orderIdStr);
+                }
+                if (posExchange === 'OKX') {
+                    if (typeof (window as any).triggerOkxSync === 'function') {
+                        void (window as any).triggerOkxSync(false);
+                    }
+                } else if (typeof (window as any).triggerApiSync === 'function') {
+                    void (window as any).triggerApiSync(false, cleanSymbol, false, orderIdStr);
+                }
                 return {
                     success: true,
                     filledQty,
                     avgPrice,
                     filledAmountU: Math.round(filledAmountU * 100) / 100,
-                    orderId: resData.orderId ? String(resData.orderId) : undefined,
+                    orderId: orderIdStr,
                 };
             }
             return {
@@ -6693,8 +6769,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             }, 150);
         });
         const bgMonitorIngestTimer = window.setInterval(() => {
+            if (typeof document !== 'undefined' && document.hidden) return;
             fetchAndIngestBackendMonitorState();
-        }, 6000);
+        }, 12000);
 
         // 启动时错峰延迟同步开启中的侦察兵至服务端采集器，避免更新/重启首帧请求风暴触发 HTTP 429
         const runBootScoutSync = () => {
@@ -6755,7 +6832,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             bootSyncTimer = window.setTimeout(() => {
                 bootSyncTimer = null;
                 runBootScoutSync();
-            }, 1800);
+            }, 4500);
         }
 
         return () => {
@@ -8093,6 +8170,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             account={account}
                             positions={combinedPositions}
                             tradeLogs={tradeLogs}
+                            staircaseStates={simulatorRef.current?.staircaseSimBridge.getAllStates()}
                             realPrices={realPrices}
                             networkStatus={networkStatus}
                             isOnline={isOnline}
@@ -8111,7 +8189,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                                 setTradeLogSearchSymbol(symbol);
                                 setShowTradeLogModal(true);
                             }}
-                            hasHistory={() => tradeLogs.length > 0}
+                            hasHistory={() => Array.isArray(tradeLogs) && tradeLogs.length > 0}
                             manuallyClosedSymbols={manuallyClosedSymbols}
                             onClearPositions={handleBatchClose}
                             onClosePosition={handleClosePosition}

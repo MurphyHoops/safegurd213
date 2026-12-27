@@ -48,11 +48,36 @@ export const DomTrackerWidget: React.FC = () => {
     const [historyLogs, setHistoryLogs] = useState<DomHistoryRecord[]>([]);
     const [lastCleanTime, setLastCleanTime] = useState<string>('未清理');
 
-    const sampleDom = () => {
+    const sampleDom = (includeDetails: boolean = isOpen) => {
         if (typeof document === 'undefined') return;
         
         const total = document.getElementsByTagName('*').length;
         setTotalNodes(total);
+
+        const now = Date.now();
+        const timeStr = new Date(now).toLocaleTimeString([], { hour12: false });
+
+        if (!includeDetails) {
+            let status: 'NORMAL' | 'WARN' | 'DANGER' = 'NORMAL';
+            if (total > 25000) status = 'DANGER';
+            else if (total > 15000) status = 'WARN';
+            setHistoryLogs(prev => {
+                const last = prev[0];
+                if (!last || (now - last.timestamp >= 30000) || Math.abs(total - last.totalNodes) > 1000) {
+                    const newRec: DomHistoryRecord = {
+                        timestamp: now,
+                        timeStr,
+                        totalNodes: total,
+                        highestModule: last?.highestModule || '展开详情查看',
+                        highestCount: last?.highestCount || 0,
+                        status
+                    };
+                    return [newRec, ...prev].slice(0, 30);
+                }
+                return prev;
+            });
+            return;
+        }
 
         // 1. Overall Main Modules
         const list1Count = document.querySelectorAll('#module-list1 *').length;
@@ -181,8 +206,6 @@ export const DomTrackerWidget: React.FC = () => {
 
         // Find highest main module
         const highest = [...mainStats].filter(s => s.id !== 'module-global-base').sort((a, b) => b.count - a.count)[0];
-        const now = Date.now();
-        const timeStr = new Date(now).toLocaleTimeString([], { hour12: false });
         
         let status: 'NORMAL' | 'WARN' | 'DANGER' = 'NORMAL';
         if (total > 25000 || (highest && highest.count > 10000)) {
@@ -213,13 +236,13 @@ export const DomTrackerWidget: React.FC = () => {
     };
 
     useEffect(() => {
-        const timer = setTimeout(sampleDom, 0);
-        const interval = setInterval(sampleDom, 3000);
+        const timer = setTimeout(() => sampleDom(isOpen), 0);
+        const interval = setInterval(() => sampleDom(isOpen), isOpen ? 5000 : 15000);
         return () => {
             clearTimeout(timer);
             clearInterval(interval);
         };
-    }, []);
+    }, [isOpen]);
 
     const handleCleanDOM = () => {
         const res = deepCleanAndResetSystem();
@@ -384,7 +407,7 @@ export const DomTrackerWidget: React.FC = () => {
 
                             <div className="flex justify-between items-center text-[9px] text-slate-400 font-bold">
                                 <span>6 级选币流水线 DOM 分布</span>
-                                <button onClick={sampleDom} className="text-cyan-400 hover:underline flex items-center gap-0.5 cursor-pointer">
+                                <button onClick={() => sampleDom(true)} className="text-cyan-400 hover:underline flex items-center gap-0.5 cursor-pointer">
                                     <RefreshCw size={9} /> 刷新
                                 </button>
                             </div>

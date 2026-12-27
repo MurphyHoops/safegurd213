@@ -1565,7 +1565,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
                   </div>
 
                   <div className="space-y-1 max-h-52 overflow-y-auto custom-scrollbar">
-                    {activeMonitorTask.recentFilterLogs.length === 0 ? (
+                    {!Array.isArray(activeMonitorTask?.recentFilterLogs) || activeMonitorTask.recentFilterLogs.length === 0 ? (
                       <div className="text-slate-500 text-center py-3">
                         {activeMonitorTask.exchange === 'BINANCE' &&
                         activeMonitorTask.connectionMode === 'HIDDEN_API' &&
@@ -1605,7 +1605,7 @@ export const ScoutReportMonitorZone: React.FC<ScoutReportMonitorZoneProps> = ({
               <div className="pt-2 border-t border-slate-800/80 space-y-2">
                 <div className="font-bold text-slate-300">实时信号审计与执行流水</div>
                 <div className="max-h-48 overflow-y-auto space-y-1 font-mono text-[11px] custom-scrollbar">
-                  {storeState.logs.length === 0 ? (
+                  {!Array.isArray(storeState?.logs) || storeState.logs.length === 0 ? (
                     <div className="text-slate-500">暂无审计日志...</div>
                   ) : (
                     storeState.logs.slice(0, 50).map((log) => {

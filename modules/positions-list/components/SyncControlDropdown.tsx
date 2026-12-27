@@ -78,14 +78,17 @@ export const SyncControlDropdown: React.FC<SyncControlDropdownProps> = ({
     const candidateSymbols = React.useMemo(() => {
         const set = new Set<string>();
         // 优先加入当前持仓币种
-        activePositions.forEach(p => {
+        const safePositions = Array.isArray(activePositions) ? activePositions : [];
+        safePositions.forEach(p => {
+            if (!p) return;
             const sym = normalizeSymbol(p.symbol);
             if (sym) set.add(sym);
         });
         // 加入热门币种
         ['BTC', 'ETH', 'SOL', 'PEPE', 'DOGE', 'BNB'].forEach(s => set.add(s));
         // 从实时价格中提取前 30 个币
-        Object.keys(realPrices).slice(0, 30).forEach(s => {
+        const safePrices = realPrices && typeof realPrices === 'object' ? realPrices : {};
+        Object.keys(safePrices).slice(0, 30).forEach(s => {
             const sym = normalizeSymbol(s);
             if (sym) set.add(sym);
         });

@@ -4936,9 +4936,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
             <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 space-y-1">
               <div>
-                当前已挂载（{switchOrAddModal.existingTargets.length} 位）：{' '}
+                当前已挂载（{Array.isArray(switchOrAddModal.existingTargets) ? switchOrAddModal.existingTargets.length : 0} 位）：{' '}
                 <strong className="text-white">
-                  {switchOrAddModal.existingTargets.map((t) => t.nickname).join('、')}
+                  {(Array.isArray(switchOrAddModal.existingTargets) ? switchOrAddModal.existingTargets : []).map((t) => t.nickname).join('、')}
                 </strong>
               </div>
               <div className="text-[11px] text-slate-400">

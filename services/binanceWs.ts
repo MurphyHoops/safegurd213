@@ -5,6 +5,11 @@ import { priceRegistry } from './priceRegistry';
 import { recordBreadcrumb } from './monitor/monitorService';
 import { klineDailyStore } from './klineDailyStore';
 import { positionKlineStore } from './positionKlineStore';
+import {
+    clearApiRateLimit,
+    isApiRateLimited,
+    markApiRateLimited,
+} from '../src/utils/apiFetch';
 
 type PriceCallback = (prices: Record<string, number>) => void;
 type StatusCallback = (status: { isConnected: boolean, lastMessageTime: number }) => void;
@@ -89,14 +94,21 @@ export class BinanceWebSocket {
                         this.ws.send(JSON.stringify({ type: 'PING' }));
                     } catch (_) {}
                 }
-                // Keep Cloud Run container warm via lightweight HTTP health probe
-                if (typeof window !== 'undefined') {
+                // Keep Cloud Run container warm via lightweight HTTP health probe (respects shared 429 cooldown)
+                if (typeof window !== 'undefined' && !isApiRateLimited('health')) {
                     try {
-                        fetch('/api/health', { cache: 'no-store' }).then(() => {
-                            // If socket got disconnected, revive it once health is verified
-                            if (!this.isIntentionalClose && !this.isConnected && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
-                                this.currentUrlIndex = 0;
-                                this.connect();
+                        fetch('/api/health', { cache: 'no-store' }).then((res) => {
+                            if (res.status === 429) {
+                                markApiRateLimited('health', res, 15000, 90000);
+                                return;
+                            }
+                            if (res.ok) {
+                                clearApiRateLimit('health');
+                                // If socket got disconnected, revive it once health is verified
+                                if (!this.isIntentionalClose && !this.isConnected && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+                                    this.currentUrlIndex = 0;
+                                    this.connect();
+                                }
                             }
                         }).catch(() => {});
                     } catch (_) {}

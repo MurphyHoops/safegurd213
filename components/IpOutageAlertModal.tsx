@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldAlert, Copy, Check, Volume2, VolumeX, RefreshCw, AlertOctagon, Server, CheckCircle2 } from 'lucide-react';
 import { isIpInWhitelist } from '../services/ipWhitelistService';
+import {
+  clearApiRateLimit,
+  isApiRateLimited,
+  markApiRateLimited,
+} from '../src/utils/apiFetch';
 
 export interface IncidentStateData {
   status: 'HEALTHY' | 'IP_DRIFT_LOCK' | 'EXCHANGE_OUTAGE' | 'LOCAL_NETWORK_DOWN';
@@ -36,13 +41,31 @@ export const IpOutageAlertModal: React.FC<IpOutageAlertModalProps> = ({
     }
   }, [initialData]);
 
-  // Poll server for system incident status
+  // Poll server for system incident status (staggered boot + 20s interval + 429 backoff)
   useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    let consecutiveFail = 0;
+    let failCooldownUntil = 0;
+    const HEALTH_SCOPE = 'system-health';
+
     const fetchHealthStatus = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (isApiRateLimited(HEALTH_SCOPE) || Date.now() < failCooldownUntil) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/system/health');
+        if (res.status === 429) {
+          markApiRateLimited(HEALTH_SCOPE, res, 20000, 90000);
+          return;
+        }
         if (res.ok) {
+          clearApiRateLimit(HEALTH_SCOPE);
+          consecutiveFail = 0;
+          failCooldownUntil = 0;
           const json = await res.json();
+          if (cancelled) return;
           if (json && json.status && json.status !== 'HEALTHY') {
             setIncidentData(prev => {
               if (JSON.stringify(prev) === JSON.stringify(json)) return prev;
@@ -57,12 +80,24 @@ export const IpOutageAlertModal: React.FC<IpOutageAlertModalProps> = ({
               return null;
             });
           }
+        } else {
+          consecutiveFail += 1;
+          failCooldownUntil = Date.now() + Math.min(60000, 10000 * Math.pow(2, Math.max(0, consecutiveFail - 1)));
         }
-      } catch (_) {}
+      } catch (_) {
+        consecutiveFail += 1;
+        failCooldownUntil = Date.now() + Math.min(60000, 10000 * Math.pow(2, Math.max(0, consecutiveFail - 1)));
+      } finally {
+        inFlight = false;
+      }
     };
 
-    fetchHealthStatus();
-    const interval = setInterval(fetchHealthStatus, 4000);
+    const bootTimer = setTimeout(() => {
+      void fetchHealthStatus();
+    }, 3500);
+    const interval = setInterval(() => {
+      void fetchHealthStatus();
+    }, 20000);
 
     const handleCustomEvent = (e: any) => {
       if (e.detail) {
@@ -75,6 +110,8 @@ export const IpOutageAlertModal: React.FC<IpOutageAlertModalProps> = ({
     window.addEventListener('savior_system_incident', handleCustomEvent);
 
     return () => {
+      cancelled = true;
+      clearTimeout(bootTimer);
       clearInterval(interval);
       window.removeEventListener('savior_system_incident', handleCustomEvent);
     };

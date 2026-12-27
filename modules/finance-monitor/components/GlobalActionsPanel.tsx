@@ -13,6 +13,7 @@ import {
     MAX_IP_WHITELIST_SIZE,
     IP_WHITELIST_UPDATED_EVENT
 } from '../../../services/ipWhitelistService';
+import { fetchServerIpShared } from '../../../src/utils/apiFetch';
 
 interface Props {
     networkStatus: 'healthy' | 'delayed' | 'disconnected' | 'unknown';
@@ -61,13 +62,14 @@ export const GlobalActionsPanel: React.FC<Props> = ({
         );
     };
 
-    const fetchServerIp = async () => {
+    const fetchServerIp = async (force = false) => {
         setIsFetchingIp(true);
         try {
-            const res = await fetch('/api/server-ip');
-            const data = await res.json();
+            const data = await fetchServerIpShared(force);
             if (data && data.success && data.ip) {
                 setServerIp(data.ip);
+            } else if (data?.rateLimited) {
+                setServerIp(prev => prev || '限流退避中');
             } else {
                 setServerIp('获取失败');
             }
@@ -79,7 +81,10 @@ export const GlobalActionsPanel: React.FC<Props> = ({
     };
 
     useEffect(() => {
-        fetchServerIp();
+        const timer = window.setTimeout(() => {
+            void fetchServerIp(false);
+        }, 2500);
+        return () => window.clearTimeout(timer);
     }, []);
 
     const handleCopyIp = (e: React.MouseEvent) => {
@@ -171,7 +176,7 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                                     type="button"
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        fetchServerIp();
+                                        fetchServerIp(true);
                                     }}
                                     title="重新检测并刷新服务器出口 IP"
                                     className="p-0.5 rounded hover:bg-slate-700/60 text-slate-400 hover:text-cyan-300 transition-colors"
@@ -243,7 +248,7 @@ export const GlobalActionsPanel: React.FC<Props> = ({
                             onClick={() => {
                                 binanceWs.forceReconnect();
                                 binanceWs.fetchRestPrices();
-                                fetchServerIp();
+                                fetchServerIp(true);
                             }}
                             className="h-full text-[8.5px] bg-red-600 hover:bg-red-500 text-white px-2 py-0.5 rounded font-black flex items-center gap-1 transition-all shrink-0 animate-pulse active:scale-98"
                             title="立即修复网络与重连行情"

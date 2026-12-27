@@ -252,8 +252,24 @@ export const useGrandCrossing = (
       }
     };
   }, []);
-  // ⚡ Short-term in-memory K-line cache (3s TTL) to prevent duplicate network hits across concurrent timeframes
+  // ⚡ Short-term in-memory K-line cache (bounded LRU/TTL) to prevent unbounded heap growth across concurrent timeframes
   const klineMemCacheRef = useRef<Map<string, { data: KLine[]; time: number }>>(new Map());
+  const setKlineMemCache = (key: string, data: KLine[]) => {
+    const map = klineMemCacheRef.current;
+    const nowTs = Date.now();
+    // Refresh insertion order for lightweight LRU eviction
+    if (map.has(key)) map.delete(key);
+    map.set(key, { data, time: nowTs });
+    const MAX_MEM_CACHE_ENTRIES = 360;
+    if (map.size > MAX_MEM_CACHE_ENTRIES) {
+      for (const [k, v] of map.entries()) {
+        if (nowTs - v.time > 90_000 || map.size > MAX_MEM_CACHE_ENTRIES) {
+          map.delete(k);
+        }
+        if (map.size <= 300) break;
+      }
+    }
+  };
 
   const fetchKlinesForTf = async (
     rawSymbol: string,
@@ -312,7 +328,7 @@ export const useGrandCrossing = (
         takerBuyBaseVolume: parseFloat(k.takerBuyBaseVolume ?? k[9]) || undefined,
         takerBuyQuoteVolume: parseFloat(k.takerBuyQuoteVolume ?? k[10]) || undefined,
       }));
-      klineMemCacheRef.current.set(cacheKey, { data: klines, time: Date.now() });
+      setKlineMemCache(cacheKey, klines);
       return { klines, latency: 0 };
     }
 
@@ -331,7 +347,7 @@ export const useGrandCrossing = (
           takerBuyBaseVolume: parseFloat(k[9]) || undefined,
           takerBuyQuoteVolume: parseFloat(k[10]) || undefined,
         }));
-        klineMemCacheRef.current.set(cacheKey, { data: klines, time: Date.now() });
+        setKlineMemCache(cacheKey, klines);
         return { klines, latency: 0 };
       }
     }
@@ -342,7 +358,7 @@ export const useGrandCrossing = (
       if (fetch5mRes.klines && fetch5mRes.klines.length >= 2) {
         const synth10m = KLineSynthesizer.synthesize(fetch5mRes.klines, 10);
         if (synth10m.length >= Math.min(minRequiredHistory, 40)) {
-          klineMemCacheRef.current.set(cacheKey, { data: synth10m, time: Date.now() });
+          setKlineMemCache(cacheKey, synth10m);
           klineMultiTfStore.saveKlines(safeSymbol, '10m', synth10m);
           return { klines: synth10m, latency: Date.now() - fetchStart };
         }
@@ -423,7 +439,7 @@ export const useGrandCrossing = (
 
     const latency = Date.now() - fetchStart;
     if (fetchRes.data.length > 0) {
-      klineMemCacheRef.current.set(cacheKey, { data: fetchRes.data, time: Date.now() });
+      setKlineMemCache(cacheKey, fetchRes.data);
       // ⚡ REST 拉取新K线成功后，立即回写更新中央总线内存缓存 (klineDailyStore.getShortlistKlineSync 优先直读 klineMultiTfStore)
       klineMultiTfStore.saveKlines(safeSymbol, tf, fetchRes.data);
       return { klines: fetchRes.data, latency };
@@ -2667,6 +2683,24 @@ export const useGrandCrossing = (
       if (klines && klines.length > 0) {
         klineStoreRef.current.set(`${normSym}-${tf}`, klines);
         klineStoreRef.current.set(`${safeSym}-${tf}`, klines);
+        if (klineStoreRef.current.size > 1200) {
+          const activeSyms = new Set(candidatesRef.current.map(c => normalizeSymbol(c.symbol)));
+          for (const k of klineStoreRef.current.keys()) {
+            const sepIdx = k.lastIndexOf('-');
+            const sym = sepIdx > 0 ? k.slice(0, sepIdx) : k;
+            if (sym && !activeSyms.has(normalizeSymbol(sym))) {
+              klineStoreRef.current.delete(k);
+            }
+            if (klineStoreRef.current.size <= 1000) break;
+          }
+          // 若活跃集合本身仍超硬上限 1800，按插入顺序剔除最早项
+          if (klineStoreRef.current.size > 1800) {
+            for (const k of klineStoreRef.current.keys()) {
+              klineStoreRef.current.delete(k);
+              if (klineStoreRef.current.size <= 1500) break;
+            }
+          }
+        }
         klineMultiTfStore.saveKlines(symbol, tf, klines);
         scanStatsRef.current.ok += 1;
         scanStatsRef.current.perTfOk[tf] = (scanStatsRef.current.perTfOk[tf] || 0) + 1;

@@ -503,11 +503,27 @@ export function classifyAndBuildLifecycles(
         const hedgeLogs = chronoLogs.filter(isHedgeLogEntry);
         const cutLogs = chronoLogs.filter(isCutLogEntry);
         const refillLogs = chronoLogs.filter(isRefillLogEntry);
+        const hasHedgeExitReason = (l: TradeLog): boolean => {
+            const reason = l.exit_reason || '';
+            if (!reason) return false;
+            if (
+                l.status === 'OPEN' &&
+                !isHedgeLogEntry(l) &&
+                (
+                    reason.startsWith('阶梯防爆7节点全平重建') ||
+                    reason === '解套复开' ||
+                    reason.startsWith('平仓后自动复开')
+                )
+            ) {
+                return false;
+            }
+            return reason.includes('对冲') || reason.includes('解套') || reason.includes('断臂');
+        };
         const hasHedgeInCycle =
             hedgeLogs.length > 0 ||
             cutLogs.length > 0 ||
             activeLivePositions.some(p => p.isHedged || !!p.mainPositionId) ||
-            chronoLogs.some(l => everHedgedIds.has(l.entry_id) || l.exit_reason?.includes('对冲') || l.exit_reason?.includes('解套') || l.exit_reason?.includes('断臂'));
+            chronoLogs.some(l => everHedgedIds.has(l.entry_id) || hasHedgeExitReason(l));
 
         // 严格复用现有总盈利、总亏损、净盈利计算公式
         let grossProfit = 0;

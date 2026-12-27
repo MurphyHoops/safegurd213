@@ -19,6 +19,7 @@ export const AntiChasePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig, c
     const [searchTerm, setSearchTerm] = useState('');
     const [directionFilter, setDirectionFilter] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
     const [copied, setCopied] = useState(false);
+    const [showAllPool, setShowAllPool] = useState(false);
     const [isScanning, setIsScanning] = useState(false);
     const [pool, setPool] = usePersistedState<AntiChasePoolItem[]>('SCANNER_ANTI_CHASE_FILTERED_POOL', []);
     const isMountedRef = useRef(true);
@@ -609,7 +610,7 @@ export const AntiChasePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig, c
                             </div>
                         ) : (
                             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1">
-                                {filteredList.map((item, idx) => (
+                                {(showAllPool ? filteredList : filteredList.slice(0, 40)).map((item, idx) => (
                                     <div
                                         key={`${item.symbol}_${idx}`}
                                         className="bg-slate-950/80 hover:bg-slate-900 border border-slate-800/80 hover:border-red-500/40 rounded p-1 flex items-center justify-between text-[9px] transition-all group"
@@ -638,6 +639,15 @@ export const AntiChasePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig, c
                                         </div>
                                     </div>
                                 ))}
+                                {filteredList.length > 40 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowAllPool(p => !p)}
+                                        className="col-span-full py-0.5 rounded border border-red-700/50 bg-red-950/40 text-[9px] text-red-300 hover:bg-red-900/50 cursor-pointer"
+                                    >
+                                        {showAllPool ? '收起至40项' : `展开全部(${filteredList.length})`}
+                                    </button>
+                                )}
                             </div>
                         )}
                     </div>

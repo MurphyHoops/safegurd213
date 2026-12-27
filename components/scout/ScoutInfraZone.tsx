@@ -1890,8 +1890,8 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                                     balanceError: res.balanceError || res.accountBalance?.balanceError,
                                     okxProbeTrace: res.okxProbeTrace,
                                     lastProbeAt: res.timestamp,
-                                    positionsCount: res.detectedPositions.length,
-                                    message: `实时探测成功 · 识别持仓 ${res.detectedPositions.length} 个`,
+                                    positionsCount: Array.isArray(res?.detectedPositions) ? res.detectedPositions.length : 0,
+                                    message: `实时探测成功 · 识别持仓 ${Array.isArray(res?.detectedPositions) ? res.detectedPositions.length : 0} 个`,
                                   },
                                 }));
                               }}

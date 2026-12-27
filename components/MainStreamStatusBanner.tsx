@@ -21,16 +21,24 @@ const formatClockTime = (ts?: number): string => {
 };
 
 export const MainStreamStatusBanner: React.FC<Props> = ({ settings }) => {
-  const [channels, setChannels] = useState<WsChannelDiagnostic[]>(() =>
-    scoutRealtimeEventBus.getSnapshot().channels.filter((c) => c.accountRole === 'MAIN_ACCOUNT')
-  );
+  const [channels, setChannels] = useState<WsChannelDiagnostic[]>(() => {
+    const rawChannels = scoutRealtimeEventBus.getSnapshot()?.channels;
+    return Array.isArray(rawChannels)
+      ? rawChannels.filter((c) => c && c.accountRole === 'MAIN_ACCOUNT')
+      : [];
+  });
   const [syncingExchange, setSyncingExchange] = useState<'BINANCE' | 'OKX' | null>(null);
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const unsub = scoutRealtimeEventBus.subscribeDiagnostics((snap) => {
-      setChannels(snap.channels.filter((c) => c.accountRole === 'MAIN_ACCOUNT'));
+      const rawChannels = snap?.channels;
+      setChannels(
+        Array.isArray(rawChannels)
+          ? rawChannels.filter((c) => c && c.accountRole === 'MAIN_ACCOUNT')
+          : []
+      );
     });
     return () => {
       unsub();

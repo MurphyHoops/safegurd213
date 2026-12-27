@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { X, FileText, Activity, Clock, ArrowRight, ArrowLeft, Search, TrendingUp, TrendingDown, AlertCircle, Link, Shield, PieChart, BarChart2, History, RotateCcw, Layers, Banknote, List, LayoutGrid, Trash2, Brain } from 'lucide-react';
+import { X, FileText, Activity, Clock, ArrowRight, ArrowLeft, Search, TrendingUp, TrendingDown, AlertCircle, Link, Shield, PieChart, BarChart2, History, RotateCcw, Layers, Banknote, List, LayoutGrid, Trash2, Brain, Maximize2, Minimize2, ChevronLeft, ChevronRight } from 'lucide-react';
 import { TradeLog, SystemEvent, PositionSide, Position } from '../types';
 import { normalizeSymbol } from '../services/symbolUtils';
 import { getCoinChineseName, resolveSymbolFromInput } from '../services/coinNames';
@@ -946,18 +946,42 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
 
   // 🛡️ [DOM 节点防爆与分页截流]: 默认初始渲染前 60 条记录，向下滚动或点击按钮加载更多，杜绝海量 DOM 节点压垮浏览器
   const [displayLimit, setDisplayLimit] = useState(60);
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [expandedPageSize, setExpandedPageSize] = useState<number>(12); // 放大态默认每页展示 12 条 (>= 9 条)
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   useEffect(() => {
       setDisplayLimit(60);
+      setCurrentPage(1);
   }, [activeFilter, searchTerm, startTime, endTime, viewMode, selectedDebtId, selectedRecoveryId]);
 
+  useEffect(() => {
+      setCurrentPage(1);
+  }, [expandedPageSize, isExpanded]);
+
+  const isSummaryTableMode = (activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId);
+  const activeTotalCount = (viewMode === 'LIFECYCLE' && !isSummaryTableMode)
+      ? filteredLifecycleEntries.length
+      : sortedFilteredLogs.length;
+  const effectiveExpandedPageSize = expandedPageSize <= 0 ? Math.max(1, activeTotalCount) : expandedPageSize;
+  const expandedTotalPages = Math.max(1, Math.ceil(activeTotalCount / effectiveExpandedPageSize));
+  const safeCurrentPage = Math.min(currentPage, expandedTotalPages);
+
   const visibleSortedLogs = useMemo(() => {
+      if (isExpanded) {
+          const startIdx = (safeCurrentPage - 1) * effectiveExpandedPageSize;
+          return sortedFilteredLogs.slice(startIdx, startIdx + effectiveExpandedPageSize);
+      }
       return sortedFilteredLogs.slice(0, displayLimit);
-  }, [sortedFilteredLogs, displayLimit]);
+  }, [sortedFilteredLogs, displayLimit, isExpanded, safeCurrentPage, effectiveExpandedPageSize]);
 
   const visibleLifecycleEntries = useMemo(() => {
+      if (isExpanded) {
+          const startIdx = (safeCurrentPage - 1) * effectiveExpandedPageSize;
+          return filteredLifecycleEntries.slice(startIdx, startIdx + effectiveExpandedPageSize);
+      }
       return filteredLifecycleEntries.slice(0, displayLimit);
-  }, [filteredLifecycleEntries, displayLimit]);
+  }, [filteredLifecycleEntries, displayLimit, isExpanded, safeCurrentPage, effectiveExpandedPageSize]);
 
   const renderJson = (data: any) => {
       return (
@@ -1010,17 +1034,24 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-      <div className="bg-slate-900 border border-slate-700 rounded-lg shadow-2xl w-full max-w-6xl max-h-[90vh] flex flex-col">
+    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm ${isExpanded ? 'p-1.5 sm:p-2' : 'p-4'}`}>
+      <div className={`bg-slate-900 border border-slate-700 rounded-lg shadow-2xl w-full flex flex-col transition-all duration-150 ${isExpanded ? 'max-w-[98vw] h-[96vh] max-h-[96vh]' : 'max-w-6xl max-h-[90vh]'}`}>
         {/* Header */}
-        <div className="flex flex-col gap-4 p-4 border-b border-slate-800 bg-slate-950 rounded-t-lg">
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                    <div className="p-2 bg-indigo-900/30 rounded-full text-indigo-400 border border-indigo-500/30">
-                        <FileText size={20} />
+        <div className={`flex flex-col border-b border-slate-800 bg-slate-950 rounded-t-lg shrink-0 ${isExpanded ? 'gap-2 p-2.5' : 'gap-4 p-4'}`}>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2.5">
+                    <div className={`bg-indigo-900/30 rounded-full text-indigo-400 border border-indigo-500/30 ${isExpanded ? 'p-1.5' : 'p-2'}`}>
+                        <FileText size={isExpanded ? 16 : 20} />
                     </div>
                     <div>
-                        <h2 className="text-lg font-bold text-white">交易日志</h2>
+                        <div className="flex items-center gap-2">
+                            <h2 className={`${isExpanded ? 'text-base' : 'text-lg'} font-bold text-white`}>交易日志</h2>
+                            {searchTerm.trim() && (
+                                <span className="text-[11px] bg-cyan-950/70 text-cyan-300 border border-cyan-500/40 px-2 py-0.5 rounded font-mono font-bold">
+                                    当前币种/筛选: {searchTerm.trim()}
+                                </span>
+                            )}
+                        </div>
                         <div className="flex items-center gap-2 text-xs text-slate-500 flex-wrap">
                             <span>{viewMode === 'LIFECYCLE' ? `共 ${lifecycleEntries.length} 轮周期 (${tradeLogs.length} 条流水)` : `共 ${tradeLogs.length} 条记录`}</span>
                             <span className="text-slate-700">|</span>
@@ -1033,14 +1064,14 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                         </div>
                     </div>
                 </div>
-                <div className="flex items-center gap-4">
+                <div className="flex items-center gap-2.5 flex-wrap">
                     <div className="relative">
                         <input 
                             type="text" 
                             placeholder="搜索币种/ID..." 
                             value={searchTerm}
                             onChange={(e) => handleSearchChange(e.target.value)}
-                            className="bg-slate-800 border border-slate-700 rounded-full pl-8 pr-4 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 w-48"
+                            className="bg-slate-800 border border-slate-700 rounded-full pl-8 pr-4 py-1 text-xs text-white focus:outline-none focus:border-indigo-500 w-44 sm:w-48"
                         />
                         <Search size={12} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
                     </div>
@@ -1070,6 +1101,20 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                             <LayoutGrid size={13} />
                         </button>
                     </div>
+                    {/* 放大/还原日志记录切换按钮 */}
+                    <button
+                        type="button"
+                        onClick={() => setIsExpanded(prev => !prev)}
+                        className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 border cursor-pointer ${
+                            isExpanded
+                                ? 'bg-cyan-600 hover:bg-cyan-500 text-white border-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.28)]'
+                                : 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border-cyan-500/40 hover:border-cyan-400'
+                        }`}
+                        title={isExpanded ? '还原默认日志窗口与竖排列表视图' : '放大日志区域并切换横向紧凑排版（单页展示 9 条及以上，支持更多条数切换）'}
+                    >
+                        {isExpanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                        <span>{isExpanded ? '还原日志' : '放大日志'}</span>
+                    </button>
                     <div className="flex items-center gap-2">
                         {onRefresh && (
                             <button 
@@ -1094,16 +1139,16 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                 <Trash2 size={14} />
                             </button>
                         )}
-                        <button onClick={onClose} className="p-2 hover:bg-slate-800 rounded-full text-slate-400 hover:text-white">
-                            <X size={20} />
+                        <button onClick={onClose} className="p-1.5 hover:bg-slate-800 rounded-full text-slate-400 hover:text-white">
+                            <X size={18} />
                         </button>
                     </div>
                 </div>
             </div>
 
             {/* Filter Bar */}
-            <div className="flex flex-wrap items-center gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+            <div className={`flex flex-wrap items-center ${isExpanded ? 'gap-1.5' : 'gap-3'}`}>
+                <div className={`flex flex-wrap items-center ${isExpanded ? 'gap-1.5' : 'gap-2'}`}>
                     <FilterChip type="ALL" label="全部" icon={Layers} colorClass="bg-slate-700 text-white border-slate-500" activeFilter={activeFilter} handleFilterChange={handleFilterChange} />
                     <FilterChip type="NEW_OPEN" label="新开仓" icon={Activity} colorClass="bg-indigo-900/40 text-indigo-400 border-indigo-500/30" activeFilter={activeFilter} handleFilterChange={handleFilterChange} />
                     <FilterChip type="OPEN" label="全部开仓" icon={Activity} colorClass="bg-blue-900/40 text-blue-400 border-blue-500/30" activeFilter={activeFilter} handleFilterChange={handleFilterChange} />
@@ -1117,7 +1162,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                     <FilterChip type="HEDGE" label="对冲中" icon={Shield} colorClass="bg-indigo-900/40 text-indigo-400 border-indigo-500/30" activeFilter={activeFilter} handleFilterChange={handleFilterChange} />
                 </div>
 
-                <div className="flex items-center gap-2 bg-slate-800/50 p-1.5 rounded-lg border border-slate-700/50">
+                <div className="flex items-center gap-2 bg-slate-800/50 p-1 rounded-lg border border-slate-700/50">
                     <Clock size={14} className="text-slate-500 ml-1" />
                     <input 
                         type="datetime-local" 
@@ -1150,16 +1195,16 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                             setSelectedLifecycle(null);
                             handleFilterChange('ALL');
                         }}
-                        className="flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold transition-all border border-slate-500/50 bg-slate-800 text-slate-100 hover:bg-slate-700 active:scale-95 shadow-lg"
+                        className={`flex items-center gap-1.5 rounded-full text-xs font-bold transition-all border border-slate-500/50 bg-slate-800 text-slate-100 hover:bg-slate-700 active:scale-95 shadow-lg ${isExpanded ? 'px-3 py-1' : 'px-4 py-1.5'}`}
                     >
-                        <ArrowLeft size={14} />
+                        <ArrowLeft size={13} />
                         <span>返回主页</span>
                     </button>
                     <button 
                         onClick={onClose}
-                        className="flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold transition-all border border-red-500/50 bg-red-900/50 text-red-100 hover:bg-red-800/80 active:scale-95 shadow-lg"
+                        className={`flex items-center gap-1.5 rounded-full text-xs font-bold transition-all border border-red-500/50 bg-red-900/50 text-red-100 hover:bg-red-800/80 active:scale-95 shadow-lg ${isExpanded ? 'px-3 py-1' : 'px-4 py-1.5'}`}
                     >
-                        <X size={14} />
+                        <X size={13} />
                         <span>退出</span>
                     </button>
                 </div>
@@ -1182,16 +1227,16 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                 handleSearchChange('');
                             }
                         }}
-                        className="flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold transition-all border border-indigo-500/50 bg-indigo-500/20 text-indigo-100 hover:bg-indigo-500/40 shadow-[0_0_15px_rgba(99,102,241,0.2)] active:scale-95 animate-pulse"
+                        className={`flex items-center gap-1.5 rounded-full text-xs font-bold transition-all border border-indigo-500/50 bg-indigo-500/20 text-indigo-100 hover:bg-indigo-500/40 shadow-[0_0_15px_rgba(99,102,241,0.2)] active:scale-95 animate-pulse ${isExpanded ? 'px-3 py-1' : 'px-4 py-1.5'}`}
                     >
-                        <ArrowLeft size={14} className="text-white" />
+                        <ArrowLeft size={13} className="text-white" />
                         <span>返回上一级</span>
                     </button>
                 )}
             </div>
 
             {/* Stats Summary Bar */}
-            <div className="flex items-center gap-6 px-4 py-3 bg-slate-900/50 rounded border border-slate-800 text-xs overflow-x-auto whitespace-nowrap scrollbar-hide">
+            <div className={`flex items-center bg-slate-900/50 rounded border border-slate-800 text-xs overflow-x-auto whitespace-nowrap scrollbar-hide ${isExpanded ? 'gap-4 px-3 py-1.5' : 'gap-6 px-4 py-3'}`}>
                 <div className={`flex flex-col transition-all ${activeFilter === 'ALL' ? 'scale-105 ring-1 ring-indigo-500/30 bg-indigo-500/5 p-1 rounded' : 'opacity-70'}`}>
                     <span className="text-[10px] text-slate-500 font-bold uppercase flex items-center gap-1">
                         <Layers size={10} /> 当前盈亏
@@ -1373,18 +1418,458 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                     </table>
                  </div>
              ) : (
-                <div 
-                    onScroll={(e) => {
-                        const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
-                        const activeTotalLen = (viewMode === 'LIFECYCLE' && !((activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)))
-                            ? filteredLifecycleEntries.length
-                            : sortedFilteredLogs.length;
-                        if (scrollHeight - scrollTop - clientHeight < 150 && displayLimit < activeTotalLen) {
-                            setDisplayLimit(prev => Math.min(prev + 60, activeTotalLen));
-                        }
-                    }}
-                    className={`flex-1 overflow-y-auto ${selectedLog ? 'w-2/3 border-r border-slate-800 hidden md:block' : 'w-full'}`}
-                >
+                <div className={`flex-1 flex flex-col overflow-hidden ${selectedLog ? 'w-2/3 border-r border-slate-800 hidden md:flex' : 'w-full'}`}>
+                    <div 
+                        onScroll={(e) => {
+                            if (isExpanded) return;
+                            const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
+                            const activeTotalLen = (viewMode === 'LIFECYCLE' && !isSummaryTableMode)
+                                ? filteredLifecycleEntries.length
+                                : sortedFilteredLogs.length;
+                            if (scrollHeight - scrollTop - clientHeight < 150 && displayLimit < activeTotalLen) {
+                                setDisplayLimit(prev => Math.min(prev + 60, activeTotalLen));
+                            }
+                        }}
+                        className="flex-1 overflow-y-auto custom-scrollbar"
+                    >
+                    {isExpanded && !isSummaryTableMode ? (
+                        <div className="w-full text-xs text-slate-300">
+                            {/* 放大模式横向紧凑表头 */}
+                            <div className={`sticky top-0 z-10 bg-slate-950/95 backdrop-blur-md border-b border-slate-800 px-3 py-1.5 flex items-center gap-3 text-[11px] font-bold text-slate-400 ${selectedLog ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'}`}>
+                                <button
+                                    type="button"
+                                    onClick={() => setListSortConfig(p => ({ key: 'TIME', direction: p.key === 'TIME' && p.direction === 'DESC' ? 'ASC' : 'DESC' }))}
+                                    className="flex items-center gap-1 hover:text-white cursor-pointer shrink-0 xl:w-[275px]"
+                                >
+                                    <span>时间与状态标签</span>
+                                    <span className={`text-[10px] ${listSortConfig.key === 'TIME' ? 'text-indigo-400' : 'text-slate-600'}`}>
+                                        {listSortConfig.key === 'TIME' ? (listSortConfig.direction === 'DESC' ? '↓' : '↑') : '↕'}
+                                    </span>
+                                </button>
+                                <div className="shrink-0 xl:w-[400px]">身份 / 方向 / 仓位 / 时长</div>
+                                <button
+                                    type="button"
+                                    onClick={() => setListSortConfig(p => ({ key: 'AMOUNT', direction: p.key === 'AMOUNT' && p.direction === 'DESC' ? 'ASC' : 'DESC' }))}
+                                    className="flex items-center gap-1 hover:text-white cursor-pointer shrink-0 xl:w-[375px]"
+                                >
+                                    <span>数值与盈亏明细</span>
+                                    <span className={`text-[10px] ${listSortConfig.key === 'AMOUNT' ? 'text-indigo-400' : 'text-slate-600'}`}>
+                                        {listSortConfig.key === 'AMOUNT' ? (listSortConfig.direction === 'DESC' ? '↓' : '↑') : '↕'}
+                                    </span>
+                                </button>
+                                <div className="flex-1 min-w-[200px]">归档状态与触发原因</div>
+                                <div className="shrink-0 text-right w-20">操作</div>
+                            </div>
+
+                            {/* 放大模式：周期合并 横向左右并排紧凑行 */}
+                            {viewMode === 'LIFECYCLE' && (
+                                <div className="divide-y divide-slate-800/70">
+                                    {visibleLifecycleEntries.map((entry, idx) => {
+                                        const isSelected = selectedLifecycle?.id === entry.id;
+                                        return (
+                                            <div
+                                                key={`lc-exp-${entry.id}-${idx}`}
+                                                className={`relative px-3 py-1.5 flex items-center gap-x-3 gap-y-1 transition-colors ${selectedLog ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'} ${isSelected ? 'bg-indigo-900/35' : 'hover:bg-slate-800/35'} ${entry.hasHedgeInCycle ? 'bg-indigo-900/10' : ''}`}
+                                            >
+                                                {entry.hasHedgeInCycle && <div className="absolute left-0 top-0 bottom-0 w-1 bg-indigo-500/60" />}
+                                                {/* 1. 时间与状态标签（左右并排） */}
+                                                <div className="flex items-center gap-1.5 shrink-0 xl:w-[275px] flex-wrap">
+                                                    <span className={`font-mono font-bold whitespace-nowrap ${entry.isActiveCycle ? 'text-emerald-300' : 'text-red-300'}`}>
+                                                        {new Date(entry.isActiveCycle ? entry.entryTimestamp : (entry.exitTimestamp || entry.entryTimestamp)).toLocaleString()}
+                                                    </span>
+                                                    <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${entry.actionBadgeClass}`}>{entry.actionLabel}</span>
+                                                    {!entry.isActiveCycle && (
+                                                        <span className="text-[10px] text-slate-500 font-mono whitespace-nowrap">
+                                                            (开 {new Date(entry.entryTimestamp).toLocaleTimeString('zh-CN', { hour12: false })})
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {/* 2. 身份 / 方向 / 仓位 / 时长（左右并排） */}
+                                                <div className="flex items-center gap-1.5 shrink-0 xl:w-[400px] flex-wrap">
+                                                    <span
+                                                        className="font-bold text-slate-100 cursor-pointer hover:text-indigo-400 transition-colors whitespace-nowrap"
+                                                        onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                    >
+                                                        {entry.symbol}
+                                                        {getCoinChineseName(entry.symbol) && (
+                                                            <span className="text-[10px] text-amber-300/80 font-normal ml-0.5">({getCoinChineseName(entry.symbol)})</span>
+                                                        )}
+                                                    </span>
+                                                    <button
+                                                        onClick={(e) => { e.stopPropagation(); handleSearchChange(entry.symbol); handleFilterChange('ALL'); setViewMode('RAW'); }}
+                                                        className="p-0.5 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all"
+                                                        title="切换原始逐笔流水"
+                                                    >
+                                                        <Clock size={11} />
+                                                    </button>
+                                                    <span className={`font-bold whitespace-nowrap ${entry.direction === PositionSide.LONG ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                        {entry.direction}
+                                                    </span>
+                                                    {entry.hasHedgeInCycle && (
+                                                        <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-indigo-900/40 text-indigo-300 border border-indigo-500/30 text-[9px] font-bold whitespace-nowrap">
+                                                            <Shield size={8} /> 对冲周期
+                                                        </span>
+                                                    )}
+                                                    {entry.timeframe && (
+                                                        <button
+                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                            className="px-1.5 py-0.5 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-[10px] font-bold hover:bg-indigo-600 hover:text-white transition-all whitespace-nowrap"
+                                                        >
+                                                            {formatTimeframe(entry.timeframe)}
+                                                        </button>
+                                                    )}
+                                                    <span className="text-[10px] bg-slate-800 text-slate-300 px-1 py-0.5 rounded border border-slate-700 whitespace-nowrap">
+                                                        {entry.cycleLogs.length}笔
+                                                        {entry.hedgeCount > 0 ? ` 冲×${entry.hedgeCount}` : ''}
+                                                        {entry.cutCount > 0 ? ` 砍×${entry.cutCount}` : ''}
+                                                        {entry.refillCount > 0 ? ` 补×${entry.refillCount}` : ''}
+                                                    </span>
+                                                    <span className="font-mono text-[11px] whitespace-nowrap text-slate-200">
+                                                        {entry.isActiveCycle ? (
+                                                            <>开 <span className="font-bold">{entry.costUsdt.toFixed(2)} U</span>{entry.closeTurnoverUsdt > 0 ? <span className="text-amber-300/90 ml-1">已平 {entry.closeTurnoverUsdt.toFixed(2)} U</span> : null}</>
+                                                        ) : (
+                                                            <><span className="text-amber-300 font-bold">平 {entry.closeTurnoverUsdt.toFixed(2)} U</span><span className="text-slate-400 ml-1">/ 本 {entry.costUsdt.toFixed(2)} U</span></>
+                                                        )}
+                                                    </span>
+                                                    <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                                                        时长:{getDuration(entry.entryTimestamp, entry.isActiveCycle ? undefined : entry.exitTimestamp)}
+                                                    </span>
+                                                </div>
+
+                                                {/* 3. 数值与盈亏明细（左右并排，不截断数字） */}
+                                                <div className="flex items-center gap-2 shrink-0 xl:w-[375px] font-mono flex-wrap">
+                                                    <span className="text-[11px] text-slate-300 whitespace-nowrap">
+                                                        {entry.entryPrice > 0 ? entry.entryPrice.toFixed(8) : '-'}
+                                                        <span className="text-slate-500 mx-1">→</span>
+                                                        {entry.exitPrice > 0 ? entry.exitPrice.toFixed(8) : '-'}
+                                                    </span>
+                                                    <span className={`font-bold whitespace-nowrap ${entry.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                        {entry.netProfit > 0 ? '+' : ''}{entry.netProfit.toFixed(2)} U
+                                                        <span className="text-[10px] font-normal ml-1 opacity-90">
+                                                            ({entry.roePercent > 0 ? '+' : ''}{entry.roePercent.toFixed(2)}%)
+                                                        </span>
+                                                    </span>
+                                                    {entry.hasHedgeInCycle && (entry.grossProfit > 0 || entry.totalLoss > 0) && (
+                                                        <span className="text-[10px] whitespace-nowrap text-slate-400">
+                                                            <span className="text-emerald-500">+{entry.grossProfit.toFixed(2)}</span>
+                                                            <span className="mx-0.5">/</span>
+                                                            <span className="text-red-400">-{entry.totalLoss.toFixed(2)}</span>
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {/* 4. 归档状态与触发原因（左右并排） */}
+                                                <div className="flex-1 min-w-[200px] flex items-center gap-1.5 min-w-0">
+                                                    {entry.isActiveCycle ? (
+                                                        <span className="shrink-0 text-[10px] bg-emerald-900/30 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-500/30 font-bold animate-pulse whitespace-nowrap">
+                                                            运行中
+                                                        </span>
+                                                    ) : (
+                                                        <span className="shrink-0 text-[10px] text-emerald-400 bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/25 font-medium whitespace-nowrap">
+                                                            {entry.hasHedgeInCycle && entry.netProfit >= 0 ? '【已解套归档】' : '【已完结周期】'}
+                                                        </span>
+                                                    )}
+                                                    <span className="text-[11px] text-slate-300 bg-slate-800/60 px-1.5 py-0.5 rounded border border-slate-700/60 truncate" title={entry.reasonSummary}>
+                                                        {entry.reasonSummary || '-'}
+                                                    </span>
+                                                </div>
+
+                                                {/* 5. 操作 */}
+                                                <div className="shrink-0 flex items-center justify-end gap-2 ml-auto">
+                                                    <button
+                                                        onClick={() => {
+                                                            setSelectedLifecycle(entry);
+                                                            setSelectedLog(entry.representativeLog);
+                                                        }}
+                                                        className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1 whitespace-nowrap font-bold"
+                                                    >
+                                                        详情 <ArrowRight size={12} />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                    {filteredLifecycleEntries.length === 0 && (
+                                        <div className="text-center py-10 text-slate-600">没有符合筛选条件的周期记录</div>
+                                    )}
+                                </div>
+                            )}
+
+                            {/* 放大模式：原始逐笔 横向左右并排紧凑行 */}
+                            {viewMode === 'RAW' && (
+                                <div className="divide-y divide-slate-800/70">
+                                    {visibleSortedLogs.map((log, idx) => {
+                                        const isSafeClear = log.exit_reason?.includes('防爆安全') || log.exit_reason?.includes('解套');
+                                        const prevLog = visibleSortedLogs[idx - 1];
+                                        const nextLog = visibleSortedLogs[idx + 1];
+                                        const isGrouped = selectedRecoveryId && isSafeClear && (
+                                            (prevLog && (prevLog.main_entry_id === log.entry_id || prevLog.parent_entry_id === log.entry_id || prevLog.entry_id === log.main_entry_id || prevLog.entry_id === log.parent_entry_id)) ||
+                                            (nextLog && (nextLog.main_entry_id === log.entry_id || nextLog.parent_entry_id === log.entry_id || nextLog.entry_id === log.main_entry_id || nextLog.entry_id === log.parent_entry_id))
+                                        );
+                                        const safeEntryId = log.entry_id || 'id';
+                                        const safeTime = isNaN(Number(log.exit_timestamp)) ? (isNaN(Number(log.entry_timestamp)) ? idx : log.entry_timestamp) : log.exit_timestamp;
+                                        const uniqueKey = `log-exp-${safeEntryId}-${log.status || 'status'}-${safeTime}-${idx}`;
+
+                                        const classified = getLogClassification(log);
+                                        const isClosed = log.status === 'CLOSED';
+                                        const isRefill = classified ? classified.isRefill : isRefillLogEntry(log);
+                                        const isCut = classified ? classified.isCut : isCutLogEntry(log);
+                                        const isHedgeSide = classified ? classified.isHedgeSide : isHedgeLogEntry(log);
+                                        const hasEverTriggeredHedge = classified ? classified.isHedgeCycle : false;
+                                        const activePos = log.status === 'OPEN'
+                                            ? (classified?.matchedLivePosition || positions.find(p => p.entryId === log.entry_id || (log.binance_order_id && p.entryId?.endsWith(`_${log.binance_order_id}`)) || (normalizeSymbol(p.symbol) === normalizeSymbol(log.symbol) && p.side === log.direction && (p.amount || 0) > 0)))
+                                            : undefined;
+                                        const currentPrice = activePos ? activePos.markPrice : (log.exit_price || log.entry_price || 0);
+                                        const realizedPnL = getAccurateLogPnL(log);
+                                        const realizedPnLPct = getAccurateLogPnLPct(log);
+                                        const canShowRunning = classified ? classified.canShowRunning : (!isClosed && !isRefill && !isCut && !!activePos);
+                                        const isCompletedCycle = classified ? classified.isCycleSettled : isClosed;
+                                        const isFinalCloseRecord = classified ? (classified.role === 'MAIN_CLOSE' || classified.role === 'HEDGE_CLOSE') : (isClosed && !isCut && !isRefill);
+                                        const hedgeCycleStats = (hasEverTriggeredHedge && classified) ? classified.cycleStats : null;
+                                        const actionLabel = classified?.actionLabel || (isClosed ? '已平仓结算' : '已开仓归档');
+                                        const actionBadgeClass = classified?.actionBadgeClass || 'bg-slate-800 text-slate-300 border-slate-700';
+
+                                        const displayReason = isClosed
+                                            ? (log.exit_reason || log.events?.[0]?.reason || (log.profit_usdt !== undefined && log.profit_usdt >= 0 ? '止盈平仓' : '止损平仓'))
+                                            : (log.exit_reason || log.events?.[0]?.reason || (isHedgeSide ? '防爆对冲开仓' : '初始开仓进场'));
+
+                                        const rawValueText = (() => {
+                                            if (isClosed) {
+                                                const effectiveSliceCost = getEffectiveSliceCostUsdt(log);
+                                                const closeTurnover = getCloseTurnoverUsdt(log);
+                                                const closedQty = getClosedLogQty(log);
+                                                return (
+                                                    <span className="font-mono text-[11px] whitespace-nowrap">
+                                                        <span className="text-amber-300 font-bold">平 {closeTurnover.toFixed(2)} U</span>
+                                                        <span className="text-slate-400 ml-1">/ 本 {effectiveSliceCost.toFixed(2)} U</span>
+                                                        {closedQty > 0 && <span className="text-blue-400/85 ml-1">量 {closedQty.toFixed(4)}</span>}
+                                                    </span>
+                                                );
+                                            }
+                                            const legRemaining = (!isRefill && !isCut && !log.parent_entry_id) ? classified?.hedgeRemainingDisplay : undefined;
+                                            if (legRemaining?.hasPartialCutWithRemaining) {
+                                                return (
+                                                    <span className="font-mono text-[11px] whitespace-nowrap text-slate-200">
+                                                        <span className="text-amber-300 mr-0.5">余</span>
+                                                        <span className="font-bold">{legRemaining.primaryText}</span>
+                                                        <span className="text-orange-300/90 ml-1">({legRemaining.cutNoteText})</span>
+                                                    </span>
+                                                );
+                                            }
+                                            let usdtVal = 0;
+                                            if (isRefill || isCut || !!log.parent_entry_id) {
+                                                usdtVal = (log.cost_usdt !== undefined && log.cost_usdt > 0)
+                                                    ? log.cost_usdt
+                                                    : ((log.current_amount !== undefined && log.entry_price) ? (log.current_amount * log.entry_price) : (log.cost_usdt ?? 0));
+                                            } else if (log.cost_usdt !== undefined && log.cost_usdt > 0) {
+                                                usdtVal = log.cost_usdt;
+                                            } else if (activePos && log.status === 'OPEN') {
+                                                usdtVal = (activePos.amount ?? 0) * (activePos.entryPrice || log.entry_price || 1);
+                                            } else if (log.status === 'OPEN' && log.current_amount !== undefined && log.entry_price) {
+                                                usdtVal = log.current_amount * log.entry_price;
+                                            } else {
+                                                usdtVal = log.cost_usdt ?? 0;
+                                            }
+                                            const qtyVal = (isRefill || isCut || !!log.parent_entry_id)
+                                                ? log.current_amount
+                                                : ((activePos && log.status === 'OPEN') ? activePos.amount : log.current_amount);
+                                            return (
+                                                <span className="font-mono text-[11px] whitespace-nowrap text-slate-200">
+                                                    <span className="text-cyan-300/90 mr-0.5">{isRefill ? '加' : '开'}</span>
+                                                    <span className="font-bold">{usdtVal.toFixed(2)} U</span>
+                                                    {qtyVal !== undefined && qtyVal !== null && (
+                                                        <span className="text-slate-400 ml-1">量 {qtyVal.toFixed(4)}</span>
+                                                    )}
+                                                </span>
+                                            );
+                                        })();
+
+                                        const statusTag = isClosed ? (
+                                            isCut
+                                                ? '【砍仓已执行】'
+                                                : (!isCompletedCycle
+                                                    ? '【正在对冲中】'
+                                                    : (hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0 ? '【防爆周期已解套完结】' : '【已完结仓位】'))
+                                        ) : isRefill ? '【补仓已执行·流水】'
+                                          : canShowRunning ? '【当前进行中】'
+                                          : isCompletedCycle ? (hasEverTriggeredHedge && hedgeCycleStats && hedgeCycleStats.netProfit >= 0 ? '【防爆周期已解套完结】' : '【已完结归档】')
+                                          : (classified?.statusText ? `【${classified.statusText}】` : '【已归档】');
+
+                                        return (
+                                            <div
+                                                key={uniqueKey}
+                                                className={`relative px-3 py-1.5 flex items-center gap-x-3 gap-y-1 transition-colors ${selectedLog ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'} ${selectedLog === log ? 'bg-indigo-900/35' : 'hover:bg-slate-800/35'} ${isGrouped ? 'bg-indigo-900/10' : ''} ${!!log.main_entry_id ? 'bg-blue-900/10' : ''} ${!!log.parent_entry_id ? 'bg-purple-900/10' : ''}`}
+                                            >
+                                                {isGrouped && <div className="absolute left-0 top-0 bottom-0 w-1 bg-indigo-500/50" />}
+                                                {!!log.main_entry_id && <div className="absolute left-1 top-0 bottom-0 w-1 bg-blue-500/50" />}
+                                                {!!log.parent_entry_id && <div className="absolute left-2 top-0 bottom-0 w-1 bg-purple-500/50" />}
+
+                                                {/* 1. 时间与状态标签（横向左右并排） */}
+                                                <div className="flex items-center gap-1.5 shrink-0 xl:w-[275px] flex-wrap">
+                                                    <span className={`font-mono font-bold whitespace-nowrap ${isClosed ? 'text-red-300' : 'text-emerald-300'}`}>
+                                                        {new Date(isClosed ? (log.exit_timestamp || Date.now()) : log.entry_timestamp).toLocaleString()}
+                                                    </span>
+                                                    <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${actionBadgeClass}`}>
+                                                        {actionLabel}
+                                                    </span>
+                                                    {!isClosed && (
+                                                        isRefill ? (
+                                                            <span className="text-[10px] text-blue-300 bg-blue-950/60 px-1.5 py-0.5 rounded border border-blue-500/30 font-medium whitespace-nowrap">已执行</span>
+                                                        ) : canShowRunning ? (
+                                                            <span className="text-[10px] text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-500/30 font-bold whitespace-nowrap">进行中</span>
+                                                        ) : (
+                                                            <span className={`text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap ${classified?.statusText === '正在对冲中' ? (classified?.statusBadgeClass || 'bg-indigo-900/40 text-indigo-300 border-indigo-500/30 font-bold') : 'text-slate-400 bg-slate-800 border-slate-700'}`}>
+                                                                {classified?.statusText || '历史'}
+                                                            </span>
+                                                        )
+                                                    )}
+                                                </div>
+
+                                                {/* 2. 身份 / 方向 / 仓位 / 时长（横向左右并排） */}
+                                                <div className="flex items-center gap-1.5 shrink-0 xl:w-[400px] flex-wrap">
+                                                    <span
+                                                        className="font-bold text-slate-100 cursor-pointer hover:text-indigo-400 transition-colors whitespace-nowrap"
+                                                        onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                    >
+                                                        {log.symbol}
+                                                        {getCoinChineseName(log.symbol) && (
+                                                            <span className="text-[10px] text-amber-300/80 font-normal ml-0.5">({getCoinChineseName(log.symbol)})</span>
+                                                        )}
+                                                    </span>
+                                                    <button
+                                                        onClick={(e) => { e.stopPropagation(); handleSearchChange(log.symbol); handleFilterChange('ALL'); setViewMode('RAW'); }}
+                                                        className="p-0.5 hover:bg-slate-700 rounded text-slate-500 hover:text-blue-400 transition-all"
+                                                        title="查看流水"
+                                                    >
+                                                        <Clock size={11} />
+                                                    </button>
+                                                    <span className="text-[10px] text-slate-500 font-mono whitespace-nowrap">#{String(log.entry_id || '').slice(-6)}</span>
+                                                    <span className={`font-bold whitespace-nowrap ${log.direction === PositionSide.LONG ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                        {log.direction}
+                                                    </span>
+                                                    {isRefill ? (
+                                                        <span className="px-1.5 py-0.5 rounded bg-blue-900/40 text-blue-300 border border-blue-500/30 text-[10px] font-bold whitespace-nowrap">
+                                                            🔄 {isHedgeSide ? '对冲补仓' : '原仓补仓'}
+                                                        </span>
+                                                    ) : isCut ? (
+                                                        <span className="px-1.5 py-0.5 rounded bg-orange-900/40 text-orange-300 border border-orange-500/30 text-[10px] font-bold whitespace-nowrap">
+                                                            ✂️ {isHedgeSide ? '对冲砍仓' : '原仓砍仓'}
+                                                        </span>
+                                                    ) : isHedgeSide ? (
+                                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-purple-900/30 text-purple-300 border border-purple-500/30 text-[10px] font-bold whitespace-nowrap">
+                                                            <Shield size={9} /> 防爆对冲
+                                                        </span>
+                                                    ) : hasEverTriggeredHedge ? (
+                                                        <span className="px-1.5 py-0.5 rounded bg-indigo-900/30 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold whitespace-nowrap">
+                                                            ⚓ 原仓位
+                                                        </span>
+                                                    ) : null}
+                                                    {log.timeframe && (
+                                                        <button
+                                                            onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                            className="px-1.5 py-0.5 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-[10px] font-bold hover:bg-indigo-600 hover:text-white transition-all whitespace-nowrap"
+                                                        >
+                                                            {formatTimeframe(log.timeframe)}
+                                                        </button>
+                                                    )}
+                                                    {rawValueText}
+                                                    {((isClosed && !isCut) || canShowRunning) && (
+                                                        <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                                                            时长:{getDuration(log.entry_timestamp, isClosed ? log.exit_timestamp : undefined)}
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                {/* 3. 数值与盈亏明细（横向左右并排，完整保留数字） */}
+                                                <div className="flex items-center gap-2 shrink-0 xl:w-[375px] font-mono flex-wrap">
+                                                    <span className="text-[11px] text-slate-300 whitespace-nowrap">
+                                                        {(log.entry_price ?? 0).toFixed(8)}
+                                                        <span className="text-slate-500 mx-1">→</span>
+                                                        {currentPrice > 0 ? currentPrice.toFixed(8) : '-'}
+                                                    </span>
+                                                    {isClosed ? (
+                                                        (isFinalCloseRecord && hasEverTriggeredHedge && hedgeCycleStats) ? (
+                                                            <span className="flex items-center gap-1.5 whitespace-nowrap">
+                                                                <span className={`font-bold ${realizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                                    {realizedPnL > 0 ? '+' : ''}{realizedPnL.toFixed(2)} U
+                                                                    <span className="text-[10px] font-normal ml-0.5">({realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%)</span>
+                                                                </span>
+                                                                <span className="text-[10px] text-slate-400">
+                                                                    周期净:<span className={`font-bold ml-0.5 ${hedgeCycleStats.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{hedgeCycleStats.netProfit > 0 ? '+' : ''}{hedgeCycleStats.netProfit.toFixed(2)}U</span>
+                                                                </span>
+                                                            </span>
+                                                        ) : (
+                                                            <span className={`font-bold whitespace-nowrap ${realizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                                {realizedPnL > 0 ? '+' : ''}{realizedPnL.toFixed(2)} U
+                                                                <span className="text-[10px] font-normal ml-1 opacity-90">
+                                                                    ({realizedPnLPct > 0 ? '+' : ''}{realizedPnLPct.toFixed(2)}%)
+                                                                </span>
+                                                            </span>
+                                                        )
+                                                    ) : isRefill ? (
+                                                        <span className="text-[11px] font-bold text-blue-300 whitespace-nowrap">
+                                                            +{(log.cost_usdt || 0).toFixed(2)} U
+                                                        </span>
+                                                    ) : canShowRunning && activePos ? (
+                                                        <span className={`font-bold whitespace-nowrap ${activePos.unrealizedPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                                            {activePos.unrealizedPnL > 0 ? '+' : ''}{activePos.unrealizedPnL.toFixed(2)} U
+                                                            <span className="text-[10px] font-normal ml-1 opacity-90">
+                                                                ({activePos.unrealizedPnL > 0 ? '+' : ''}{((activePos.side === PositionSide.LONG ? currentPrice - activePos.entryPrice : activePos.entryPrice - currentPrice) / activePos.entryPrice * 100).toFixed(2)}%)
+                                                            </span>
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-[10px] text-slate-400 whitespace-nowrap">{classified?.statusText || '已归档'}</span>
+                                                    )}
+                                                </div>
+
+                                                {/* 4. 归档状态与触发原因（横向左右并排） */}
+                                                <div className="flex-1 min-w-[200px] flex items-center gap-1.5 min-w-0">
+                                                    <span className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded border font-medium whitespace-nowrap ${
+                                                        isCut ? 'bg-orange-950/50 text-orange-300 border-orange-500/30'
+                                                        : isRefill ? 'bg-blue-950/50 text-blue-300 border-blue-500/30'
+                                                        : canShowRunning ? 'bg-emerald-950/50 text-emerald-400 border-emerald-500/30'
+                                                        : !isCompletedCycle ? 'bg-indigo-950/50 text-indigo-300 border-indigo-500/30'
+                                                        : 'bg-emerald-950/40 text-emerald-400 border-emerald-500/25'
+                                                    }`}>
+                                                        {statusTag}
+                                                    </span>
+                                                    <span className="text-[11px] text-slate-300 bg-slate-800/60 px-1.5 py-0.5 rounded border border-slate-700/60 truncate" title={displayReason}>
+                                                        {displayReason || '-'}
+                                                    </span>
+                                                </div>
+
+                                                {/* 5. 操作 */}
+                                                <div className="shrink-0 flex items-center justify-end gap-2 ml-auto">
+                                                    {activeFilter === 'RECOVERY' && !selectedRecoveryId && (
+                                                        <button
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setSelectedRecoveryId(log.entry_id);
+                                                            }}
+                                                            className="text-emerald-400 hover:text-emerald-300 text-xs flex items-center gap-1 whitespace-nowrap"
+                                                            title="查看解套流水"
+                                                        >
+                                                            <Clock size={12} /> 流水
+                                                        </button>
+                                                    )}
+                                                    <button
+                                                        onClick={() => { setSelectedLifecycle(null); setSelectedLog(log); }}
+                                                        className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1 whitespace-nowrap font-bold"
+                                                    >
+                                                        详情 <ArrowRight size={12} />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                    {filteredLogs.length === 0 && (
+                                        <div className="text-center py-10 text-slate-600">没有符合筛选条件的记录</div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    ) : (
                     <table className="w-full text-left text-sm text-slate-400">
                                     <thead>
                                         <tr>
@@ -2301,10 +2786,8 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                             {viewMode === 'RAW' && filteredLogs.length === 0 && <tr><td colSpan={10} className="text-center py-10 text-slate-600">没有符合筛选条件的记录</td></tr>}
                         </tbody>
                     </table>
-                    {(() => {
-                        const activeTotalCount = (viewMode === 'LIFECYCLE' && !((activeFilter === 'RECOVERY' && !selectedRecoveryId) || (activeFilter === 'DEBT' && !selectedDebtId)))
-                            ? filteredLifecycleEntries.length
-                            : sortedFilteredLogs.length;
+                    )}
+                    {!isExpanded && (() => {
                         if (activeTotalCount <= displayLimit) return null;
                         return (
                             <div className="py-3 px-4 text-center bg-slate-900/90 border-t border-slate-800 flex items-center justify-center gap-3 shrink-0">
@@ -2328,6 +2811,82 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                             </div>
                         );
                     })()}
+                    </div>
+                    {isExpanded && (
+                        <div className="py-2 px-3 bg-slate-950/95 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                            <div className="text-slate-400">
+                                {activeTotalCount > 0 ? (
+                                    <>
+                                        第 <span className="text-cyan-300 font-bold">{safeCurrentPage}</span> / <span className="text-slate-200 font-bold">{expandedTotalPages}</span> 页 · 显示第{' '}
+                                        <span className="text-slate-200 font-mono">{(safeCurrentPage - 1) * effectiveExpandedPageSize + 1}</span>
+                                        -
+                                        <span className="text-slate-200 font-mono">{Math.min(safeCurrentPage * effectiveExpandedPageSize, activeTotalCount)}</span> 条 (共{' '}
+                                        <span className="text-indigo-400 font-bold">{activeTotalCount}</span> 条)
+                                    </>
+                                ) : (
+                                    <span>共 0 条记录</span>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-slate-500 mr-1">每页条数:</span>
+                                {[
+                                    { label: '9条', val: 9 },
+                                    { label: '12条', val: 12 },
+                                    { label: '18条', val: 18 },
+                                    { label: '30条', val: 30 },
+                                    { label: '60条', val: 60 },
+                                    { label: '全部', val: 0 },
+                                ].map(opt => (
+                                    <button
+                                        key={`ps-${opt.val}`}
+                                        type="button"
+                                        onClick={() => setExpandedPageSize(opt.val)}
+                                        className={`px-2 py-0.5 rounded border text-[11px] font-bold transition-colors cursor-pointer ${
+                                            expandedPageSize === opt.val
+                                                ? 'bg-cyan-600 text-white border-cyan-400'
+                                                : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                                        }`}
+                                    >
+                                        {opt.label}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                                <button
+                                    type="button"
+                                    disabled={safeCurrentPage <= 1}
+                                    onClick={() => setCurrentPage(1)}
+                                    className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-bold cursor-pointer"
+                                >
+                                    首页
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={safeCurrentPage <= 1}
+                                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                                    className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5 text-[11px] font-bold cursor-pointer"
+                                >
+                                    <ChevronLeft size={12} /> 上一页
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={safeCurrentPage >= expandedTotalPages}
+                                    onClick={() => setCurrentPage(p => Math.min(expandedTotalPages, p + 1))}
+                                    className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5 text-[11px] font-bold cursor-pointer"
+                                >
+                                    下一页 <ChevronRight size={12} />
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={safeCurrentPage >= expandedTotalPages}
+                                    onClick={() => setCurrentPage(expandedTotalPages)}
+                                    className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] font-bold cursor-pointer"
+                                >
+                                    末页
+                                </button>
+                            </div>
+                        </div>
+                    )}
                 </div>
             )}
             

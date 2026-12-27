@@ -225,12 +225,13 @@ interface Props {
     hasCustomSettings?: boolean;
     hedgeTriggerReason?: string;
     hasActiveOpposingHedge?: boolean;
+    staircaseLegLabel?: string;
 }
 
 // @LOCKED: PositionItem logic
 export const PositionItem: React.FC<Props> = React.memo(({
     p, idx, livePrice, currentPnl, currentPnlPct, showHedgeStats, totalDebt, isHedgedMode, isModule1Active, hasAmmo,
-    onOpenChart, onShowHistory, onClosePosition, onVerifyPosition, onOpenSettings, onManualHedge, onManualAmputate, onManualRefill, onManualClosePair, onAddPosition, aiSmartMasterEnabled = true, globalProfitSettings, globalHedgingSettings, isManuallyClosed, hasCustomSettings, hedgeTriggerReason, hasActiveOpposingHedge
+    onOpenChart, onShowHistory, onClosePosition, onVerifyPosition, onOpenSettings, onManualHedge, onManualAmputate, onManualRefill, onManualClosePair, onAddPosition, aiSmartMasterEnabled = true, globalProfitSettings, globalHedgingSettings, isManuallyClosed, hasCustomSettings, hedgeTriggerReason, hasActiveOpposingHedge, staircaseLegLabel
 }) => {
     const [isRefreshing, setIsRefreshing] = useState(false);
     const isHedgedActive = p.isHedged || !!p.mainPositionId;
@@ -392,9 +393,11 @@ export const PositionItem: React.FC<Props> = React.memo(({
                         >
                             <Shield size={8} fill="currentColor"/>
                             <span>
-                                {(p.mainPositionId || p.entryId?.startsWith('HEDGE_')) 
-                                    ? (p.reopenCount ? `对冲仓位 (编号${p.reopenCount})` : '对冲仓位') 
-                                    : (hasActiveOpposingHedge ? '原仓位·对冲中' : '原仓位·对冲已出局')}
+                                {staircaseLegLabel
+                                    ? staircaseLegLabel
+                                    : (p.mainPositionId || p.entryId?.startsWith('HEDGE_')) 
+                                        ? (p.reopenCount ? `对冲仓位 (编号${p.reopenCount})` : '对冲仓位') 
+                                        : (hasActiveOpposingHedge ? '原仓位·对冲中' : '原仓位·对冲已出局')}
                             </span>
                         </div>
                     ) : (

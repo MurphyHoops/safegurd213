@@ -10,12 +10,16 @@
  * 4. 探针 3：页面卸载诱因标记（Unload / Close Tracker - 追踪退出原因）
  */
 
-const PROBE_INTERVAL_MS = 5000;
-const DOM_SAMPLE_INTERVAL_MS = 20000;
+const PROBE_INTERVAL_MS = 30000;
+const DOM_SAMPLE_INTERVAL_MS = 60000;
+const PROBE_429_BASE_MS = 30000;
+const PROBE_429_MAX_MS = 120000;
 
 let isProbeStarted = false;
 let probeTimer: ReturnType<typeof setInterval> | null = null;
 let metricInFlight = false;
+let probeCooldownUntil = 0;
+let probeConsecutive429 = 0;
 let cachedDomCount = 0;
 let lastDomSampleAt = 0;
 let onErrorHandler: ((event: ErrorEvent) => void) | null = null;
@@ -50,6 +54,8 @@ export const stopClientForensicProbe = () => {
   onRejectionHandler = null;
   onBeforeUnloadHandler = null;
   metricInFlight = false;
+  probeCooldownUntil = 0;
+  probeConsecutive429 = 0;
   isProbeStarted = false;
 };
 
@@ -65,12 +71,12 @@ export const startClientForensicProbe = () => {
       const delta = now - lastTickTime;
       lastTickTime = now;
 
-      if (metricInFlight) return;
+      if (metricInFlight || now < probeCooldownUntil) return;
 
       const lagMs = delta - PROBE_INTERVAL_MS;
-      const isMainThreadBlocked = lagMs > 1200;
+      const isMainThreadBlocked = lagMs > 2500;
 
-      // 隐藏状态下仅在高延迟或偶发采样时上报，减少后台连接占用
+      // 隐藏状态下仅在高延迟时上报，减少后台连接占用
       if (typeof document !== 'undefined' && document.hidden && !isMainThreadBlocked) {
         return;
       }
@@ -94,6 +100,19 @@ export const startClientForensicProbe = () => {
             : window.location.hash || window.location.pathname || 'MAIN_VIEW'
         })
       })
+        .then((res) => {
+          if (res.status === 429) {
+            probeConsecutive429 += 1;
+            const rawRetry = res.headers?.get?.('Retry-After');
+            const retrySec = rawRetry ? Number(rawRetry.trim()) : 0;
+            const retryMs = Number.isFinite(retrySec) && retrySec > 0 ? Math.min(PROBE_429_MAX_MS, Math.ceil(retrySec * 1000)) : 0;
+            const expWait = Math.min(PROBE_429_MAX_MS, PROBE_429_BASE_MS * Math.pow(2, Math.max(0, probeConsecutive429 - 1)));
+            probeCooldownUntil = Date.now() + Math.max(expWait, retryMs) + Math.floor(Math.random() * 1000);
+          } else if (res.ok) {
+            probeConsecutive429 = 0;
+            probeCooldownUntil = 0;
+          }
+        })
         .catch(() => {})
         .finally(() => {
           if (timeoutId !== null) clearTimeout(timeoutId);

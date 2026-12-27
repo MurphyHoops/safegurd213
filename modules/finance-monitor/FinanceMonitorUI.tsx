@@ -44,7 +44,7 @@ export const FinanceMonitorModule: React.FC<FinanceMonitorProps> = ({
                 <GlobalActionsPanel 
                     networkStatus={networkStatus || 'unknown'}
                     isOnline={isOnline}
-                    realPricesCount={Object.keys(realPrices).length}
+                    realPricesCount={realPrices && typeof realPrices === 'object' ? Object.keys(realPrices).length : 0}
                     isSimulating={isSimulating}
                     onToggleSimulation={onToggleSimulation}
                     settings={settings}

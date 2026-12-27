@@ -16,6 +16,11 @@ export const SKIPPED_IP_SESSION_KEY = 'SAVIOR_SKIPPED_IP';
 export const MAX_IP_WHITELIST_SIZE = 35;
 export const IP_ALERT_DEBOUNCE_MS = 60_000;
 export const IP_WHITELIST_UPDATED_EVENT = 'savior_ip_whitelist_updated';
+import {
+  clearApiRateLimit,
+  isApiRateLimited,
+  markApiRateLimited,
+} from '../src/utils/apiFetch';
 
 const PLACEHOLDER_IPS = new Set([
   '',
@@ -254,9 +259,9 @@ export async function syncIpWhitelistToServer(
   pool: string[],
   realTradingBinanceActive?: boolean
 ): Promise<void> {
-  if (typeof fetch === 'undefined') return;
+  if (typeof fetch === 'undefined' || isApiRateLimited('ip-whitelist-sync')) return;
   try {
-    await fetch('/api/ip-whitelist/sync', {
+    const res = await fetch('/api/ip-whitelist/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -264,15 +269,25 @@ export async function syncIpWhitelistToServer(
         realTradingBinanceActive,
       }),
     });
+    if (res.status === 429) {
+      markApiRateLimited('ip-whitelist-sync', res, 20000, 90000);
+    } else if (res.ok) {
+      clearApiRateLimit('ip-whitelist-sync');
+    }
   } catch (_) {}
 }
 
 export async function hydrateIpWhitelistFromServer(): Promise<string[]> {
   const local = getIpWhitelist();
-  if (typeof fetch === 'undefined') return local;
+  if (typeof fetch === 'undefined' || isApiRateLimited('ip-whitelist')) return local;
   try {
     const res = await fetch('/api/ip-whitelist');
+    if (res.status === 429) {
+      markApiRateLimited('ip-whitelist', res, 20000, 90000);
+      return local;
+    }
     if (!res.ok) return local;
+    clearApiRateLimit('ip-whitelist');
     const data = await res.json();
     if (data && data.success && Array.isArray(data.pool)) {
       const merged: string[] = [];

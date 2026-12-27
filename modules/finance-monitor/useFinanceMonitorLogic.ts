@@ -3,21 +3,27 @@ import { Position, PositionSide } from '../../types';
 import { resolvePrice, normalizeSymbol } from '../../services/symbolUtils';
 
 export function useFinanceMonitorLogic(account: any, positions: Position[], realPrices: Record<string, number>) {
+    const safePositions = useMemo(
+        () => (Array.isArray(positions) ? positions.filter(Boolean) : []),
+        [positions]
+    );
+    const safeRealPrices = realPrices && typeof realPrices === 'object' ? realPrices : {};
+
     const totalPnL = useMemo(() => {
-        return positions.reduce((sum, p) => {
-            const livePrice = resolvePrice(p.symbol, realPrices, p.markPrice || p.entryPrice);
+        return safePositions.reduce((sum, p) => {
+            const livePrice = resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
             const diff = p.side === PositionSide.LONG ? livePrice - p.entryPrice : p.entryPrice - livePrice;
-            return sum + (diff * p.amount);
+            return sum + (diff * (p.amount || 0));
         }, 0);
-    }, [positions, realPrices]);
+    }, [safePositions, safeRealPrices]);
     
     const walletBalance = typeof account?.marginBalance === 'number' ? account.marginBalance : (Number(account?.marginBalance) || 0); 
     const equity = walletBalance + totalPnL;   
     const totalPnLPercentage = walletBalance > 0 ? (totalPnL / walletBalance) * 100 : 0;
     
-    const totalPositionValue = positions.reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
-    const longValue = positions.filter(p => p.side === PositionSide.LONG).reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
-    const shortValue = positions.filter(p => p.side === PositionSide.SHORT).reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
+    const totalPositionValue = safePositions.reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
+    const longValue = safePositions.filter(p => p.side === PositionSide.LONG).reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
+    const shortValue = safePositions.filter(p => p.side === PositionSide.SHORT).reduce((sum, p) => sum + ((p.amount || 0) * (p.entryPrice || 0)), 0);
 
     const CONTRACT_LEVERAGE = 20;
     const availableMarginWithLeverage = Math.max(0, (walletBalance + totalPnL) - (totalPositionValue / CONTRACT_LEVERAGE));
@@ -26,10 +32,10 @@ export function useFinanceMonitorLogic(account: any, positions: Position[], real
     
     const totalHedgeSLAmount = (() => {
         const symbolMap = new Map<string, { hedgeLoss: number; ampLoss: number }>();
-        positions.forEach(p => {
+        safePositions.forEach(p => {
             const sym = normalizeSymbol(p.symbol);
             // 🔒 只有在正在防爆对冲期间（多空双向持仓、具有对冲标识或砍仓补仓周期中），才计入系统负债
-            const isSymUnderActiveHedge = positions.some(other => normalizeSymbol(other.symbol) === sym && (
+            const isSymUnderActiveHedge = safePositions.some(other => normalizeSymbol(other.symbol) === sym && (
                 other.isHedged || 
                 !!other.mainPositionId || 
                 (!!other.isAmputated && (other.amputatedAmount || 0) > 0) ||

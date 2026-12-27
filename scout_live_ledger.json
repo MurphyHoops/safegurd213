@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1797847233229,
+  "updatedAt": 1798284008194,
   "mainControl": {
     "bufferMode": "PERCENT",
     "bufferValue": 30,
@@ -20,16 +20,37 @@
     "lockedMultiScoutId": null,
     "lockedMultiScoutLabel": "",
     "scoutTargetCounts": {
-      "SCOUT_mxbt2trc_aqs": 0,
-      "SCOUT_mxbxkh72_b7w": 0,
-      "SCOUT_mxbxkkkz_buh": 0
+      "SCOUT_mxbt2trc_aqs": 1,
+      "SCOUT_mxbxkh72_b7w": 1,
+      "SCOUT_mxbxkkkz_buh": 0,
+      "SCOUT_mxy9irjb_yqx": 0
     },
     "scoutSameSymbolModes": {
       "SCOUT_mxbt2trc_aqs": "FIRST_ONLY",
-      "SCOUT_mxbxkh72_b7w": "FIRST_ONLY",
-      "SCOUT_mxbxkkkz_buh": "FIRST_ONLY"
+      "SCOUT_mxbxkh72_b7w": "ALL_INDEPENDENT",
+      "SCOUT_mxbxkkkz_buh": "FIRST_ONLY",
+      "SCOUT_mxy9irjb_yqx": "ALL_INDEPENDENT"
     },
-    "scoutTargetMetaMap": {}
+    "scoutTargetMetaMap": {
+      "SCOUT_mxbt2trc_aqs": {
+        "parentScoutId": "SCOUT_mxbt2trc_aqs",
+        "traderId": "89CB0185A6F9BB72",
+        "traderNickname": "Exhausted-Gain-Agave",
+        "exchange": "OKX",
+        "status": "ACTIVE",
+        "isPositionPublic": true,
+        "isPrivate": false
+      },
+      "SCOUT_mxbxkh72_b7w": {
+        "parentScoutId": "SCOUT_mxbxkh72_b7w",
+        "traderId": "5150593587398540544",
+        "traderNickname": "带百万赚千万",
+        "exchange": "BINANCE",
+        "status": "ACTIVE",
+        "isPositionPublic": true,
+        "isPrivate": false
+      }
+    }
   },
   "graduatedScouts": {
     "SCOUT_mxbxkkkz_buh": {

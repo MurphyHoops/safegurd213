@@ -2703,6 +2703,22 @@ const ScannerDashboardInner: React.FC<
   // --- SWITCH DATA SOURCES BASED ON MODE ---
   const currentPrices =
     scannerMode === "BACKTEST" ? backtestPrices : livePrices; // Mirrored modules use BacktestContext for prices
+  const [scannerPrices, setScannerPrices] = useState<Record<string, number>>(currentPrices);
+  const lastScannerPriceSyncRef = useRef<number>(0);
+  useEffect(() => {
+    const nowTs = Date.now();
+    const waitMs = 2500 - (nowTs - lastScannerPriceSyncRef.current);
+    if (waitMs <= 0) {
+      lastScannerPriceSyncRef.current = nowTs;
+      setScannerPrices(currentPrices);
+      return;
+    }
+    const timer = setTimeout(() => {
+      lastScannerPriceSyncRef.current = Date.now();
+      setScannerPrices(currentPrices);
+    }, waitMs);
+    return () => clearTimeout(timer);
+  }, [currentPrices]);
   const currentPositions =
     scannerMode === "BACKTEST" ? backtestPositions : livePositions;
 
@@ -4553,7 +4569,7 @@ const ScannerDashboardInner: React.FC<
                   list2Results={list2Results}
                   list3Results={list3Results}
                   list3Config={list3Config}
-                  currentPrices={currentPrices}
+                  currentPrices={scannerPrices}
                   executeTradeSafe={executeTradeSafe}
                 />
               </ErrorBoundary>

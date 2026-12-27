@@ -19,6 +19,11 @@ import {
   isMainScoutSignalSourceAllowed,
   isMainTargetScoutAllowed,
 } from '../../components/scout/scoutOpenParamsStorage';
+import {
+  clearApiRateLimit,
+  isApiRateLimited,
+  markApiRateLimited,
+} from '../utils/apiFetch';
 
 interface MainAccountControlSnapshot {
   bufferMode: 'PERCENT' | 'FIXED_USDT';
@@ -78,12 +83,16 @@ interface ActiveSlotSummary {
   exchange?: 'BINANCE' | 'OKX';
 }
 
-const POLL_INTERVAL_MS = 1500;
-const RECONCILE_INTERVAL_MS = 4000;
+const POLL_INTERVAL_MS = 4000;
+const IDLE_POLL_INTERVAL_MS = 15000;
+const BOOT_POLL_DELAY_MS = 3200;
+const RECONCILE_INTERVAL_MS = 10000;
+const DISPATCH_QUEUE_SCOPE = 'scout-live-dispatch';
 
 class ScoutLiveConsumer {
   private adapter: MainAccountBridgeAdapter | null = null;
   private pollTimer: number | null = null;
+  private bootDelayTimer: number | null = null;
   private immediateDispatchTimer: number | null = null;
   private postCloseReconcileTimer: number | null = null;
   private unsubscribeEventBus: (() => void) | null = null;
@@ -93,6 +102,8 @@ class ScoutLiveConsumer {
   private pendingForceReconcile = false;
   private processingCommandIds = new Set<string>();
   private lastReconcileAt = 0;
+  private lastPollFinishedAt = 0;
+  private hasConfirmedEmptyIdle = false;
   private latestMainControl: MainAccountControlSnapshot | null = null;
   private activeSlotSymbols = new Set<string>();
 
@@ -102,6 +113,10 @@ class ScoutLiveConsumer {
 
   public registerAdapter(adapter: MainAccountBridgeAdapter): void {
     this.adapter = adapter;
+    if (this.bootDelayTimer !== null) {
+      window.clearTimeout(this.bootDelayTimer);
+      this.bootDelayTimer = null;
+    }
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -118,21 +133,36 @@ class ScoutLiveConsumer {
       this.unsubscribeSse();
       this.unsubscribeSse = null;
     }
+    this.hasConfirmedEmptyIdle = false;
     this.unsubscribeEventBus = scoutRealtimeEventBus.subscribeEvents((evt) => {
       this.handleRealtimeEvent(evt);
     });
     this.unsubscribeSse = scoutSseClient.subscribe((msg) => {
       if (msg.kind === 'live') {
+        this.hasConfirmedEmptyIdle = false;
         this.triggerImmediateDispatchPoll(false);
       }
     });
-    this.pollTimer = window.setInterval(() => {
+    this.bootDelayTimer = window.setTimeout(() => {
+      this.bootDelayTimer = null;
+      if (!this.adapter) return;
       void this.pollAndExecute();
-    }, POLL_INTERVAL_MS);
-    void this.pollAndExecute();
+      this.pollTimer = window.setInterval(() => {
+        const hasEnabledScout = copySignalStore.getState().scouts.some((s) => s.enabled);
+        const isIdle = !hasEnabledScout && this.activeSlotSymbols.size === 0 && this.hasConfirmedEmptyIdle;
+        if (isIdle && Date.now() - this.lastPollFinishedAt < IDLE_POLL_INTERVAL_MS) {
+          return;
+        }
+        void this.pollAndExecute();
+      }, POLL_INTERVAL_MS);
+    }, BOOT_POLL_DELAY_MS);
   }
 
   public stop(): void {
+    if (this.bootDelayTimer !== null) {
+      window.clearTimeout(this.bootDelayTimer);
+      this.bootDelayTimer = null;
+    }
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -157,6 +187,7 @@ class ScoutLiveConsumer {
     this.activeSlotSymbols.clear();
     this.pendingImmediatePoll = false;
     this.pendingForceReconcile = false;
+    this.hasConfirmedEmptyIdle = false;
     this.isPolling = false;
   }
 
@@ -561,6 +592,7 @@ class ScoutLiveConsumer {
 
   private async pollAndExecute(forceReconcile = false): Promise<void> {
     if (!this.adapter) return;
+    if (!forceReconcile && isApiRateLimited(DISPATCH_QUEUE_SCOPE)) return;
     if (this.isPolling) {
       this.pendingImmediatePoll = true;
       if (forceReconcile) this.pendingForceReconcile = true;
@@ -569,7 +601,12 @@ class ScoutLiveConsumer {
     this.isPolling = true;
     try {
       const resp = await this.fetchWithTimeout('/api/scout/live/dispatch-queue', undefined, 6000);
+      if (resp.status === 429) {
+        markApiRateLimited(DISPATCH_QUEUE_SCOPE, resp, 10000, 60000);
+        return;
+      }
       if (!resp.ok) return;
+      clearApiRateLimit(DISPATCH_QUEUE_SCOPE);
       const data = await resp.json().catch(() => null);
       if (!data?.success) return;
 
@@ -598,12 +635,17 @@ class ScoutLiveConsumer {
           .map((s) => String(s?.symbol || '').trim().toUpperCase())
           .filter(Boolean)
       );
+      this.hasConfirmedEmptyIdle =
+        commands.length === 0 &&
+        activeSlots.length === 0 &&
+        !copySignalStore.getState().scouts.some((s) => s.enabled);
       await this.reconcileIfNeeded(activeSlots, forceReconcile || executedAnyCommand);
     } catch {
       // ignore transient network errors on background poll
     } finally {
+      this.lastPollFinishedAt = Date.now();
       this.isPolling = false;
-      if (this.pendingImmediatePoll) {
+      if (this.pendingImmediatePoll && !isApiRateLimited(DISPATCH_QUEUE_SCOPE)) {
         this.pendingImmediatePoll = false;
         const shouldForce = this.pendingForceReconcile;
         this.pendingForceReconcile = false;

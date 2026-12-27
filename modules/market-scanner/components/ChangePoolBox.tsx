@@ -21,6 +21,7 @@ export const ChangePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig }) =>
     const [isCollapsed, setIsCollapsed] = usePersistedState<boolean>('SCANNER_CHANGE_POOL_COLLAPSED', false);
     const [searchTerm, setSearchTerm] = useState('');
     const [copied, setCopied] = useState(false);
+    const [showAllPool, setShowAllPool] = useState(false);
     const [pool, setPool] = useState<ChangePoolItem[]>(() => {
         try {
             const raw = localStorage.getItem('SCANNER_CHANGE_FILTERED_POOL');
@@ -251,7 +252,7 @@ export const ChangePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig }) =>
                         </div>
                     ) : (
                         <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto custom-scrollbar p-1 bg-slate-950/60 rounded border border-slate-900">
-                            {filteredList.map((item) => {
+                            {(showAllPool ? filteredList : filteredList.slice(0, 40)).map((item) => {
                                 const cleanSym = item.symbol.replace('USDT', '');
                                 const isGain = item.type === 'GAINERS';
                                 return (
@@ -271,6 +272,15 @@ export const ChangePoolBox: React.FC<Props> = ({ scanConfig, setScanConfig }) =>
                                     </div>
                                 );
                             })}
+                            {filteredList.length > 40 && (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAllPool(p => !p)}
+                                    className="px-1.5 py-0.5 rounded border border-emerald-700/50 bg-emerald-950/40 text-[9px] text-emerald-300 hover:bg-emerald-900/50 cursor-pointer"
+                                >
+                                    {showAllPool ? '收起至40项' : `展开全部(${filteredList.length})`}
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>

@@ -10,24 +10,36 @@ interface Props {
 const Strategy5_OscillationGuard: React.FC<Props> = ({ settings, onChange }) => {
     const currentMode = settings.fuseActionMode || 'MANUAL';
     const isAlertEnabled = settings.fuseAlertEnabled !== false;
+    const isDisabledByStaircase = Boolean(settings.staircaseAntiLiqEnabled);
+    const effectiveFuseEnabled = Boolean(settings.fuseEnabled) && !isDisabledByStaircase;
 
     return (
         <div className="space-y-2 border border-slate-700/50 rounded bg-slate-900/30 p-2">
             <div className="flex items-center justify-between pb-1 border-b border-slate-700/50 mb-2">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-orange-400 flex items-center gap-1">
                         <Activity size={12}/> 5. 震荡磨损保护 (熔断机制)
                     </span>
+                    {isDisabledByStaircase && (
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                            已随阶梯防爆失效
+                        </span>
+                    )}
                 </div>
                 <div 
-                    onClick={() => onChange('fuseEnabled', !settings.fuseEnabled)} 
-                    className={`w-8 h-4 rounded-full p-0.5 transition-colors cursor-pointer ${settings.fuseEnabled ? 'bg-orange-600' : 'bg-slate-700'}`}
+                    onClick={() => {
+                        if (!isDisabledByStaircase) {
+                            onChange('fuseEnabled', !settings.fuseEnabled);
+                        }
+                    }}
+                    title={isDisabledByStaircase ? '已开启阶梯防爆换仓循环，震荡磨损保护自动失效' : undefined}
+                    className={`w-8 h-4 rounded-full p-0.5 transition-colors ${isDisabledByStaircase ? 'bg-slate-800 opacity-50 cursor-not-allowed' : `cursor-pointer ${effectiveFuseEnabled ? 'bg-orange-600' : 'bg-slate-700'}`}`}
                 >
-                    <div className={`w-3 h-3 bg-white rounded-full shadow transition-transform ${settings.fuseEnabled ? 'translate-x-4' : 'translate-x-0'}`}/>
+                    <div className={`w-3 h-3 bg-white rounded-full shadow transition-transform ${effectiveFuseEnabled ? 'translate-x-4' : 'translate-x-0'}`}/>
                 </div>
             </div>
 
-            {settings.fuseEnabled && (
+            {effectiveFuseEnabled && (
                 <div className="space-y-3 animate-in fade-in pt-1">
                     {/* 1. 补仓上限次数 */}
                     <div>

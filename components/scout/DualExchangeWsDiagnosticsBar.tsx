@@ -162,26 +162,35 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
   const [reconnectingKey, setReconnectingKey] = useState<string | null>(null);
 
+  const safeChannels = useMemo(
+    () => (Array.isArray(snapshot?.channels) ? snapshot.channels : []),
+    [snapshot?.channels]
+  );
+  const safeRecentEvents = useMemo(
+    () => (Array.isArray(snapshot?.recentEvents) ? snapshot.recentEvents : []),
+    [snapshot?.recentEvents]
+  );
+
   const mainChannels = useMemo(
-    () => snapshot.channels.filter((c) => c.accountRole === 'MAIN_ACCOUNT'),
-    [snapshot.channels]
+    () => safeChannels.filter((c) => c && c.accountRole === 'MAIN_ACCOUNT'),
+    [safeChannels]
   );
 
   const scoutChannels = useMemo(() => {
-    const list = snapshot.channels.filter((c) => c.accountRole === 'SCOUT');
+    const list = safeChannels.filter((c) => c && c.accountRole === 'SCOUT');
     if (!focusScoutId) return list;
     return [...list].sort((a, b) => {
       const aMatch = a.scoutId === focusScoutId || a.parentScoutId === focusScoutId ? 0 : 1;
       const bMatch = b.scoutId === focusScoutId || b.parentScoutId === focusScoutId ? 0 : 1;
       return aMatch - bMatch;
     });
-  }, [snapshot.channels, focusScoutId]);
+  }, [safeChannels, focusScoutId]);
 
-  const connectedCount = snapshot.channels.filter((c) => c.status === 'CONNECTED').length;
-  const fallbackOrRetryCount = snapshot.channels.filter(
-    (c) => c.status === 'RECONNECTING' || c.status === 'REST_FALLBACK'
+  const connectedCount = safeChannels.filter((c) => c?.status === 'CONNECTED').length;
+  const fallbackOrRetryCount = safeChannels.filter(
+    (c) => c?.status === 'RECONNECTING' || c?.status === 'REST_FALLBACK'
   ).length;
-  const errorCount = snapshot.channels.filter((c) => c.status === 'AUTH_ERROR').length;
+  const errorCount = safeChannels.filter((c) => c?.status === 'AUTH_ERROR').length;
 
   const handleReconnect = (ch: WsChannelDiagnostic) => {
     setReconnectingKey(ch.channelKey);
@@ -217,7 +226,7 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
           </span>
 
           <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-emerald-300 font-bold">
-            在线 {connectedCount}/{snapshot.channels.length}
+            在线 {connectedCount}/{safeChannels.length}
           </span>
 
           {fallbackOrRetryCount > 0 && (
@@ -510,13 +519,13 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
               <div className="text-[11px] font-bold text-slate-400 flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
                   <Activity size={12} className="text-cyan-400" />
-                  <span>双所标准化实时事件流（最近 {snapshot.recentEvents.length} 条）</span>
+                  <span>双所标准化实时事件流（最近 {safeRecentEvents.length} 条）</span>
                 </span>
                 <span className="font-mono text-[10px] text-slate-500">
                   去重 + 秒级直推事件总线
                 </span>
               </div>
-              {snapshot.recentEvents.length === 0 ? (
+              {safeRecentEvents.length === 0 ? (
                 <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 text-center text-[11px] text-slate-500 flex items-center justify-center gap-1.5">
                   {connectedCount > 0 ? (
                     <>

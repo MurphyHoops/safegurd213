@@ -11,7 +11,8 @@ export function usePositionsListLogic(
     isHoverLocked: boolean = false
 ) {
     const positions = useMemo(() => {
-        return (rawPositions || []).filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
+        const list = Array.isArray(rawPositions) ? rawPositions : [];
+        return list.filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
     }, [rawPositions]);
 
     const lockedPositionsOrderRef = useRef<Position[]>([]);
@@ -30,7 +31,7 @@ export function usePositionsListLogic(
 
         // If hover is locked and we already have a locked order of positions, maintain the previous order
         // while allowing their data (PnL, markPrice, status) to update seamlessly without changing rows
-        if (isHoverLocked && lockedPositionsOrderRef.current.length > 0) {
+        if (isHoverLocked && Array.isArray(lockedPositionsOrderRef.current) && lockedPositionsOrderRef.current.length > 0) {
             const posMap = new Map<string, Position>();
             positions.forEach(p => {
                 const key = `${p.entryId || ''}_${p.symbol}_${p.side}`;

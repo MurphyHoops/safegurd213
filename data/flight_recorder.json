@@ -1,352 +1,352 @@
 [
   {
-    "id": "fa_my1fy40f_0nlq",
-    "timestamp": 1798109461455,
-    "timeStr": "18:51:01",
+    "id": "fa_my4i2hdq_ofm7",
+    "timestamp": 1798294423166,
+    "timeStr": "22:13:43",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1fy5dm_078z",
-    "timestamp": 1798109463226,
-    "timeStr": "18:51:03",
+    "id": "fa_my4i2ki7_j017",
+    "timestamp": 1798294427215,
+    "timeStr": "22:13:47",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":64}"
+    "details": "{\"key\":\"SCANNER_LIST1_strat-1\",\"sizeKB\":82}"
   },
   {
-    "id": "fa_my1fyane_9sh1",
-    "timestamp": 1798109470058,
-    "timeStr": "18:51:10",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_10m",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"10m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1fyc16_bp5i",
-    "timestamp": 1798109471850,
-    "timeStr": "18:51:11",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"APTUSDT\",\"tf\":\"30m\"}"
-  },
-  {
-    "id": "fa_my1fyhc9_x5ml",
-    "timestamp": 1798109478729,
-    "timeStr": "18:51:18",
+    "id": "fa_my4i31q2_cy0d",
+    "timestamp": 1798294449530,
+    "timeStr": "22:14:09",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1fyqfs_vbda",
-    "timestamp": 1798109490520,
-    "timeStr": "18:51:30",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_INTWUSDT_5m",
-    "details": "{\"symbol\":\"INTWUSDT\",\"tf\":\"5m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1fyril_08vr",
-    "timestamp": 1798109491917,
-    "timeStr": "18:51:31",
+    "id": "fa_my4i34s9_ufm8",
+    "timestamp": 1798294453497,
+    "timeStr": "22:14:13",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1fzesq_2cyc",
-    "timestamp": 1798109522090,
-    "timeStr": "18:52:02",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1fzfdv_myve",
-    "timestamp": 1798109522851,
-    "timeStr": "18:52:02",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"CRDOUSDT\",\"tf\":\"1h\"}"
-  },
-  {
-    "id": "fa_my1g01z6_6b21",
-    "timestamp": 1798109552130,
-    "timeStr": "18:52:32",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":false}"
-  },
-  {
-    "id": "fa_my1g0acd_0j4n",
-    "timestamp": 1798109562973,
-    "timeStr": "18:52:42",
+    "id": "fa_my4i39lo_1alq",
+    "timestamp": 1798294459740,
+    "timeStr": "22:14:19",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":62}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":660}"
   },
   {
-    "id": "fa_my1g0aop_il08",
-    "timestamp": 1798109563417,
-    "timeStr": "18:52:43",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"CRDOUSDT\",\"tf\":\"3m\"}"
+    "id": "fa_my4i3s1z_qel7",
+    "timestamp": 1798294483655,
+    "timeStr": "22:14:43",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g0hvn_tqho",
-    "timestamp": 1798109572739,
-    "timeStr": "18:52:52",
+    "id": "fa_my4i3w5p_74az",
+    "timestamp": 1798294488973,
+    "timeStr": "22:14:48",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g0pbl_e4zv",
-    "timestamp": 1798109582385,
-    "timeStr": "18:53:02",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1g0y5e_xpc2",
-    "timestamp": 1798109593826,
-    "timeStr": "18:53:13",
+    "id": "fa_my4i40kc_iu8o",
+    "timestamp": 1798294494684,
+    "timeStr": "22:14:54",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":17,\"tradeLogCount\":326}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":41,\"tradeLogCount\":662}"
   },
   {
-    "id": "fa_my1g132t_w74s",
-    "timestamp": 1798109600213,
-    "timeStr": "18:53:20",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"KORUUSDT\",\"tf\":\"10m\"}"
+    "id": "fa_my4i4f7n_jhn4",
+    "timestamp": 1798294513667,
+    "timeStr": "22:15:13",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g15fv_zllq",
-    "timestamp": 1798109603275,
-    "timeStr": "18:53:23",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_CSOPSAMSUNG2LUSDT_5m",
-    "details": "{\"symbol\":\"CSOPSAMSUNG2LUSDT\",\"tf\":\"5m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g19ic_xdtj",
-    "timestamp": 1798109608548,
-    "timeStr": "18:53:28",
+    "id": "fa_my4i4jl4_ntay",
+    "timestamp": 1798294519336,
+    "timeStr": "22:15:19",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g1ch0_jesy",
-    "timestamp": 1798109612388,
-    "timeStr": "18:53:32",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1g1lc3_vqg6",
-    "timestamp": 1798109623875,
-    "timeStr": "18:53:43",
+    "id": "fa_my4i4o3l_2luw",
+    "timestamp": 1798294525185,
+    "timeStr": "22:15:25",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":17,\"tradeLogCount\":326}"
+    "details": "{\"key\":\"SAVIOR_POSITIONS_SIM\",\"sizeKB\":63}"
   },
   {
-    "id": "fa_my1g1qxe_0eni",
-    "timestamp": 1798109631122,
-    "timeStr": "18:53:51",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"FWDIUSDT\",\"tf\":\"3m\"}"
+    "id": "fa_my4i52k0_o1m8",
+    "timestamp": 1798294543920,
+    "timeStr": "22:15:43",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g1tjp_qpkh",
-    "timestamp": 1798109634517,
-    "timeStr": "18:53:54",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_3m",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"3m\",\"reason\":\"阳线过滤：close > open 且 EMA10 < EMA20 < EMA30 < EMA40 均线空头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g1wtb_4udd",
-    "timestamp": 1798109638751,
-    "timeStr": "18:53:58",
+    "id": "fa_my4i5e73_d6ei",
+    "timestamp": 1798294559007,
+    "timeStr": "22:15:59",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g1x8h_8bfj",
-    "timestamp": 1798109639297,
-    "timeStr": "18:53:59",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_AXSUSDT_4h",
-    "details": "{\"symbol\":\"AXSUSDT\",\"tf\":\"4h\",\"reason\":\"阳线过滤：close > open 且 EMA10 < EMA20 < EMA30 < EMA40 均线空头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g1x8m_9j41",
-    "timestamp": 1798109639302,
-    "timeStr": "18:53:59",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_4h",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"4h\",\"reason\":\"阳线过滤：close > open 且 EMA10 < EMA20 < EMA30 < EMA40 均线空头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g1zri_7bd2",
-    "timestamp": 1798109642574,
-    "timeStr": "18:54:02",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1g28t5_pcxd",
-    "timestamp": 1798109654297,
-    "timeStr": "18:54:14",
+    "id": "fa_my4i5enb_0dh1",
+    "timestamp": 1798294559591,
+    "timeStr": "22:15:59",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":17,\"tradeLogCount\":326}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":41,\"tradeLogCount\":662}"
   },
   {
-    "id": "fa_my1g29mc_gcvb",
-    "timestamp": 1798109655348,
-    "timeStr": "18:54:15",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_TAOUSDT_3m",
-    "details": "{\"symbol\":\"TAOUSDT\",\"tf\":\"3m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
+    "id": "fa_my4i5pru_k03p",
+    "timestamp": 1798294574010,
+    "timeStr": "22:16:14",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g2brx_gis7",
-    "timestamp": 1798109658141,
-    "timeStr": "18:54:18",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_15m",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"15m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g2d3a_dyf3",
-    "timestamp": 1798109659846,
-    "timeStr": "18:54:19",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_10m",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"10m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g2eab_qbk0",
-    "timestamp": 1798109661395,
-    "timeStr": "18:54:21",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"PEOPLEUSDT\",\"tf\":\"1h\"}"
-  },
-  {
-    "id": "fa_my1g2kch_48mu",
-    "timestamp": 1798109669249,
-    "timeStr": "18:54:29",
+    "id": "fa_my4i61g8_2pyp",
+    "timestamp": 1798294589144,
+    "timeStr": "22:16:29",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g2ne1_glhe",
-    "timestamp": 1798109673193,
-    "timeStr": "18:54:33",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1g2vc8_wksk",
-    "timestamp": 1798109683496,
-    "timeStr": "18:54:43",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_CSOPSAMSUNG2LUSDT_5m",
-    "details": "{\"symbol\":\"CSOPSAMSUNG2LUSDT\",\"tf\":\"5m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g2w0m_klha",
-    "timestamp": 1798109684374,
-    "timeStr": "18:54:44",
+    "id": "fa_my4i621i_6s2s",
+    "timestamp": 1798294589910,
+    "timeStr": "22:16:29",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":17,\"tradeLogCount\":326}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":41,\"tradeLogCount\":662}"
   },
   {
-    "id": "fa_my1g2wm5_3ebg",
-    "timestamp": 1798109685149,
-    "timeStr": "18:54:45",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_KORUUSDT_15m",
-    "details": "{\"symbol\":\"KORUUSDT\",\"tf\":\"15m\",\"reason\":\"阳线过滤：close > open 且 EMA10 < EMA20 < EMA30 < EMA40 均线空头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g33qf_0xem",
-    "timestamp": 1798109694375,
-    "timeStr": "18:54:54",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"AXSUSDT\",\"tf\":\"3m\"}"
-  },
-  {
-    "id": "fa_my1g3amf_szfv",
-    "timestamp": 1798109703303,
-    "timeStr": "18:55:03",
+    "id": "fa_my4i6cxk_tshg",
+    "timestamp": 1798294604024,
+    "timeStr": "22:16:44",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g3ev0_htnr",
-    "timestamp": 1798109708796,
-    "timeStr": "18:55:08",
-    "actionType": "AUTO_MARKET_SCAN_START",
-    "details": "{\"stage\":\"volume_pool_24h_sync\"}"
-  },
-  {
-    "id": "fa_my1g3k4h_ixvn",
-    "timestamp": 1798109715617,
-    "timeStr": "18:55:15",
+    "id": "fa_my4i6srd_3yzv",
+    "timestamp": 1798294624537,
+    "timeStr": "22:17:04",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":63}"
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":41,\"tradeLogCount\":662}"
   },
   {
-    "id": "fa_my1g3ry7_g9ws",
-    "timestamp": 1798109725759,
-    "timeStr": "18:55:25",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"STXXUSDT\",\"tf\":\"3m\"}"
-  },
-  {
-    "id": "fa_my1g3xyd_593y",
-    "timestamp": 1798109733541,
-    "timeStr": "18:55:33",
-    "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
-  },
-  {
-    "id": "fa_my1g46n7_j41n",
-    "timestamp": 1798109744803,
-    "timeStr": "18:55:44",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_TAOUSDT_3m",
-    "details": "{\"symbol\":\"TAOUSDT\",\"tf\":\"3m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g49nn_audn",
-    "timestamp": 1798109748707,
-    "timeStr": "18:55:48",
+    "id": "fa_my4i6w4l_7qpb",
+    "timestamp": 1798294628901,
+    "timeStr": "22:17:08",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g49xo_06su",
-    "timestamp": 1798109749068,
-    "timeStr": "18:55:49",
-    "actionType": "STATE_PERSIST_START",
-    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":17,\"tradeLogCount\":326}"
-  },
-  {
-    "id": "fa_my1g4dnz_4afl",
-    "timestamp": 1798109753903,
-    "timeStr": "18:55:53",
-    "actionType": "LIST2_CANDLE_CROSS_EMA4_REJECT_GASUSDT_10m",
-    "details": "{\"symbol\":\"GASUSDT\",\"tf\":\"10m\",\"reason\":\"阴线过滤：close < open 且 EMA10 > EMA20 > EMA30 > EMA40 均线多头排列，禁止进入列表2\"}"
-  },
-  {
-    "id": "fa_my1g4l6o_a4xk",
-    "timestamp": 1798109763648,
-    "timeStr": "18:56:03",
+    "id": "fa_my4i7088_3reo",
+    "timestamp": 1798294634216,
+    "timeStr": "22:17:14",
     "actionType": "RISK_RECONCILE_START",
-    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":17,\"enableStrategies\":true}"
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
   },
   {
-    "id": "fa_my1g4o1d_rh3m",
-    "timestamp": 1798109767345,
-    "timeStr": "18:56:07",
-    "actionType": "KLINE_CALC_START",
-    "details": "{\"source\":\"useGrandCrossing\",\"symbol\":\"PYTHUSDT\",\"tf\":\"5m\"}"
+    "id": "fa_my4i7g8d_magh",
+    "timestamp": 1798294654957,
+    "timeStr": "22:17:34",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"key\":\"SAVIOR_POSITIONS_SIM\",\"sizeKB\":63}"
   },
   {
-    "id": "fa_my1g4wyj_b4l4",
-    "timestamp": 1798109778907,
-    "timeStr": "18:56:18",
+    "id": "fa_my4i7je9_hgqe",
+    "timestamp": 1798294659057,
+    "timeStr": "22:17:39",
     "actionType": "AUTO_MARKET_SCAN_START",
     "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
   },
   {
-    "id": "fa_my1g4xc1_twhk",
-    "timestamp": 1798109779393,
-    "timeStr": "18:56:19",
+    "id": "fa_my4i7nhh_2dar",
+    "timestamp": 1798294664357,
+    "timeStr": "22:17:44",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4i83qp_r407",
+    "timestamp": 1798294685425,
+    "timeStr": "22:18:05",
     "actionType": "STATE_PERSIST_START",
-    "details": "{\"key\":\"SCANNER_LIST2_CACHE_MAP_strat-1\",\"sizeKB\":65}"
+    "details": "{\"key\":\"SAVIOR_POSITIONS_SIM\",\"sizeKB\":63}"
+  },
+  {
+    "id": "fa_my4i8atg_ua27",
+    "timestamp": 1798294694596,
+    "timeStr": "22:18:14",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":41,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4i8e3f_ez0b",
+    "timestamp": 1798294698843,
+    "timeStr": "22:18:18",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4i8tug_4lqv",
+    "timestamp": 1798294719256,
+    "timeStr": "22:18:39",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":41,\"tradeLogCount\":662}"
+  },
+  {
+    "id": "fa_my4ia8ii_3jls",
+    "timestamp": 1798294784922,
+    "timeStr": "22:19:44",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4iara5_sk54",
+    "timestamp": 1798294809245,
+    "timeStr": "22:20:09",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4iavai_qbgm",
+    "timestamp": 1798294814442,
+    "timeStr": "22:20:14",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4iavpb_79go",
+    "timestamp": 1798294814975,
+    "timeStr": "22:20:14",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ictte_cxbr",
+    "timestamp": 1798294905842,
+    "timeStr": "22:21:45",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4id011_o42t",
+    "timestamp": 1798294913893,
+    "timeStr": "22:21:53",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4id4dv_6ujq",
+    "timestamp": 1798294919539,
+    "timeStr": "22:21:59",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4idh2b_goh2",
+    "timestamp": 1798294935971,
+    "timeStr": "22:22:15",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4if1s7_hw3b",
+    "timestamp": 1798295009479,
+    "timeStr": "22:23:29",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4iferf_q5cx",
+    "timestamp": 1798295026299,
+    "timeStr": "22:23:46",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ifh0c_lgn3",
+    "timestamp": 1798295029212,
+    "timeStr": "22:23:49",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4ifp0o_x8mu",
+    "timestamp": 1798295039592,
+    "timeStr": "22:23:59",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4ih3b2_ltew",
+    "timestamp": 1798295104766,
+    "timeStr": "22:25:04",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4ihct8_3gl2",
+    "timestamp": 1798295117084,
+    "timeStr": "22:25:17",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ihttx_ipgq",
+    "timestamp": 1798295139141,
+    "timeStr": "22:25:39",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4ihu33_szs9",
+    "timestamp": 1798295139471,
+    "timeStr": "22:25:39",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":40,\"tradeLogCount\":668}"
+  },
+  {
+    "id": "fa_my4ihzzo_tazn",
+    "timestamp": 1798295147124,
+    "timeStr": "22:25:47",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":40,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ijao3_quur",
+    "timestamp": 1798295207619,
+    "timeStr": "22:26:47",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":39,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ijrps_zw3r",
+    "timestamp": 1798295229712,
+    "timeStr": "22:27:09",
+    "actionType": "AUTO_MARKET_SCAN_START",
+    "details": "{\"stage\":\"list1_refresh\",\"strategyId\":\"strat-1\",\"forceFull\":false}"
+  },
+  {
+    "id": "fa_my4ijvvo_km6d",
+    "timestamp": 1798295235108,
+    "timeStr": "22:27:15",
+    "actionType": "STATE_PERSIST_START",
+    "details": "{\"source\":\"App:periodicPersist\",\"posCount\":39,\"tradeLogCount\":674}"
+  },
+  {
+    "id": "fa_my4ijxuk_qs7x",
+    "timestamp": 1798295237660,
+    "timeStr": "22:27:17",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":39,\"enableStrategies\":true}"
+  },
+  {
+    "id": "fa_my4ikl9t_i25e",
+    "timestamp": 1798295268017,
+    "timeStr": "22:27:48",
+    "actionType": "RISK_RECONCILE_START",
+    "details": "{\"source\":\"marketSimulator:tick\",\"positionCount\":39,\"enableStrategies\":true}"
   }
 ]

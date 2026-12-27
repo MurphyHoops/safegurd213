@@ -15,6 +15,7 @@ import { audioService } from './audioService';
 import { checkAutoReopenRules } from './rules/reopen_rules';
 import { ActionConfig } from '../components/Scanner/scannerTypes';
 import { debtManager } from './debtManager';
+import { isCutLogEntry, isRefillLogEntry, isHedgeLogEntry } from './tradeLogClassifier';
 import { recordFlightActionThrottled } from './flightRecorder';
 import {
     StaircaseSimBridge,
@@ -22,6 +23,7 @@ import {
     SEVEN_NODE_LEG_B_TAG,
     type StaircaseLiveOrderRequest,
     type StaircaseLiveOrderResult,
+    type StaircaseLiveTradeLogEvent,
 } from './staircaseHedge/simBridge';
 import type { HedgeCycleState } from './staircaseHedge/strategyEngine';
 import { buildNodeThresholdsFromStartPct } from './staircaseHedge/sevenNodeCycle';
@@ -1397,12 +1399,30 @@ export class MarketSimulator {
         return result;
     }
 
+    private isOscillationFuseActive(): boolean {
+        return Boolean(
+            this.settings?.stopLoss?.fuseEnabled &&
+            !this.settings?.stopLoss?.staircaseAntiLiqEnabled
+        );
+    }
+
     public updateSettings(settings: AppSettings) {
         const oldRealTrading = this.settings.system?.realTrading;
         const oldStaircaseEnabled = Boolean(this.settings.stopLoss?.staircaseAntiLiqEnabled);
         this.settings = this.deepMerge(this.settings, settings);
         const newRealTrading = this.settings.system?.realTrading;
         const newStaircaseEnabled = Boolean(this.settings.stopLoss?.staircaseAntiLiqEnabled);
+
+        if (newStaircaseEnabled) {
+            if (this.settings.stopLoss) {
+                this.settings.stopLoss.fuseEnabled = false;
+            }
+            for (const p of this.positions) {
+                if (p && p.isOscillationLocked) {
+                    p.isOscillationLocked = false;
+                }
+            }
+        }
 
         if (oldStaircaseEnabled && !newStaircaseEnabled) {
             this.staircaseSimBridge.resetAll();
@@ -1569,7 +1589,11 @@ export class MarketSimulator {
         this.symbolsWithFreshPrice.add(upperSymbol);
         
         // Record Initial Log with events array initialized
+        const isNormalAutoReopenOrigin = Boolean(extraProps?.triggerReason?.startsWith('平仓后自动复开'));
         const initialReason = extraProps?.triggerReason || (extraProps?.isManual ? '手动开仓' : (extraProps?.isReopened ? '解套复开' : (signalTf ? `信号初筛开仓 (${signalTf})` : '初始进场')));
+        const openActionName = isNormalAutoReopenOrigin
+            ? '平仓后自动复开'
+            : (extraProps?.isReopened ? '解套复开' : '主仓开仓');
         this.tradeLogs.unshift({
             symbol: upperSymbol,
             entry_id: entryId,
@@ -1588,7 +1612,7 @@ export class MarketSimulator {
             signal_details: (extraProps as any)?.signalDetails || (initialReason ? { reason: initialReason } : undefined),
             events: [{
                 timestamp: newPos.entryTime,
-                action: extraProps?.isReopened ? '解套复开' : '主仓开仓',
+                action: openActionName,
                 price: executionPrice,
                 amount: newPos.amount,
                 reason: initialReason
@@ -1939,8 +1963,13 @@ export class MarketSimulator {
 
                 // 🔒 [盈利清仓即时封存] 若为盈利平仓且该币种持仓已完全清空，立即执行单币周期物理封存
                 const remainingSameSymbolReal = this.positions.filter(p => normalizeSymbol(p.symbol) === cleanTarget && (p.amount || 0) > 0.0001);
-                if (remainingSameSymbolReal.length === 0 && (pos.unrealizedPnL || 0) >= 0) {
-                    this.sealSymbolCycle(pos.symbol);
+                if (remainingSameSymbolReal.length === 0) {
+                    if (!reason.includes('阶梯防爆7节点全平重建')) {
+                        this.staircaseSimBridge.resetSymbol(pos.symbol);
+                    }
+                    if ((pos.unrealizedPnL || 0) >= 0) {
+                        this.sealSymbolCycle(pos.symbol);
+                    }
                 }
 
                 this.checkAndTriggerAutoReopen(pos, reason);
@@ -1957,8 +1986,13 @@ export class MarketSimulator {
 
             // 🔒 [盈利清仓即时封存] 若为盈利平仓且该币种持仓已完全清空，立即执行单币周期物理封存
             const remainingSameSymbolSim = this.positions.filter(p => normalizeSymbol(p.symbol) === cleanTarget && (p.amount || 0) > 0.0001);
-            if (remainingSameSymbolSim.length === 0 && (pos.unrealizedPnL || 0) >= 0) {
-                this.sealSymbolCycle(pos.symbol);
+            if (remainingSameSymbolSim.length === 0) {
+                if (!reason.includes('阶梯防爆7节点全平重建')) {
+                    this.staircaseSimBridge.resetSymbol(pos.symbol);
+                }
+                if ((pos.unrealizedPnL || 0) >= 0) {
+                    this.sealSymbolCycle(pos.symbol);
+                }
             }
 
             // Voice announcement for simulated close
@@ -2057,7 +2091,22 @@ export class MarketSimulator {
 
         let consecutiveLosses = 0;
         const normTarget = normalizeSymbol(closedPos.symbol);
-        const symLogs = this.tradeLogs.filter(l => normalizeSymbol(l.symbol) === normTarget && l.status === 'CLOSED');
+        const sealedCutoff = debtManager.getCycleSealedTimestamp(normTarget);
+        const symLogs = this.tradeLogs
+            .filter(l =>
+                normalizeSymbol(l.symbol) === normTarget &&
+                l.status === 'CLOSED' &&
+                !l.cycle_sealed &&
+                (sealedCutoff === 0 || (l.exit_timestamp || l.entry_timestamp || 0) > sealedCutoff) &&
+                l.log_role !== 'PROCESS_CUT' &&
+                l.log_role !== 'PROCESS_REFILL' &&
+                !isCutLogEntry(l) &&
+                !isRefillLogEntry(l) &&
+                !isHedgeLogEntry(l) &&
+                !l.is_hedge &&
+                !l.main_entry_id
+            )
+            .sort((a, b) => (b.exit_timestamp || b.entry_timestamp || 0) - (a.exit_timestamp || a.entry_timestamp || 0));
         for (const log of symLogs) {
             if ((log.profit_usdt || 0) < 0 || (log.profit_percent || 0) < 0) {
                 consecutiveLosses++;
@@ -2124,7 +2173,7 @@ export class MarketSimulator {
         if (reopenResult.eligible) {
             this.addLog('SUCCESS', `🔄 [平仓后自动复开放行] ${closedPos.symbol} ${closedPos.side} | 原因: ${reopenResult.reason} | 启动即时复开！`);
             audioService.speak(`${closedPos.symbol.replace('USDT', '')}平仓后自动复开`, true);
-            this.reopenPosition(closedPos, `平仓后自动复开 [${closeReason}]`);
+            this.reopenPosition(closedPos, `平仓后自动复开 [${closeReason}]`, { isNormalAutoReopen: true });
         } else {
             this.addLog('WARNING', `🛡️ [平仓后自动复开拦截] ${closedPos.symbol} ${closedPos.side} | 拦截原因: ${reopenResult.reason}`);
         }
@@ -2201,6 +2250,9 @@ export class MarketSimulator {
             this.positions = this.positions.filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero && !p.isBeingClosed);
 
             // 🔒 [核心封存] 对冲盈利解套清仓或断臂清仓成功，将该币种前序所有止损/砍仓数据彻底封存隔离！
+            if (!reason.includes('阶梯防爆7节点全平重建') && !this.positions.some(p => normalizeSymbol(p.symbol) === cleanMainSym && (p.amount || 0) > 0.0001)) {
+                this.staircaseSimBridge.resetSymbol(main.symbol);
+            }
             this.sealSymbolCycle(main.symbol);
 
             // Voice announcement for simulated closePair
@@ -2239,11 +2291,13 @@ export class MarketSimulator {
         }
     }
 
-    public reopenPosition(pos: Position, reason: string) {
+    public reopenPosition(pos: Position, reason: string, options?: { isNormalAutoReopen?: boolean }) {
         this.addLog('INFO', `[调试] 进入 reopenPosition: ${pos.symbol} ${pos.side} reason: ${reason}`);
         const symbolKey = normalizeSymbol(pos.symbol);
         const throttleKey = `${symbolKey}_${pos.side}`;
         const now = Date.now();
+        const isNormalAutoReopen = Boolean(options?.isNormalAutoReopen || reason.startsWith('平仓后自动复开'));
+        const isStaircaseActive = Boolean(this.settings?.stopLoss?.staircaseAntiLiqEnabled);
 
         // 1. Cooldown / Throttle check: Prevent multiple reopens in the same second (1000ms)
         if (this.lastReopenTimes[throttleKey] && now - this.lastReopenTimes[throttleKey] < 1000) {
@@ -2251,24 +2305,26 @@ export class MarketSimulator {
             return;
         }
 
-        // 2. Max Reopen Count & Fuse Check (统一震荡磨损熔断检查)
+        // 2. Max Reopen Count & Fuse Check (仅限防爆/断臂解套复开；平仓后自动复开由7道护城河独立管控，启动阶梯防爆时震荡熔断失效)
         const maxReopen = this.settings.stopLoss?.maxReopenCount ?? 3;
         const nextReopenCount = (pos.reopenCount || 0) + 1;
         const currentRefillCount = pos.refillCount || 0;
-        const fuseEnabled = this.settings?.stopLoss?.fuseEnabled;
+        const fuseEnabled = this.isOscillationFuseActive();
         const maxRetries = this.settings?.stopLoss?.maxHedgeRetries || 3;
 
-        if (pos.isOscillationLocked) {
-            this.addLog('WARNING', `⚠️ [原仓位复开] 拦截: ${pos.symbol} ${pos.side} 已触发震荡磨损保护熔断锁定，停止自动复开！`);
-            return;
+        if (!isNormalAutoReopen && !isStaircaseActive) {
+            if (pos.isOscillationLocked) {
+                this.addLog('WARNING', `⚠️ [原仓位复开] 拦截: ${pos.symbol} ${pos.side} 已触发震荡磨损保护熔断锁定，停止自动复开！`);
+                return;
+            }
+
+            if (nextReopenCount > maxReopen) {
+                this.addLog('WARNING', `⚠️ [原仓位复开] 拦截: ${pos.symbol} ${pos.side} 复开次数 (${nextReopenCount}) 超过最大限制 (${maxReopen})`);
+                return;
+            }
         }
 
-        if (nextReopenCount > maxReopen) {
-            this.addLog('WARNING', `⚠️ [原仓位复开] 拦截: ${pos.symbol} ${pos.side} 复开次数 (${nextReopenCount}) 超过最大限制 (${maxReopen})`);
-            return;
-        }
-
-        const nextTotalRefill = currentRefillCount + 1;
+        const nextTotalRefill = isNormalAutoReopen ? 0 : (currentRefillCount + 1);
         this.lastReopenTimes[throttleKey] = now;
 
         // 根据 Option A（选项 A）：
@@ -2289,6 +2345,7 @@ export class MarketSimulator {
             parentEntryId: pos.entryId,
             entryPrice: refPrice > 0 ? refPrice : undefined,
             markPrice: refPrice > 0 ? refPrice : undefined,
+            triggerReason: isNormalAutoReopen ? reason : undefined,
             // 🔒 [新周期绝对零负债] 复开属于全新一轮开仓生命周期，坚决物理隔离历史负债
             cumulativeAmputationLoss: 0,
             cumulativeHedgeLoss: 0,
@@ -2297,12 +2354,13 @@ export class MarketSimulator {
             isAmputated: false,
             amputatedAmount: 0,
             isHedged: false,
+            isOscillationLocked: false,
             ema10Cross20Price: pos.ema10Cross20Price || pos.entryEmas?.ema20 || pos.entryEmas?.ema10 || refPrice,
             exchange: pos.exchange || this.settings?.system?.activeExchange || 'BINANCE'
         };
 
-        // 检查复开后是否达到熔断上限
-        if (fuseEnabled && nextTotalRefill >= maxRetries) {
+        // 检查复开后是否达到熔断上限（仅防爆/断臂解套复开且未开启阶梯防爆时生效）
+        if (!isNormalAutoReopen && fuseEnabled && nextTotalRefill >= maxRetries) {
             extraProps.isOscillationLocked = true;
             const mode = this.settings?.stopLoss?.fuseActionMode || 'MANUAL';
             const alertEnabled = this.settings?.stopLoss?.fuseAlertEnabled !== false;
@@ -2440,11 +2498,15 @@ export class MarketSimulator {
             return;
         }
 
-        // 🔒 [震荡磨损保护熔断机制] 检查当前币种熔断状态与循环次数（交易员手动砍仓特权放行）
+        // 🔒 [震荡磨损保护熔断机制] 检查当前币种熔断状态与循环次数（交易员手动砍仓特权放行；启动阶梯防爆时失效）
         const currentAmpCount = position.amputationCount || 0;
         const currentRefillCount = position.refillCount || 0;
         const maxRetries = this.settings?.stopLoss?.maxHedgeRetries || 3;
-        if (!isManualOp && (position.isOscillationLocked || (this.settings?.stopLoss?.fuseEnabled && (currentAmpCount >= maxRetries || currentRefillCount >= maxRetries)))) {
+        if (
+            !isManualOp &&
+            !this.settings?.stopLoss?.staircaseAntiLiqEnabled &&
+            (position.isOscillationLocked || (this.isOscillationFuseActive() && (currentAmpCount >= maxRetries || currentRefillCount >= maxRetries)))
+        ) {
             console.warn(`[Amputation Fuse] 🛡️ 震荡磨损保护熔断拦截: ${position.symbol} 已触发熔断(补仓${currentRefillCount}次/砍仓${currentAmpCount}次)，停止继续砍仓！`);
             return;
         }
@@ -2832,11 +2894,15 @@ export class MarketSimulator {
             return;
         }
 
-        // 🔒 [震荡磨损保护熔断机制 Strategy 5] 熔断锁检测（交易员手动补仓特权放行）
-        const fuseEnabled = this.settings?.stopLoss?.fuseEnabled;
+        // 🔒 [震荡磨损保护熔断机制 Strategy 5] 熔断锁检测（交易员手动补仓特权放行；启动阶梯防爆时失效）
+        const fuseEnabled = this.isOscillationFuseActive();
         const maxRetries = this.settings?.stopLoss?.maxHedgeRetries || 3;
         const currentRefillCount = position.refillCount || 0;
-        if (!isManual && (position.isOscillationLocked || (fuseEnabled && currentRefillCount >= maxRetries))) {
+        if (
+            !isManual &&
+            !this.settings?.stopLoss?.staircaseAntiLiqEnabled &&
+            (position.isOscillationLocked || (fuseEnabled && currentRefillCount >= maxRetries))
+        ) {
             console.warn(`[Refill Locked] 🛡️ 拦截补仓: ${position.symbol} ${position.side} 已处于震荡磨损熔断锁定状态(补仓次数: ${currentRefillCount}/${maxRetries})`);
             return;
         }
@@ -3097,7 +3163,7 @@ export class MarketSimulator {
         // 🔒 当 totalRefillCount >= totalAmpCount 强制锁定 isAmputated = false 和 amputatedAmount = 0 时，立即持久化落盘
         this.syncPositionsToStorage(false);
 
-        const fuseEnabled = this.settings?.stopLoss?.fuseEnabled;
+        const fuseEnabled = this.isOscillationFuseActive();
         const maxRetries = this.settings?.stopLoss?.maxHedgeRetries || 3;
 
         if (fuseEnabled && nextRefillCount >= maxRetries) {
@@ -3262,6 +3328,23 @@ export class MarketSimulator {
         }
     }
 
+    private findPrimaryOpenTradeLog(entryId: string | undefined, symKey: string, side: PositionSide): TradeLog | undefined {
+        const isPrimaryCandidate = (l: TradeLog) =>
+            l.status === 'OPEN' &&
+            !l.parent_entry_id &&
+            l.log_role !== 'PROCESS_REFILL' &&
+            l.log_role !== 'PROCESS_CUT' &&
+            !l.exit_reason?.includes('补仓') &&
+            !l.exit_reason?.includes('加仓') &&
+            !l.entry_id?.includes('_refill_') &&
+            !l.entry_id?.includes('_heal_refill_');
+        if (entryId) {
+            const exact = this.tradeLogs.find(l => l.entry_id === entryId && isPrimaryCandidate(l));
+            if (exact) return exact;
+        }
+        return this.tradeLogs.find(l => isPrimaryCandidate(l) && normalizeSymbol(l.symbol) === symKey && l.direction === side);
+    }
+
     /**
      * 阶梯防爆解套还原专用：按精确数量部分减仓主仓（保留初始数量），结算对应比例盈亏并还原普通标记。
      */
@@ -3288,6 +3371,14 @@ export class MarketSimulator {
         this.account.marginBalance += realizedPnl;
         this.account.totalBalance = this.account.marginBalance;
 
+        const now = Date.now();
+        const entryPx = liveMain.entryPrice || execPrice;
+        const trimCostUsdt = actualCloseQty * entryPx;
+        const trimProfitPercent = entryPx > 0 ? (priceDelta / entryPx) * 100 : 0;
+        const isHedgePos = this.isHedgePosition(liveMain);
+        const trimActionName = realizedPnl >= 0 ? '清退还原减仓' : '清退还原止损';
+        const cleanSym = normalizeSymbol(liveMain.symbol);
+
         liveMain.amount = Math.max(safeKeepMin, liveMain.amount - actualCloseQty);
         liveMain.cost_usdt = Math.round(liveMain.amount * liveMain.entryPrice * 100) / 100;
         liveMain.markPrice = execPrice;
@@ -3298,6 +3389,40 @@ export class MarketSimulator {
         liveMain.isHedged = false;
         liveMain.isUnshackled = true;
         delete liveMain.hedgeSignalTriggered;
+
+        this.tradeLogs.unshift({
+            symbol: liveMain.symbol,
+            entry_id: `${liveMain.entryId || liveMain.symbol}_cut_${now}_${Math.random().toString(36).slice(2, 6)}`,
+            parent_entry_id: liveMain.entryId,
+            status: 'CLOSED',
+            log_role: 'PROCESS_CUT',
+            profit_usdt: realizedPnl,
+            profit_percent: trimProfitPercent,
+            exit_reason: reason || trimActionName,
+            is_hedge: isHedgePos,
+            entry_timestamp: liveMain.entryTime || now,
+            exit_timestamp: now,
+            direction: liveMain.side,
+            cost_usdt: trimCostUsdt,
+            entry_price: liveMain.entryPrice,
+            exit_price: execPrice,
+            current_amount: actualCloseQty,
+            correlationId: liveMain.correlationId,
+            timeframe: (liveMain as any).signalTf || (liveMain as any).timeframe,
+            events: [{
+                timestamp: now,
+                action: trimActionName,
+                price: execPrice,
+                amount: actualCloseQty,
+                reason: reason || trimActionName,
+                pnl: realizedPnl
+            }]
+        });
+
+        const parentOpenLog = this.findPrimaryOpenTradeLog(liveMain.entryId, cleanSym, liveMain.side);
+        if (parentOpenLog) {
+            parentOpenLog.current_amount = liveMain.amount;
+        }
 
         const filledAmountU = Math.round(actualCloseQty * execPrice * 100) / 100;
         this.addTradeEvent(
@@ -3312,6 +3437,7 @@ export class MarketSimulator {
             realizedPnl >= 0 ? 'SUCCESS' : 'INFO',
             `[阶梯防爆解套还原] ${liveMain.symbol} 部分清退新增主仓 ${actualCloseQty.toFixed(6)}，保留 ${liveMain.amount.toFixed(6)}，已实现 ${realizedPnl.toFixed(4)}U`
         );
+        this.syncPositionsToStorage(false);
         this.emitUpdate(true);
         return { filledQty: actualCloseQty, avgPrice: execPrice, filledAmountU };
     }
@@ -3344,7 +3470,52 @@ export class MarketSimulator {
         this.account.marginBalance += realizedPnl;
         this.account.totalBalance = this.account.marginBalance;
 
+        const now = Date.now();
+        const entryPx = liveMain.entryPrice || execPrice;
+        const cutCostUsdt = cutQty * entryPx;
+        const cutProfitPercent = entryPx > 0 ? (priceDelta / entryPx) * 100 : 0;
+        const isHedgePos = this.isHedgePosition(liveMain);
+        const cutActionName = isHedgePos ? '防爆对冲砍仓' : '原仓位砍仓';
+        const cleanSym = normalizeSymbol(liveMain.symbol);
+
         const remainingQty = Math.max(0, liveMain.amount - cutQty);
+        const remainingValU = remainingQty * (execPrice || liveMain.entryPrice || 0);
+        const isFullCut = ratio >= 0.9999 || remainingQty <= 1e-9 || remainingValU <= 0.01;
+
+        this.tradeLogs.unshift({
+            symbol: liveMain.symbol,
+            entry_id: `${liveMain.entryId || liveMain.symbol}_cut_${now}_${Math.random().toString(36).slice(2, 6)}`,
+            parent_entry_id: liveMain.entryId,
+            status: 'CLOSED',
+            log_role: 'PROCESS_CUT',
+            profit_usdt: realizedPnl,
+            profit_percent: cutProfitPercent,
+            exit_reason: reason || cutActionName,
+            is_hedge: isHedgePos,
+            entry_timestamp: liveMain.entryTime || now,
+            exit_timestamp: now,
+            direction: liveMain.side,
+            cost_usdt: cutCostUsdt,
+            entry_price: liveMain.entryPrice,
+            exit_price: execPrice,
+            current_amount: cutQty,
+            correlationId: liveMain.correlationId,
+            timeframe: (liveMain as any).signalTf || (liveMain as any).timeframe,
+            events: [{
+                timestamp: now,
+                action: cutActionName,
+                price: execPrice,
+                amount: cutQty,
+                reason: reason || cutActionName,
+                pnl: realizedPnl
+            }]
+        });
+
+        const parentOpenLog = this.findPrimaryOpenTradeLog(liveMain.entryId, cleanSym, liveMain.side);
+        if (parentOpenLog) {
+            parentOpenLog.current_amount = isFullCut ? 0 : remainingQty;
+        }
+
         this.addTradeEvent(
             liveMain,
             realizedPnl >= 0 ? '盈利平仓' : '止损平仓',
@@ -3353,7 +3524,7 @@ export class MarketSimulator {
             reason,
             realizedPnl
         );
-        if (remainingQty <= 0.0001) {
+        if (isFullCut) {
             this.positions = this.positions.filter(p => p.entryId !== liveMain.entryId);
         } else {
             liveMain.amount = remainingQty;
@@ -3363,9 +3534,9 @@ export class MarketSimulator {
             liveMain.unrealizedPnLPercentage = liveMain.entryPrice > 0
                 ? (priceDelta / liveMain.entryPrice) * 100
                 : 0;
-            liveMain.isHedged = true;
         }
         this.addLog('INFO', `[阶梯防爆7节点] ${liveMain.symbol} 砍仓原A ${actualCutU.toFixed(2)}U（剩余 ${remainingQty.toFixed(6)}），已实现 ${realizedPnl.toFixed(4)}U`);
+        this.syncPositionsToStorage(this.positions.length === 0);
         this.emitUpdate(true);
         return { filledQty: cutQty, avgPrice: execPrice, filledAmountU: Math.round(actualCutU * 100) / 100 };
     }
@@ -3384,6 +3555,21 @@ export class MarketSimulator {
     ): { filledQty: number; avgPrice: number; filledAmountU: number } | null {
         if (!(addAmountU > 0) || !(execPrice > 0)) return null;
         const addQty = addAmountU / execPrice;
+        const now = Date.now();
+        const roundedAddU = Math.round(addAmountU * 100) / 100;
+
+        const anchorMainPos = this.positions.find(
+            p => normalizeSymbol(p.symbol) === symKey &&
+                p.side === side &&
+                !p.mainPositionId &&
+                !String(p.entryId || '').startsWith(SEVEN_NODE_LEG_B_PREFIX) &&
+                !String(p.triggerReason || '').includes(SEVEN_NODE_LEG_B_TAG)
+        );
+        const anchorMainOpenLog = this.findPrimaryOpenTradeLog(anchorMainPos?.entryId, symKey, side);
+        const anchorMainId = anchorMainPos?.entryId || anchorMainOpenLog?.entry_id;
+        const anchorCorrelationId = anchorMainPos?.correlationId || anchorMainOpenLog?.correlationId;
+        const anchorTimeframe = (anchorMainPos as any)?.signalTf || anchorMainOpenLog?.timeframe;
+
         const existingB = this.positions.find(
             p => normalizeSymbol(p.symbol) === symKey &&
                 p.side === side &&
@@ -3402,11 +3588,42 @@ export class MarketSimulator {
             existingB.cost_usdt = Math.round(((Number(existingB.cost_usdt) || oldQty * existingB.entryPrice) + addAmountU) * 100) / 100;
             existingB.markPrice = execPrice;
             existingB.triggerReason = reason;
+
+            const parentRefId = existingB.parentEntryId || anchorMainId || existingB.entryId;
+            this.tradeLogs.unshift({
+                symbol: existingB.symbol,
+                entry_id: `${existingB.entryId}_refill_${now}_${Math.random().toString(36).slice(2, 6)}`,
+                parent_entry_id: parentRefId,
+                status: 'OPEN',
+                log_role: 'PROCESS_REFILL',
+                is_hedge: false,
+                entry_timestamp: now,
+                direction: side,
+                cost_usdt: roundedAddU,
+                entry_price: execPrice,
+                current_amount: addQty,
+                correlationId: existingB.correlationId || anchorCorrelationId,
+                timeframe: (existingB as any).signalTf || anchorTimeframe,
+                exit_reason: reason || `原仓位B加仓 (${roundedAddU.toFixed(2)} U)`,
+                events: [{
+                    timestamp: now,
+                    action: '原仓位B加仓',
+                    price: execPrice,
+                    amount: addQty,
+                    reason: reason || `原仓位B加仓 ${roundedAddU.toFixed(2)} U`
+                }]
+            });
+            const existingBOpenLog = this.tradeLogs.find(l => l.entry_id === existingB.entryId && l.status === 'OPEN');
+            if (existingBOpenLog) {
+                existingBOpenLog.current_amount = newQty;
+            }
+
             this.addTradeEvent(existingB, '补仓加码', execPrice, addQty, reason);
+            this.syncPositionsToStorage(false);
             this.emitUpdate(true);
-            return { filledQty: addQty, avgPrice: execPrice, filledAmountU: Math.round(addAmountU * 100) / 100 };
+            return { filledQty: addQty, avgPrice: execPrice, filledAmountU: roundedAddU };
         }
-        const entryId = `${SEVEN_NODE_LEG_B_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const entryId = `${SEVEN_NODE_LEG_B_PREFIX}${now}_${Math.random().toString(36).slice(2, 8)}`;
         const posB: Position = {
             symbol: symKey,
             side,
@@ -3418,16 +3635,45 @@ export class MarketSimulator {
             unrealizedPnL: 0,
             unrealizedPnLPercentage: 0,
             entryId,
-            entryTime: Date.now(),
-            cost_usdt: Math.round(addAmountU * 100) / 100,
+            entryTime: now,
+            cost_usdt: roundedAddU,
             leverage,
             exchange,
             triggerReason: reason,
+            ...(anchorMainId ? { parentEntryId: anchorMainId } : {}),
+            ...(anchorCorrelationId !== undefined ? { correlationId: anchorCorrelationId } : {}),
+            ...(anchorTimeframe ? { signalTf: anchorTimeframe } : {}),
         };
         this.positions.push(posB);
+
+        this.tradeLogs.unshift({
+            symbol: posB.symbol,
+            entry_id: entryId,
+            ...(anchorMainId ? { parent_entry_id: anchorMainId } : {}),
+            status: 'OPEN',
+            log_role: 'PROCESS_REFILL',
+            is_hedge: false,
+            entry_timestamp: now,
+            direction: side,
+            cost_usdt: roundedAddU,
+            entry_price: execPrice,
+            current_amount: addQty,
+            correlationId: anchorCorrelationId,
+            timeframe: anchorTimeframe,
+            exit_reason: reason || `原仓位B开仓 (${roundedAddU.toFixed(2)} U)`,
+            events: [{
+                timestamp: now,
+                action: '原仓位B开仓',
+                price: execPrice,
+                amount: addQty,
+                reason: reason || `原仓位B开仓 ${roundedAddU.toFixed(2)} U`
+            }]
+        });
+
         this.addTradeEvent(posB, '策略开仓', execPrice, addQty, reason);
+        this.syncPositionsToStorage(false);
         this.emitUpdate(true);
-        return { filledQty: addQty, avgPrice: execPrice, filledAmountU: Math.round(addAmountU * 100) / 100 };
+        return { filledQty: addQty, avgPrice: execPrice, filledAmountU: roundedAddU };
     }
 
     /**
@@ -3447,11 +3693,43 @@ export class MarketSimulator {
         const liveB = legBPos ? this.positions.find(p => p.entryId === legBPos.entryId && p.amount > 0) ?? null : null;
 
         if (promoteBToA && liveB) {
-            liveB.entryId = `MAIN_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const now = Date.now();
+            const oldBEntryId = liveB.entryId;
+            const promotedEntryId = `MAIN_${now}_${Math.random().toString(36).slice(2, 8)}`;
+            const promotedCostU = Math.round((Number(liveB.cost_usdt) || liveB.amount * liveB.entryPrice) * 100) / 100;
+            this.addTradeEvent(liveB, '清退还原晋升主仓', execPrice, liveB.amount, reason);
+
+            liveB.entryId = promotedEntryId;
             liveB.isHedged = false;
             liveB.isUnshackled = true;
             liveB.triggerReason = reason;
             this.positions = this.positions.filter(p => !liveA || p.entryId !== liveA.entryId);
+
+            this.tradeLogs.unshift({
+                symbol: liveB.symbol,
+                entry_id: promotedEntryId,
+                parent_entry_id: oldBEntryId,
+                status: 'OPEN',
+                log_role: 'MAIN_OPEN',
+                is_hedge: false,
+                entry_timestamp: now,
+                direction: liveB.side,
+                cost_usdt: promotedCostU,
+                entry_price: liveB.entryPrice,
+                current_amount: liveB.amount,
+                correlationId: liveB.correlationId,
+                timeframe: (liveB as any).signalTf,
+                exit_reason: reason || '阶梯防爆解套还原：原B晋升为主仓A',
+                events: [{
+                    timestamp: now,
+                    action: '清退还原晋升主仓',
+                    price: execPrice,
+                    amount: liveB.amount,
+                    reason: reason || '阶梯防爆解套还原：原B晋升为主仓A'
+                }]
+            });
+
+            this.syncPositionsToStorage(false);
             this.emitUpdate(true);
             return true;
         }
@@ -3463,20 +3741,57 @@ export class MarketSimulator {
                 : liveA.entryPrice;
             const costA = Number(liveA.cost_usdt) || liveA.amount * liveA.entryPrice;
             const costB = Number(liveB.cost_usdt) || liveB.amount * liveB.entryPrice;
+            const mergedBQty = liveB.amount;
             liveA.amount = totalQty;
             liveA.entryPrice = weightedEntry;
             liveA.cost_usdt = Math.round((costA + costB) * 100) / 100;
             this.positions = this.positions.filter(p => p.entryId !== liveB.entryId);
+
+            const parentOpenLog = this.findPrimaryOpenTradeLog(liveA.entryId, symKey, liveA.side);
+            if (parentOpenLog) {
+                parentOpenLog.current_amount = totalQty;
+            }
+            this.addTradeEvent(liveA, '清退还原合并', execPrice, mergedBQty, reason);
         }
 
         if (liveA && restoreToAmountU && restoreToAmountU > 0 && execPrice > 0) {
+            const now = Date.now();
             const addQty = restoreToAmountU / execPrice;
             const totalQty = liveA.amount + addQty;
+            const roundedRestoreU = Math.round(restoreToAmountU * 100) / 100;
             liveA.entryPrice = totalQty > 0
                 ? (liveA.amount * liveA.entryPrice + addQty * execPrice) / totalQty
                 : execPrice;
             liveA.amount = totalQty;
             liveA.cost_usdt = Math.round(((Number(liveA.cost_usdt) || 0) + restoreToAmountU) * 100) / 100;
+
+            this.tradeLogs.unshift({
+                symbol: liveA.symbol,
+                entry_id: `${liveA.entryId}_refill_${now}_${Math.random().toString(36).slice(2, 6)}`,
+                parent_entry_id: liveA.entryId,
+                status: 'OPEN',
+                log_role: 'PROCESS_REFILL',
+                is_hedge: false,
+                entry_timestamp: now,
+                direction: liveA.side,
+                cost_usdt: roundedRestoreU,
+                entry_price: execPrice,
+                current_amount: addQty,
+                correlationId: liveA.correlationId,
+                timeframe: (liveA as any).signalTf,
+                exit_reason: reason || `原仓位清退还原补仓 (${roundedRestoreU.toFixed(2)} U)`,
+                events: [{
+                    timestamp: now,
+                    action: '原仓位清退还原补仓',
+                    price: execPrice,
+                    amount: addQty,
+                    reason: reason || `原仓位清退还原补仓 ${roundedRestoreU.toFixed(2)} U`
+                }]
+            });
+            const parentOpenLog = this.findPrimaryOpenTradeLog(liveA.entryId, symKey, liveA.side);
+            if (parentOpenLog) {
+                parentOpenLog.current_amount = liveA.amount;
+            }
             this.addTradeEvent(liveA, '补仓加码', execPrice, addQty, reason);
         }
 
@@ -3487,6 +3802,7 @@ export class MarketSimulator {
             target.triggerReason = reason;
             delete target.hedgeSignalTriggered;
         }
+        this.syncPositionsToStorage(false);
         this.emitUpdate(true);
         return Boolean(target || (!liveA && !liveB && symKey && side));
     }
@@ -3521,6 +3837,168 @@ export class MarketSimulator {
         });
         this.emitUpdate(true);
         return this.positions.some(p => normalizeSymbol(p.symbol) === symKey && p.side === side && p.amount > 0);
+    }
+
+    /**
+     * 阶梯防爆 7 节点实盘专用流水入库：为砍仓、对冲开加平、原B开加、原A还原/全平/复开写入精确角色与订单ID，
+     * 避免实盘回执被判为外部手工单，同时支持 300ms 整单 realizedPnl 对账自动回填。
+     */
+    private recordLiveStaircaseTradeLog(evt: StaircaseLiveTradeLogEvent): void {
+        const normSym = normalizeSymbol(evt.symbol);
+        if (!normSym) return;
+        const now = Date.now();
+        const orderIdStr = evt.orderId ? String(evt.orderId) : undefined;
+        if (orderIdStr) {
+            this.registerExecutedOrderId(orderIdStr);
+            const dupLog = this.tradeLogs.find(l => l.binance_order_id && String(l.binance_order_id) === orderIdStr);
+            if (dupLog) {
+                if (!dupLog.exit_reason) dupLog.exit_reason = evt.reason;
+                this.emitUpdate(true);
+                return;
+            }
+        }
+
+        const isHedgePurpose = evt.purpose === 'OPEN_HEDGE' || evt.purpose === 'CLOSE_HEDGE';
+        const existingMainOpen = this.tradeLogs.find(l =>
+            normalizeSymbol(l.symbol) === normSym &&
+            l.status === 'OPEN' &&
+            !l.is_hedge &&
+            !l.cycle_sealed &&
+            !this.tradeLogs.some(c =>
+                c.status === 'CLOSED' &&
+                c.log_role === 'MAIN_CLOSE' &&
+                (c.parent_entry_id === l.entry_id ||
+                    (normalizeSymbol(c.symbol) === normSym &&
+                        c.direction === l.direction &&
+                        (c.exit_timestamp || 0) >= (l.entry_timestamp || 0)))
+            )
+        );
+        const existingHedgeOpen = this.tradeLogs.find(l =>
+            normalizeSymbol(l.symbol) === normSym &&
+            l.status === 'OPEN' &&
+            !!l.is_hedge &&
+            l.direction === evt.side &&
+            !l.cycle_sealed &&
+            !this.tradeLogs.some(c =>
+                c.status === 'CLOSED' &&
+                c.log_role === 'HEDGE_CLOSE' &&
+                (c.parent_entry_id === l.entry_id ||
+                    (normalizeSymbol(c.symbol) === normSym &&
+                        c.direction === evt.side &&
+                        (c.exit_timestamp || 0) >= (l.entry_timestamp || 0)))
+            )
+        );
+
+        let logRole: TradeLog['log_role'] = 'MAIN_OPEN';
+        let isHedge = false;
+        let actionLabel = '实盘成交';
+        let entryIdPrefix = `STR_${normSym}`;
+        let parentEntryId: string | undefined = evt.mainEntryIdHint || existingMainOpen?.entry_id;
+        let mainEntryId: string | undefined = evt.mainEntryIdHint || existingMainOpen?.entry_id;
+
+        if (evt.purpose === 'CUT_A') {
+            logRole = 'PROCESS_CUT';
+            isHedge = false;
+            actionLabel = '原仓位砍仓';
+            entryIdPrefix = `${parentEntryId || `MAIN_${normSym}`}_cut_live`;
+        } else if (evt.purpose === 'OPEN_HEDGE') {
+            isHedge = true;
+            if (existingHedgeOpen) {
+                logRole = 'PROCESS_REFILL';
+                actionLabel = '防爆对冲补仓';
+                parentEntryId = existingHedgeOpen.entry_id;
+                mainEntryId = evt.mainEntryIdHint || existingHedgeOpen.main_entry_id || existingMainOpen?.entry_id;
+                entryIdPrefix = `${existingHedgeOpen.entry_id}_refill_live`;
+            } else {
+                logRole = 'HEDGE_OPEN';
+                actionLabel = '防爆对冲开仓';
+                parentEntryId = undefined;
+                mainEntryId = evt.mainEntryIdHint || existingMainOpen?.entry_id;
+                entryIdPrefix = `HEDGE_LIVE_${normSym}`;
+            }
+        } else if (evt.purpose === 'OPEN_B' || evt.purpose === 'ADD_B' || evt.purpose === 'RESTORE_A') {
+            logRole = 'PROCESS_REFILL';
+            isHedge = false;
+            actionLabel =
+                evt.purpose === 'OPEN_B'
+                    ? '原仓位B开仓'
+                    : evt.purpose === 'ADD_B'
+                        ? '原仓位B加仓'
+                        : '原仓位清退还原补仓';
+            entryIdPrefix = `${parentEntryId || `MAIN_${normSym}`}_refill_live`;
+        } else if (evt.purpose === 'REOPEN_A') {
+            logRole = 'MAIN_OPEN';
+            isHedge = false;
+            actionLabel = '原仓位复开';
+            parentEntryId = undefined;
+            mainEntryId = undefined;
+            entryIdPrefix = `MAIN_LIVE_${normSym}`;
+        } else if (evt.purpose === 'CLOSE_HEDGE') {
+            logRole = 'HEDGE_CLOSE';
+            isHedge = true;
+            actionLabel = '防爆对冲平仓';
+            parentEntryId = existingHedgeOpen?.entry_id;
+            mainEntryId = evt.mainEntryIdHint || existingHedgeOpen?.main_entry_id || existingMainOpen?.entry_id;
+            entryIdPrefix = `${existingHedgeOpen?.entry_id || `HEDGE_${normSym}`}_close_live`;
+        } else if (evt.purpose === 'CLOSE_MAIN') {
+            logRole = 'MAIN_CLOSE';
+            isHedge = false;
+            actionLabel = '原仓位全平';
+            entryIdPrefix = `${parentEntryId || `MAIN_${normSym}`}_close_live`;
+        }
+
+        const execPrice = Number(evt.avgPrice || 0);
+        const qty = Number(evt.filledQty || 0);
+        const costUsdt = Number(evt.filledAmountU || 0) > 0
+            ? Number(evt.filledAmountU)
+            : (qty > 0 && execPrice > 0 ? qty * execPrice : 0);
+        const entryPrice = evt.action === 'CLOSE'
+            ? Number(evt.entryPriceHint || (isHedgePurpose ? existingHedgeOpen?.entry_price : existingMainOpen?.entry_price) || execPrice)
+            : execPrice;
+
+        let prelimPnl: number | undefined;
+        let prelimPct: number | undefined;
+        if (evt.action === 'CLOSE') {
+            const basisCost = qty > 0 && entryPrice > 0 ? qty * entryPrice : costUsdt;
+            const diffRatio = entryPrice > 0 && execPrice > 0
+                ? (evt.side === PositionSide.LONG ? (execPrice - entryPrice) / entryPrice : (entryPrice - execPrice) / entryPrice)
+                : 0;
+            prelimPnl = Math.round(basisCost * diffRatio * 10000) / 10000;
+            prelimPct = Math.round(diffRatio * 10000) / 100;
+        }
+
+        const randSuffix = Math.random().toString(36).substring(2, 6);
+        this.tradeLogs.unshift({
+            symbol: normSym,
+            entry_id: `${entryIdPrefix}_${now}_${randSuffix}`,
+            binance_order_id: orderIdStr,
+            status: evt.action === 'CLOSE' ? 'CLOSED' : 'OPEN',
+            log_role: logRole,
+            is_hedge: isHedge,
+            is_reopened: evt.purpose === 'REOPEN_A' ? true : undefined,
+            parent_entry_id: parentEntryId,
+            main_entry_id: mainEntryId,
+            entry_timestamp: now,
+            exit_timestamp: evt.action === 'CLOSE' ? now : undefined,
+            direction: evt.side,
+            cost_usdt: costUsdt,
+            entry_price: entryPrice,
+            exit_price: evt.action === 'CLOSE' ? execPrice : undefined,
+            current_amount: evt.action === 'OPEN' ? qty : undefined,
+            profit_usdt: prelimPnl,
+            profit_percent: prelimPct,
+            exit_reason: evt.reason,
+            events: [{
+                timestamp: now,
+                action: actionLabel,
+                price: execPrice,
+                amount: qty,
+                reason: evt.reason,
+                pnl: prelimPnl,
+            }],
+        });
+
+        this.emitUpdate(true);
     }
 
     private recordTradeLog(p: Position, reason: string) {
@@ -4455,9 +4933,11 @@ export class MarketSimulator {
             const isRefill = existingPosIdx >= 0;
 
             // 检查该 orderId 或 10秒内同币同向是否已存在开仓流水记录
+            const clientOrdId = String(trade.clientOrderId || '');
+            const isStaircaseOpen = clientOrdId.startsWith('STR_');
             const alreadyHasOpen = this.tradeLogs.find(l => 
                 ((orderId && l.binance_order_id && String(l.binance_order_id) === orderId) ||
-                 (normalizeSymbol(l.symbol) === normSym && l.direction === inferredDirection && Math.abs((l.entry_timestamp || 0) - tradeTime) < 10000)) &&
+                 (!isStaircaseOpen && normalizeSymbol(l.symbol) === normSym && l.direction === inferredDirection && Math.abs((l.entry_timestamp || 0) - tradeTime) < 10000)) &&
                 l.status === 'OPEN'
             );
 
@@ -4467,7 +4947,7 @@ export class MarketSimulator {
                 alreadyHasOpen.cost_usdt = qty * (avgPrice || alreadyHasOpen.entry_price || 0);
                 if (avgPrice > 0) alreadyHasOpen.entry_price = avgPrice;
                 if (orderId) this.knownOrderIds.add(orderId);
-            } else {
+            } else if (!isStaircaseOpen) {
                 // 崭新独立开仓/补仓流水记录
                 const opposingPos = this.positions.find(p => normalizeSymbol(p.symbol) === normSym && (p.exchange || 'BINANCE') === 'BINANCE' && p.side !== inferredDirection);
                 const isHedge = !!opposingPos || this.tradeLogs.some(l => normalizeSymbol(l.symbol) === normSym && l.status === 'OPEN' && l.direction !== inferredDirection);
@@ -4503,6 +4983,8 @@ export class MarketSimulator {
                 });
 
                 if (orderId) this.knownOrderIds.add(orderId);
+            } else if (orderId) {
+                this.knownOrderIds.add(orderId);
             }
 
             // ⚡ 核心提速：收到 WebSocket 开仓/加仓成交回报后，毫秒级清理墓地锁并更新/插入持仓列表 (0ms即刻上屏)
@@ -4534,7 +5016,9 @@ export class MarketSimulator {
                     isPendingSync: false
                 };
 
-                this.addLog('SUCCESS', `🔵 [补仓成交] 收到补仓/加仓成交回报: ${rawSymbol} ${inferredDirection} | 补仓价: ${avgPrice.toFixed(4)} | 补仓数量: ${qty} | 补仓价值: ${(qty * avgPrice).toFixed(2)} USDT | 补仓后总持仓: ${newTotalQty} (新均价: ${newEntryPrice.toFixed(4)}) (来源: 手机APP/外部/系统)`);
+                if (!isStaircaseOpen) {
+                    this.addLog('SUCCESS', `🔵 [补仓成交] 收到补仓/加仓成交回报: ${rawSymbol} ${inferredDirection} | 补仓价: ${avgPrice.toFixed(4)} | 补仓数量: ${qty} | 补仓价值: ${(qty * avgPrice).toFixed(2)} USDT | 补仓后总持仓: ${newTotalQty} (新均价: ${newEntryPrice.toFixed(4)}) (来源: 手机APP/外部/系统)`);
+                }
             } else {
                 // 全新开仓，立即插入到持仓列表中
                 const opposingPos = this.positions.find(p => normalizeSymbol(p.symbol) === normSym && (p.exchange || 'BINANCE') === 'BINANCE' && p.side !== inferredDirection);
@@ -4560,7 +5044,9 @@ export class MarketSimulator {
                 };
                 this.positions.unshift(newPosition);
 
-                this.addLog('SUCCESS', `🟢 [开仓成交] 收到新开仓成交回报: ${rawSymbol} ${inferredDirection} | 开仓价: ${avgPrice.toFixed(4)} | 开仓数量: ${qty} | 开仓价值: ${(qty * avgPrice).toFixed(2)} USDT (来源: 手机APP/外部/系统开仓)`);
+                if (!isStaircaseOpen) {
+                    this.addLog('SUCCESS', `🟢 [开仓成交] 收到新开仓成交回报: ${rawSymbol} ${inferredDirection} | 开仓价: ${avgPrice.toFixed(4)} | 开仓数量: ${qty} | 开仓价值: ${(qty * avgPrice).toFixed(2)} USDT (来源: 手机APP/外部/系统开仓)`);
+                }
             }
             this.syncPositionsToStorage(false);
             this.emitUpdate(true);
@@ -5461,7 +5947,7 @@ export class MarketSimulator {
                     let reason = "Unknown";
                     
                     if (entryValue < this.settings.hedging.minPosition) reason = `Entry Value (${entryValue.toFixed(2)}) < Min (${this.settings.hedging.minPosition})`;
-                    else if (this.settings.stopLoss.fuseEnabled && (position.hedgeRetries || 0) >= this.settings.stopLoss.maxHedgeRetries) reason = "Fuse Tripped";
+                    else if (this.isOscillationFuseActive() && (position.hedgeRetries || 0) >= this.settings.stopLoss.maxHedgeRetries) reason = "Fuse Tripped";
                     
                     // Only log periodically to avoid spam
                     if (!(position as any)._hasLoggedHedgeSkip) { (position as any)._hasLoggedHedgeSkip = true;
@@ -5533,7 +6019,7 @@ export class MarketSimulator {
 
             // Fuse Check (Secondary bypass if needed, but respect user maxHedgeRetries settings)
             const slSettings = this.settings.stopLoss;
-            if (slSettings.fuseEnabled && (position.hedgeRetries || 0) >= slSettings.maxHedgeRetries) {
+            if (this.isOscillationFuseActive() && (position.hedgeRetries || 0) >= slSettings.maxHedgeRetries) {
                 continue;
             }
 
@@ -5708,7 +6194,7 @@ export class MarketSimulator {
             if (entryValue < minPositionThreshold) continue;
 
             const slSettings = this.settings.stopLoss;
-            if (slSettings?.fuseEnabled && (position.hedgeRetries || 0) >= (slSettings.maxHedgeRetries || 3)) {
+            if (this.isOscillationFuseActive() && (position.hedgeRetries || 0) >= (slSettings?.maxHedgeRetries || 3)) {
                 continue;
             }
 
@@ -5814,12 +6300,6 @@ export class MarketSimulator {
                             Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
                         hedgeDrawdownRatioForFullClear:
                             Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
-                        ...(fourTierCfg.enabled
-                            ? {}
-                            : {
-                                  longNodeThresholds: thresholds.longNodeThresholds,
-                                  shortNodeThresholds: thresholds.shortNodeThresholds,
-                              }),
                     },
                     amplitudeRange: {
                         minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
@@ -5833,10 +6313,12 @@ export class MarketSimulator {
                                 p => normalizeSymbol(p.symbol) === symKey && p.side === hedgeSide && p.amount > 0 && !p.isBeingClosed
                             );
                             if (existingHedge && execPrice > 0 && amountU > 0) {
+                                const now = Date.now();
                                 const addQty = amountU / execPrice;
                                 const oldQty = Number(existingHedge.amount || 0);
                                 const prevEntryPrice = Number(existingHedge.entryPrice || 0);
                                 const newQty = oldQty + addQty;
+                                const roundedAddU = Math.round(amountU * 100) / 100;
                                 existingHedge.entryPrice = newQty > 0
                                     ? (oldQty * prevEntryPrice + addQty * execPrice) / newQty
                                     : execPrice;
@@ -5844,7 +6326,39 @@ export class MarketSimulator {
                                 existingHedge.cost_usdt = Math.round(((Number(existingHedge.cost_usdt) || oldQty * prevEntryPrice) + amountU) * 100) / 100;
                                 existingHedge.markPrice = execPrice;
                                 existingHedge.triggerReason = reason;
+                                mainPos.isHedged = true;
+
+                                this.tradeLogs.unshift({
+                                    symbol: existingHedge.symbol,
+                                    entry_id: `${existingHedge.entryId}_refill_${now}_${Math.random().toString(36).slice(2, 6)}`,
+                                    parent_entry_id: existingHedge.entryId,
+                                    main_entry_id: mainPos.entryId,
+                                    status: 'OPEN',
+                                    log_role: 'PROCESS_REFILL',
+                                    is_hedge: true,
+                                    entry_timestamp: now,
+                                    direction: existingHedge.side,
+                                    cost_usdt: roundedAddU,
+                                    entry_price: execPrice,
+                                    current_amount: addQty,
+                                    correlationId: existingHedge.correlationId || mainPos.correlationId,
+                                    timeframe: (existingHedge as any).signalTf || mainPos.signalTf || '5m',
+                                    exit_reason: reason || `防爆对冲加仓 (${roundedAddU.toFixed(2)} U)`,
+                                    events: [{
+                                        timestamp: now,
+                                        action: '防爆对冲补仓',
+                                        price: execPrice,
+                                        amount: addQty,
+                                        reason: reason || `防爆对冲加仓 ${roundedAddU.toFixed(2)} U`
+                                    }]
+                                });
+                                const hedgeOpenLog = this.findPrimaryOpenTradeLog(existingHedge.entryId, symKey, hedgeSide);
+                                if (hedgeOpenLog) {
+                                    hedgeOpenLog.current_amount = newQty;
+                                }
+
                                 this.addTradeEvent(existingHedge, '补仓加码', execPrice, addQty, reason);
+                                this.syncPositionsToStorage(false);
                                 this.emitUpdate(true);
                                 return true;
                             }
@@ -5925,12 +6439,11 @@ export class MarketSimulator {
                             );
                         },
                         reverseOpenMain: (sym, side, amountU, execPrice, reason) => {
-                            const qty = execPrice > 0 ? amountU / execPrice : 0;
-                            if (!(qty > 0)) return null;
+                            if (!(amountU > 0) || !(execPrice > 0)) return null;
                             this.openPosition(
                                 sym,
                                 side,
-                                qty,
+                                amountU,
                                 execPrice,
                                 undefined,
                                 undefined,
@@ -6009,12 +6522,6 @@ export class MarketSimulator {
                                 Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
                             hedgeDrawdownRatioForFullClear:
                                 Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
-                            ...(fourTierCfg.enabled
-                                ? {}
-                                : {
-                                      longNodeThresholds: thresholds.longNodeThresholds,
-                                      shortNodeThresholds: thresholds.shortNodeThresholds,
-                                  }),
                         },
                         amplitudeRange: {
                             minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
@@ -6025,6 +6532,9 @@ export class MarketSimulator {
                         executeOrder: this.onRealStaircaseOrder,
                         onLog: (level, message) => {
                             this.addLog(level, message);
+                        },
+                        onLiveTradeLog: (evt) => {
+                            this.recordLiveStaircaseTradeLog(evt);
                         },
                         onStateSynced: (sym, st) => {
                             this.onStaircaseStateSynced?.(sym, st);

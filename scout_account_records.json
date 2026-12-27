@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1798106121751,
+  "updatedAt": 1798284068730,
   "scouts": {
     "SCOUT_mxbt2trc_aqs": {
       "records": [],
@@ -11,8 +11,8 @@
         "lastOkxAvailUsdt": 3,
         "lastOkxTotalUsdt": 3,
         "lastOkxFundingUsdt": 0,
-        "lastAutoRestSyncAt": 1798106084243,
-        "lastSyncedAt": 1798106084243,
+        "lastAutoRestSyncAt": 1798284067970,
+        "lastSyncedAt": 1798284067970,
         "lastSyncSummary": "欧易成交/账单对账完成（新增/更新 0 条）"
       }
     },
@@ -621,11 +621,12 @@
         "lastRecordedCopyWalletUsdt": 17.09,
         "lastFapiAvailUsdt": 10.09,
         "lastFapiTotalUsdt": 10.09,
-        "copyWalletLimitationNote": "私域带单不在程序内跟单，请在手机 App 操作；跟单钱包余额 17.08 USDT，程序侧自动记录小号自身可获取的 fapi 开平仓、收益及跟单钱包余额变动差值（已过滤 ±0.05U 抖动）。",
-        "lastAutoRestSyncAt": 1798106105753,
-        "lastSyncedAt": 1798106105753,
-        "lastSyncSummary": "fapi 成交/收益 + 跟单钱包(17.07U)对账完成（新增/更新 2 条）",
-        "lastCopyWalletRecordAt": 1798105655001
+        "copyWalletLimitationNote": "跟单钱包查询受限（-2015: Invalid API-key, IP, or permissions for action.），程序侧持续记录小号自身 fapi 开平仓与收益流水。",
+        "lastAutoRestSyncAt": 1798284010742,
+        "lastSyncedAt": 1798284010742,
+        "lastSyncSummary": "fapi 成交/收益对账完成（新增/更新 0 条）",
+        "lastCopyWalletRecordAt": 1798105655001,
+        "lastSyncError": "fapi 通道受限 (-2015: Invalid API-key, IP, or permissions for action, request ip: 34.34.226.94)"
       }
     }
   }

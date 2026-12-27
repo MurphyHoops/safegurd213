@@ -29,16 +29,32 @@ class ScoutSseClient {
   private source: EventSource | null = null;
   private listeners = new Set<SseListener>();
   private reconnectTimer: number | null = null;
+  private connectDelayTimer: number | null = null;
+  private reconnectAttempts = 0;
 
   public subscribe(listener: SseListener): () => void {
     this.listeners.add(listener);
-    this.ensureConnected();
+    this.scheduleConnect(this.source ? 0 : 1500);
     return () => {
       this.listeners.delete(listener);
       if (this.listeners.size === 0) {
         this.disconnect();
       }
     };
+  }
+
+  private scheduleConnect(delayMs: number): void {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    if (this.source || this.listeners.size === 0) return;
+    if (delayMs <= 0) {
+      this.ensureConnected();
+      return;
+    }
+    if (this.connectDelayTimer !== null || this.reconnectTimer !== null) return;
+    this.connectDelayTimer = window.setTimeout(() => {
+      this.connectDelayTimer = null;
+      this.ensureConnected();
+    }, delayMs);
   }
 
   private ensureConnected(): void {
@@ -49,8 +65,13 @@ class ScoutSseClient {
       const es = new EventSource(resolveApiUrl('/api/scout/events'));
       this.source = es;
 
+      es.onopen = () => {
+        this.reconnectAttempts = 0;
+      };
+
       es.onmessage = (evt) => {
         if (!evt.data) return;
+        this.reconnectAttempts = 0;
         try {
           const parsed = JSON.parse(evt.data) as ScoutSseMessage;
           if (!parsed || !parsed.kind) return;
@@ -68,10 +89,13 @@ class ScoutSseClient {
           this.source = null;
         }
         if (this.listeners.size > 0 && this.reconnectTimer === null) {
+          this.reconnectAttempts += 1;
+          const expWait = Math.min(30000, 3000 * Math.pow(2, Math.max(0, this.reconnectAttempts - 1)));
+          const jitter = Math.floor(Math.random() * 1000);
           this.reconnectTimer = window.setTimeout(() => {
             this.reconnectTimer = null;
             this.ensureConnected();
-          }, 3000);
+          }, expWait + jitter);
         }
       };
     } catch {
@@ -80,6 +104,10 @@ class ScoutSseClient {
   }
 
   private disconnect(): void {
+    if (this.connectDelayTimer !== null) {
+      window.clearTimeout(this.connectDelayTimer);
+      this.connectDelayTimer = null;
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -88,6 +116,7 @@ class ScoutSseClient {
       this.source.close();
       this.source = null;
     }
+    this.reconnectAttempts = 0;
   }
 }
 

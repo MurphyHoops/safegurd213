@@ -112,6 +112,11 @@
       <script>
         (function() {
           var INJECTED_SIG = "__VITE_BUILD_SIG__";
+          var INJECTED_ENTRY_SRC = "__VITE_ENTRY_SRC__";
+          var INJECTED_IS_DEV = "__VITE_IS_DEV__";
+          var IS_DEV_MODE = (typeof window.__SAVIOR_IS_DEV__ === 'boolean')
+            ? window.__SAVIOR_IS_DEV__
+            : INJECTED_IS_DEV === 'true';
           var bar = document.getElementById('boot-progress-bar');
           var text = document.getElementById('boot-status-text');
           var tools = document.getElementById('boot-fallback-tools');
@@ -119,9 +124,34 @@
           var actionHint = document.getElementById('boot-action-hint');
           var shield = document.getElementById('boot-shield');
 
+          var MAX_ENTRY_ATTEMPTS = 5;
+          var MAX_AUTO_RELOAD_COUNT = 3;
+          var ENTRY_BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 12000];
+          var ENTRY_429_BACKOFF_STEPS_MS = [4000, 8000, 16000, 30000, 45000];
+          var LOOP_GUARD_KEY = 'SAVIOR_BOOT_RECOVERY_STATE';
+          var RETRY_META_KEY = 'SAVIOR_BOOT_RETRY_COUNT';
+
           var bootStartTs = Date.now();
           var dismissed = false;
           var fallbackShown = false;
+          var isRepairing = false;
+          var healthProbeInFlight = false;
+          var entryProbeInFlight = false;
+          var entryScriptMounted = false;
+          var entryLoadVerified = false;
+          var entryAttempts = 0;
+          var nextEntryRetryAt = 0;
+          var lastEntryFailure = {
+            code: '',
+            status: 0,
+            contentType: '',
+            detail: '',
+            isRateLimit: false,
+            isNonScript: false,
+            isHmrError: false
+          };
+          var devHmrWaitAttempts = 0;
+
           var backendCheckState = {
             checked: false,
             ok: false,
@@ -132,14 +162,17 @@
             consecutive429: 0,
             cooldownUntil: 0
           };
-          var healthProbeInFlight = false;
           var nextHealthProbeAt = 0;
           var watchdog = null;
+          var healthDelayTimer = null;
+          var entryRetryTimer = null;
+          var autoReloadTimer = null;
+          var activeEntryScriptEl = null;
           var bootCapturedErrors = [];
           var isUpgradeDetected = false;
           var isStorageBloated = false;
 
-          // 严格受保护的用户核心键名：升级清理与一键修复缓存时 100% 绝对保留
+          // 严格受保护的用户核心键名：升级清理与“快速修复缓存并重启”时 100% 绝对保留
           var PROTECTED_KEY_FRAGMENTS = [
             'SAVIOR_SETTINGS',
             'SAVIOR_POSITIONS',
@@ -152,20 +185,77 @@
             'SAVIOR_ACCOUNT',
             'SCANNER_CONFIG',
             'SCANNER_ACTION_CONFIG',
+            'SCANNER_ANTI_CHASE_CONFIG',
+            'SCANNER_STRATEGIES_LIST',
             'SCANNER_SELECTED_STRATEGY_ID',
+            'SCANNER_VISIBLE',
+            'SCANNER_LIST1_CLOSED_TIMES',
+            'SCANNER_LIST1_OPENED_SYMBOLS',
             'SAVIOR_SCOUT',
             'SAVIOR_MAIN_ACCOUNT',
             'SAVIOR_COPY_SIGNAL',
             'SAVIOR_READONLY_API_POOL',
             'SAFEGUARD_COPY_SIGNAL_LEDGER',
+            'SAVIOR_STAIRCASE',
+            'STAIRCASE_SIM',
             'BINANCE_API',
+            'BINANCE_AUTO_RECONNECT_ACTIVE',
             'SAVIOR_LAST_CONFIRMED_IP',
+            'SAVIOR_CONFIRMED_IPS_LRU',
+            'SAVIOR_SKIPPED_IP',
             'SAVIOR_EXCHANGE_SYMBOL_FILTERS',
             'SCANNER_USDT_PERPETUAL_SYMBOLS',
             'SAVIOR_TRADING_MODE',
+            'SAVIOR_INSPECTION_TIMEFRAMES',
+            'SAVIOR_CHART_ENGINE_PREF',
+            'SAVIOR_LIST2_AUTO_POPUP',
+            'SAVIOR_COOLDOWNS',
+            'SAFREGUARD_COOLDOWN',
+            'SAFREGUARD_PANIC_COOLDOWN',
+            'SAVIOR_PANORAMA_HIST_VIS',
+            'SAVIOR_APP_VERSION',
             'SAVIOR_INSTALLED_BUILD_SIG',
             'SAVIOR_LAST_SERVER_BOOT_ID'
           ];
+
+          function clearAllBootTimers() {
+            if (watchdog !== null) {
+              clearInterval(watchdog);
+              watchdog = null;
+            }
+            if (healthDelayTimer !== null) {
+              clearTimeout(healthDelayTimer);
+              healthDelayTimer = null;
+            }
+            if (entryRetryTimer !== null) {
+              clearTimeout(entryRetryTimer);
+              entryRetryTimer = null;
+            }
+            if (autoReloadTimer !== null) {
+              clearTimeout(autoReloadTimer);
+              autoReloadTimer = null;
+            }
+          }
+
+          function isViteInternalUrl(src) {
+            if (!src) return false;
+            return /^\/@|@vite\/client|@react-refresh/i.test(String(src).trim());
+          }
+
+          function isHmrContextError(msg) {
+            if (!msg) return false;
+            return /__HMR_CONFIG_NAME__|__DEFINES__|__WS_TOKEN__|@vite\/client/i.test(String(msg));
+          }
+
+          function resolveEntrySrc() {
+            if (typeof window.__SAVIOR_ENTRY_SRC__ === 'string' && window.__SAVIOR_ENTRY_SRC__ && !isViteInternalUrl(window.__SAVIOR_ENTRY_SRC__)) {
+              return window.__SAVIOR_ENTRY_SRC__;
+            }
+            if (INJECTED_ENTRY_SRC && INJECTED_ENTRY_SRC.indexOf('__VITE_ENTRY') === -1 && !isViteInternalUrl(INJECTED_ENTRY_SRC)) {
+              return INJECTED_ENTRY_SRC;
+            }
+            return '/index.tsx';
+          }
 
           function isProtectedKey(keyName) {
             if (!keyName) return true;
@@ -175,15 +265,16 @@
             return false;
           }
 
-          function isTransientCacheKey(keyName) {
+          function isTransientCacheKey(keyName, includeBootDiag) {
             if (!keyName || isProtectedKey(keyName)) return false;
-            return (
+            var hit = (
               keyName.indexOf('CACHE_MAP') !== -1 ||
               keyName.indexOf('SCANNER_CACHE') !== -1 ||
               keyName.indexOf('SCANNER_LIST2_CACHE') !== -1 ||
               keyName.indexOf('SCANNER_LIST3_CACHE') !== -1 ||
               keyName.indexOf('SCANNER_LIST4_CACHE') !== -1 ||
               keyName.indexOf('SCANNER_RAW_DATA') !== -1 ||
+              keyName.indexOf('SCANNER_8AM_FUTURES_CACHE') !== -1 ||
               keyName.indexOf('EXPIRED') !== -1 ||
               keyName.indexOf('SAVIOR_LOGS') !== -1 ||
               keyName.indexOf('SAVIOR_SYSTEM_MONITOR_LOGS') !== -1 ||
@@ -191,25 +282,49 @@
               keyName.indexOf('SAVIOR_FLIGHT_RECORDER') !== -1 ||
               keyName.indexOf('DOM_TRACKER') !== -1
             );
+            if (includeBootDiag) {
+              hit = hit || keyName === 'SAVIOR_BOOT_DIAGNOSTICS' || keyName === RETRY_META_KEY || keyName === LOOP_GUARD_KEY;
+            }
+            return hit;
           }
 
-          function purgeTransientCachesSafely() {
+          function purgeTransientCachesSafely(includeSessionAndDiag) {
             var removed = [];
             try {
               var keysToPurge = [];
               for (var j = 0; j < localStorage.length; j++) {
                 var keyName = localStorage.key(j);
-                if (isTransientCacheKey(keyName)) {
+                if (isTransientCacheKey(keyName, Boolean(includeSessionAndDiag))) {
                   keysToPurge.push(keyName);
                 }
               }
               keysToPurge.forEach(function(k) {
                 try {
                   localStorage.removeItem(k);
-                  removed.push(k);
+                  removed.push('local:' + k);
                 } catch(e) {}
               });
             } catch(e) {}
+
+            // 清理临时 sessionStorage 启动状态锁/重试计数（严格保留 SAVIOR_SKIPPED_IP 及任何受保护键）
+            try {
+              if (includeSessionAndDiag && typeof sessionStorage !== 'undefined') {
+                var sKeys = [];
+                for (var s = 0; s < sessionStorage.length; s++) {
+                  var sk = sessionStorage.key(s);
+                  if (sk && !isProtectedKey(sk)) {
+                    sKeys.push(sk);
+                  }
+                }
+                sKeys.forEach(function(sk) {
+                  try {
+                    sessionStorage.removeItem(sk);
+                    removed.push('session:' + sk);
+                  } catch(e) {}
+                });
+              }
+            } catch(e) {}
+
             return removed;
           }
 
@@ -239,7 +354,7 @@
               }
             } catch(e) {}
             if (jobs.length === 0) return Promise.resolve();
-            var limitMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 800;
+            var limitMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 900;
             return new Promise(function(resolve) {
               var done = false;
               var finish = function() {
@@ -278,6 +393,20 @@
             }
           }
 
+          function buildVersionedEntryUrl(baseSrc, attemptNum) {
+            if (isViteInternalUrl(baseSrc)) return baseSrc;
+            // 开发模式下首帧保持干净的 /index.tsx，确保与 Vite 模块图及 HMR 依赖顺序一致
+            var shouldBust = attemptNum > 1 || (!IS_DEV_MODE && (isUpgradeDetected || window.location.search.indexOf('cache_repaired=') !== -1 || window.location.search.indexOf('force_boot=') !== -1));
+            if (!shouldBust) return baseSrc;
+            try {
+              var sep = baseSrc.indexOf('?') === -1 ? '?' : '&';
+              var verTag = (backendCheckState.bootId || INJECTED_SIG || 'v').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20);
+              return baseSrc + sep + 'boot_v=' + encodeURIComponent(verTag + '_' + attemptNum + '_' + Date.now().toString(36));
+            } catch (e) {
+              return baseSrc;
+            }
+          }
+
           function stripBootHealParamsFromUrl() {
             try {
               if (!window.history || typeof window.history.replaceState !== 'function') return;
@@ -297,20 +426,19 @@
           }
 
           function computeBuildSignature() {
-            var moduleScript = document.querySelector('script[type="module"]');
-            var scriptSrc = moduleScript ? (moduleScript.getAttribute('src') || '') : '';
+            var entrySrc = resolveEntrySrc();
             var baseSig = (INJECTED_SIG && INJECTED_SIG.indexOf('__VITE_BUILD') === -1)
               ? INJECTED_SIG
               : 'fallback_sig';
-            return baseSig + '|' + scriptSrc;
+            return baseSig + '|' + entrySrc;
           }
 
           function getLoopGuard() {
             try {
-              var raw = sessionStorage.getItem('SAVIOR_BOOT_RECOVERY_STATE');
+              var raw = sessionStorage.getItem(LOOP_GUARD_KEY);
               if (raw) {
                 var parsed = JSON.parse(raw);
-                if (parsed && typeof parsed.count === 'number' && (Date.now() - (parsed.firstAt || 0) < 60000)) {
+                if (parsed && typeof parsed.count === 'number' && (Date.now() - (parsed.firstAt || 0) < 120000)) {
                   return parsed;
                 }
               }
@@ -324,7 +452,7 @@
               cur.count = (cur.count || 0) + 1;
               cur.lastReason = reasonCode || '';
               if (!cur.firstAt) cur.firstAt = Date.now();
-              sessionStorage.setItem('SAVIOR_BOOT_RECOVERY_STATE', JSON.stringify(cur));
+              sessionStorage.setItem(LOOP_GUARD_KEY, JSON.stringify(cur));
               return cur;
             } catch(e) {
               return { count: 1, firstAt: Date.now(), lastReason: reasonCode || '' };
@@ -332,7 +460,8 @@
           }
 
           function resetLoopGuard() {
-            try { sessionStorage.removeItem('SAVIOR_BOOT_RECOVERY_STATE'); } catch(e) {}
+            try { sessionStorage.removeItem(LOOP_GUARD_KEY); } catch(e) {}
+            try { sessionStorage.removeItem(RETRY_META_KEY); } catch(e) {}
           }
 
           function recordBootDiagnostic(categoryCode, categoryLabel, detailText, level) {
@@ -346,12 +475,14 @@
                 detail: detailText,
                 elapsedMs: Date.now() - bootStartTs,
                 backendOk: backendCheckState.ok,
+                backendStatus: backendCheckState.status,
+                entryAttempts: entryAttempts,
+                entryFailure: lastEntryFailure.code ? lastEntryFailure : null,
                 tailwindState: window.__TAILWIND_CDN_STATE__ || 'unknown',
                 entryExecuted: !!window.__ENTRY_SCRIPT_EXECUTED__,
                 upgradeDetected: isUpgradeDetected
               };
 
-              // 1. 写入独立启动诊断日志
               var diagRaw = localStorage.getItem('SAVIOR_BOOT_DIAGNOSTICS');
               var diagList = [];
               if (diagRaw) {
@@ -361,7 +492,6 @@
               diagList.unshift(entry);
               localStorage.setItem('SAVIOR_BOOT_DIAGNOSTICS', JSON.stringify(diagList.slice(0, 20)));
 
-              // 2. 同步写入系统监控日志与黑匣子
               var monRaw = localStorage.getItem('SAVIOR_SYSTEM_MONITOR_LOGS');
               var monList = [];
               if (monRaw) {
@@ -377,24 +507,6 @@
                 details: entry
               });
               localStorage.setItem('SAVIOR_SYSTEM_MONITOR_LOGS', JSON.stringify(monList.slice(0, 200)));
-
-              if (level === 'ERROR') {
-                var boxRaw = localStorage.getItem('SAVIOR_CRASH_BLACKBOX');
-                var boxList = [];
-                if (boxRaw) {
-                  try { boxList = JSON.parse(boxRaw) || []; } catch(e) { boxList = []; }
-                }
-                if (!Array.isArray(boxList)) boxList = [];
-                boxList.unshift({
-                  id: entry.id,
-                  timestamp: entry.timestamp,
-                  timeStr: entry.timeStr,
-                  module: 'BOOT_SHIELD',
-                  message: categoryLabel + ': ' + detailText,
-                  type: categoryCode
-                });
-                localStorage.setItem('SAVIOR_CRASH_BLACKBOX', JSON.stringify(boxList.slice(0, 20)));
-              }
             } catch(e) {}
           }
 
@@ -402,38 +514,58 @@
             var errJoined = bootCapturedErrors.join(' | ');
             var isChunkErr = isManifestOrChunkError(errJoined);
             var isNetErr = navigator.onLine === false || /ERR_CONNECTION|Failed to fetch|NetworkError|timed out|timeout/i.test(errJoined);
+            var entrySrc = resolveEntrySrc();
 
+            if (lastEntryFailure.isHmrError || isHmrContextError(errJoined) || isHmrContextError(window.__BOOT_FATAL_ERROR__)) {
+              return {
+                code: 'DEV_HMR_INTERRUPTED',
+                label: '开发热更新服务/代理连接中断或刚重启',
+                detail: '检测到开发热更新客户端 (/@vite/client) 加载受阻或 HMR 上下文未就绪（如 __HMR_CONFIG_NAME__ 未定义）。通常发生在服务刚重启、代码热更新或代理瞬断时，请直接点击下方“立即重新加载”或“快速修复缓存并重启”（持仓与设置完整保留）。' + (errJoined ? ' 摘要: ' + errJoined.slice(0, 140) : '')
+              };
+            }
+            if (lastEntryFailure.isRateLimit || backendCheckState.status === 429 || backendCheckState.rateLimited) {
+              return {
+                code: 'BACKEND_RATE_LIMITED',
+                label: '服务触发短暂限流保护 (HTTP 429)',
+                detail: '网关/端口 3000 返回 HTTP 429 (' + (lastEntryFailure.detail || 'Rate exceeded') + ')，已自动退避重试 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次仍受限。请稍候几秒点击“立即重新加载”（避免连续高频刷新）。'
+              };
+            }
+            if (lastEntryFailure.isNonScript) {
+              return {
+                code: 'ENTRY_NON_SCRIPT_RESPONSE',
+                label: '入口返回非脚本内容 (' + (lastEntryFailure.contentType || '未知类型') + ')',
+                detail: '请求 ' + entrySrc + ' 返回 HTTP ' + (lastEntryFailure.status || '?') + '，Content-Type: ' + (lastEntryFailure.contentType || '无') + '。常见于服务刚重启返回 HTML 错误页、限流提示或过期缓存清单：' + (lastEntryFailure.detail || '请点击“快速修复缓存并重启”')
+              };
+            }
+            if (lastEntryFailure.code === 'ENTRY_HTTP_ERROR') {
+              return {
+                code: 'ENTRY_HTTP_ERROR',
+                label: '入口脚本请求失败 (HTTP ' + (lastEntryFailure.status || '?') + ')',
+                detail: '请求 ' + entrySrc + ' 连续 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次返回 HTTP ' + (lastEntryFailure.status || '?') + '（' + (lastEntryFailure.detail || '服务编译中或资源缺失') + '）。'
+              };
+            }
             if (!backendCheckState.ok && backendCheckState.checked) {
-              if (backendCheckState.status === 429 || backendCheckState.rateLimited) {
-                return {
-                  code: 'BACKEND_RATE_LIMITED',
-                  label: '服务触发短暂限流保护 (HTTP 429)',
-                  detail: '本地/网关服务端口 3000 (/api/health) 已响应 HTTP 429 (Rate exceeded)，说明服务仍在运行但更新/重启瞬时请求过多，系统正在自动退避等待恢复。'
-                };
-              }
               return {
                 code: 'BACKEND_PORT_TIMEOUT',
                 label: '后端/本地服务端口未就绪或启动超时',
-                detail: '本地服务端口 3000 (/api/health) 暂未响应' + (backendCheckState.error ? ' (' + backendCheckState.error + ')' : '，可能后台引擎仍在初始化或服务进程尚未拉起') + '。'
+                detail: '本地服务端口 3000 (/api/health) 暂未就绪' + (backendCheckState.status ? ' (HTTP ' + backendCheckState.status + ')' : '') + (backendCheckState.error ? '：' + backendCheckState.error : '，可能后台引擎仍在初始化或编译中') + '。'
               };
             }
             if (isChunkErr || (isUpgradeDetected && !window.__ENTRY_SCRIPT_EXECUTED__)) {
               return {
                 code: 'UPGRADE_CACHE_CONFLICT',
                 label: '升级/代码变更后旧缓存或脚本清单不匹配',
-                detail: isChunkErr
-                  ? '已自动清理过期缓存并尝试重新对齐资源，但仍检测到脚本加载异常 (' + errJoined.slice(0, 120) + ')。'
-                  : '已自动清理过期缓存并尝试重新对齐资源，但新版入口脚本仍未就绪，请点击下方按钮手动恢复（持仓与设置已完整保留）。'
+                detail: '入口 ' + entrySrc + ' 加载受阻（已自动重试 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次）。' + (errJoined ? ' 摘要: ' + errJoined.slice(0, 140) : ' 请点击“快速修复缓存并重启”（持仓与设置完整保留）。')
               };
             }
             if (window.__BOOT_FATAL_ERROR__ || !window.__ENTRY_SCRIPT_EXECUTED__ || window.__TAILWIND_CDN_STATE__ === 'error' || window.__TAILWIND_CDN_STATE__ === 'timeout') {
               return {
                 code: 'RENDER_SCRIPT_TIMEOUT',
-                label: '渲染或外部脚本加载超时/异常',
+                label: '渲染或入口脚本加载异常',
                 detail: window.__BOOT_FATAL_ERROR__
                   ? '前端初始化异常: ' + String(window.__BOOT_FATAL_ERROR__).slice(0, 160)
                   : (!window.__ENTRY_SCRIPT_EXECUTED__
-                    ? '主入口脚本 (/index.tsx) 执行超时，可能 Vite 首次热编译耗时较长或资源被拦截。'
+                    ? '主入口脚本 (' + entrySrc + ') 在 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次探测重试后仍未执行，' + (lastEntryFailure.detail || '可能 Vite 首次编译耗时较长或连接被中断') + '。'
                     : '外部样式脚本 (cdn.tailwindcss.com) 加载受阻 (' + window.__TAILWIND_CDN_STATE__ + ')，但不影响核心脚本运行。')
               };
             }
@@ -443,14 +575,45 @@
                 label: '接口/网络/代理连接超时',
                 detail: navigator.onLine === false
                   ? '检测到当前系统处于离线状态，无法完成本地/网络初始化。'
-                  : '网络或本地代理响应超时 (' + (errJoined.slice(0, 120) || '请检查本机代理或防火墙设置') + ')。'
+                  : '网络或本地代理响应超时 (' + (errJoined.slice(0, 120) || '请检查本机代理或服务进程状态') + ')。'
               };
             }
             return {
               code: 'RENDER_SCRIPT_TIMEOUT',
               label: '主程序模块初始化耗时过长',
-              detail: '后台接口已就绪，但前端交易面板首屏渲染超过预期时间（常见于升级后首次编译加载）。'
+              detail: '后台接口与入口脚本已就绪，但前端交易面板首屏渲染超过预期时间。'
             };
+          }
+
+          function showFallbackPanel(customHeadline, hasHardFatal) {
+            if (dismissed || fallbackShown) return;
+            fallbackShown = true;
+            if (entryRetryTimer !== null) {
+              clearTimeout(entryRetryTimer);
+              entryRetryTimer = null;
+            }
+            var stallCause = classifyBootStall();
+            recordBootDiagnostic(stallCause.code, stallCause.label, stallCause.detail, hasHardFatal ? 'ERROR' : 'WARN');
+
+            if (bar) bar.style.width = '100%';
+            if (text) {
+              text.innerText = customHeadline || (
+                stallCause.code === 'DEV_HMR_INTERRUPTED'
+                  ? '开发热更新服务/代理连接中断或刚重启，已暂停自动重试：'
+                  : (hasHardFatal
+                    ? '启动初始化异常，已为您定位根因并提供恢复工具：'
+                    : (stallCause.code === 'BACKEND_RATE_LIMITED'
+                      ? '当前网关触发短暂限流 (HTTP 429)，已停止自动重试以防连刷：'
+                      : (stallCause.code === 'ENTRY_NON_SCRIPT_RESPONSE'
+                        ? '入口返回非脚本内容，已停止自动重载并展示原因：'
+                        : '多次带退避重试后仍未进入主界面，已停在恢复页：')))
+              );
+            }
+            if (diag) {
+              diag.style.display = 'block';
+              diag.innerText = '诊断原因：【' + stallCause.label + '】' + stallCause.detail;
+            }
+            if (tools) tools.style.display = 'flex';
           }
 
           function parseRetryAfterMs(res) {
@@ -460,12 +623,12 @@
               var trimmed = String(raw).trim();
               var sec = Number(trimmed);
               if (isFinite(sec) && sec > 0) {
-                return Math.min(30000, Math.ceil(sec * 1000));
+                return Math.min(45000, Math.ceil(sec * 1000));
               }
               var dateMs = Date.parse(trimmed);
               if (isFinite(dateMs)) {
                 var delta = dateMs - Date.now();
-                if (delta > 0) return Math.min(30000, delta);
+                if (delta > 0) return Math.min(45000, delta);
               }
             } catch (e) {}
             return 0;
@@ -475,16 +638,281 @@
             nextHealthProbeAt = Date.now() + Math.max(2000, delayMs);
           }
 
-          function probeBackendHealth(callback) {
-            if (dismissed || healthProbeInFlight) return;
+          function scheduleEntryRetry(delayMs, statusLabel) {
+            if (dismissed || isRepairing || entryLoadVerified) return;
+            if (entryAttempts >= MAX_ENTRY_ATTEMPTS) {
+              showFallbackPanel(null, false);
+              return;
+            }
+            var waitMs = Math.max(1000, delayMs);
+            nextEntryRetryAt = Date.now() + waitMs;
+            if (entryRetryTimer !== null) {
+              clearTimeout(entryRetryTimer);
+              entryRetryTimer = null;
+            }
+            if (text && !fallbackShown && statusLabel) {
+              text.innerText = statusLabel + '（' + Math.ceil(waitMs / 1000) + 's 后第 ' + (entryAttempts + 1) + '/' + MAX_ENTRY_ATTEMPTS + ' 次重试）';
+            }
+            entryRetryTimer = setTimeout(function() {
+              entryRetryTimer = null;
+              probeAndMountEntry();
+            }, waitMs);
+          }
+
+          function isValidScriptContentType(ct) {
+            if (!ct) return false;
+            var lower = String(ct).toLowerCase();
+            return (
+              lower.indexOf('javascript') !== -1 ||
+              lower.indexOf('ecmascript') !== -1 ||
+              lower.indexOf('text/jsx') !== -1 ||
+              lower.indexOf('typescript') !== -1
+            );
+          }
+
+          function looksLikeErrorOrHtmlBody(snippet) {
+            if (!snippet) return true;
+            var trimmed = String(snippet).replace(/^\s+/, '');
+            if (!trimmed) return true;
+            if (/^<!doctype\s+html/i.test(trimmed) || /^<html\b/i.test(trimmed)) return true;
+            if (/^rate\s+exceeded/i.test(trimmed) || /^too\s+many\s+requests/i.test(trimmed)) return true;
+            return false;
+          }
+
+          function mountEntryScriptTag(urlToLoad) {
+            if (dismissed || isRepairing || entryScriptMounted || window.__ENTRY_SCRIPT_EXECUTED__) return;
+            entryScriptMounted = true;
+            try {
+              if (activeEntryScriptEl && activeEntryScriptEl.parentNode) {
+                activeEntryScriptEl.parentNode.removeChild(activeEntryScriptEl);
+              }
+            } catch (e) {}
+
+            var s = document.createElement('script');
+            s.type = 'module';
+            s.src = urlToLoad;
+            s.async = true;
+            s.setAttribute('data-savior-boot-entry', '1');
+            activeEntryScriptEl = s;
+
+            s.onload = function() {
+              entryLoadVerified = true;
+              if (bar && !dismissed) bar.style.width = '90%';
+              if (text && !dismissed && !fallbackShown) {
+                text.innerText = '入口脚本已就绪，正在渲染主界面...';
+              }
+            };
+
+            s.onerror = function() {
+              entryScriptMounted = false;
+              entryLoadVerified = false;
+              bootCapturedErrors.push('Failed to load module script: ' + urlToLoad);
+              lastEntryFailure = {
+                code: 'ENTRY_SCRIPT_TAG_ERROR',
+                status: lastEntryFailure.status || 0,
+                contentType: lastEntryFailure.contentType || '',
+                detail: '浏览器挂载 ' + urlToLoad + ' 失败，可能资源正在重新编译或旧缓存已失效',
+                isRateLimit: false,
+                isNonScript: false,
+                isHmrError: lastEntryFailure.isHmrError || false
+              };
+              if (lastEntryFailure.isHmrError || entryAttempts >= MAX_ENTRY_ATTEMPTS) {
+                showFallbackPanel(null, lastEntryFailure.isHmrError);
+                return;
+              }
+              var baseWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
+              scheduleEntryRetry(baseWait + Math.floor(Math.random() * 400), '主入口加载失败，正在自动对齐并重试');
+            };
+
+            document.body.appendChild(s);
+          }
+
+          function findViteClientScriptEl() {
+            try {
+              var scripts = document.querySelectorAll('script[type="module"][src]');
+              for (var i = 0; i < scripts.length; i++) {
+                var src = scripts[i].getAttribute('src') || '';
+                if (src.indexOf('@vite/client') !== -1) {
+                  return scripts[i];
+                }
+              }
+            } catch (e) {}
+            return null;
+          }
+
+          function probeAndMountEntry() {
+            if (dismissed || isRepairing || fallbackShown || entryProbeInFlight || entryScriptMounted || window.__ENTRY_SCRIPT_EXECUTED__) {
+              return;
+            }
+            if (lastEntryFailure.isHmrError) {
+              showFallbackPanel(null, true);
+              return;
+            }
+            // 开发模式下优先确保 /@vite/client 已正常加载完成，避免抢先挂载 /index.tsx 导致 __HMR_CONFIG_NAME__ 未定义
+            if (IS_DEV_MODE && devHmrWaitAttempts < 6) {
+              var viteClientEl = findViteClientScriptEl();
+              if (viteClientEl && viteClientEl.getAttribute('data-savior-vite-error') === '1') {
+                lastEntryFailure = {
+                  code: 'DEV_HMR_INTERRUPTED',
+                  status: 0,
+                  contentType: '',
+                  detail: '开发热更新客户端 /@vite/client 加载失败',
+                  isRateLimit: false,
+                  isNonScript: false,
+                  isHmrError: true
+                };
+                showFallbackPanel(null, true);
+                return;
+              }
+              if (viteClientEl && viteClientEl.getAttribute('data-savior-vite-loaded') !== '1') {
+                devHmrWaitAttempts += 1;
+                if (text && !fallbackShown) {
+                  text.innerText = '正在等待开发热更新环境 (/@vite/client) 就绪...';
+                }
+                entryRetryTimer = setTimeout(function() {
+                  entryRetryTimer = null;
+                  probeAndMountEntry();
+                }, 400);
+                return;
+              }
+            }
             var now = Date.now();
             if (backendCheckState.cooldownUntil > now) {
+              var remainCooldown = backendCheckState.cooldownUntil - now;
+              scheduleEntryRetry(remainCooldown, '网关限流保护中 (HTTP 429)，等待退避恢复');
+              return;
+            }
+            if (entryAttempts >= MAX_ENTRY_ATTEMPTS) {
+              showFallbackPanel(null, false);
+              return;
+            }
+
+            entryAttempts += 1;
+            entryProbeInFlight = true;
+            var baseEntry = resolveEntrySrc();
+            var probeUrl = buildVersionedEntryUrl(baseEntry, entryAttempts);
+
+            if (bar && !fallbackShown) {
+              bar.style.width = Math.min(82, 48 + entryAttempts * 7) + '%';
+            }
+            if (text && !fallbackShown) {
+              text.innerText = entryAttempts === 1
+                ? '正在校验主入口脚本就绪状态...'
+                : '正在第 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次校验主入口脚本...';
+            }
+
+            var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            var timer = controller ? setTimeout(function() { try { controller.abort(); } catch(e) {} }, 6000) : null;
+
+            fetch(probeUrl, {
+              method: 'GET',
+              cache: 'no-store',
+              signal: controller ? controller.signal : undefined
+            }).then(function(res) {
+              if (timer) clearTimeout(timer);
+              var ct = '';
+              try { ct = res.headers.get('content-type') || ''; } catch(e) {}
+
+              if (res.status === 429) {
+                var retryAfter = parseRetryAfterMs(res);
+                backendCheckState.ok = false;
+                backendCheckState.status = 429;
+                backendCheckState.rateLimited = true;
+                backendCheckState.consecutive429 = (backendCheckState.consecutive429 || 0) + 1;
+                var rlStep = ENTRY_429_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_429_BACKOFF_STEPS_MS.length - 1)] || 16000;
+                var rlWait = Math.max(rlStep, retryAfter) + Math.floor(Math.random() * 800);
+                backendCheckState.cooldownUntil = Date.now() + rlWait;
+                lastEntryFailure = {
+                  code: 'HTTP_429',
+                  status: 429,
+                  contentType: ct,
+                  detail: 'Rate exceeded',
+                  isRateLimit: true,
+                  isNonScript: false,
+                  isHmrError: false
+                };
+                scheduleNextHealthProbe(rlWait);
+                scheduleEntryRetry(rlWait, '请求入口遇到 HTTP 429 限流');
+                return null;
+              }
+
+              if (!res.ok) {
+                lastEntryFailure = {
+                  code: 'ENTRY_HTTP_ERROR',
+                  status: res.status,
+                  contentType: ct,
+                  detail: 'HTTP ' + res.status + ' ' + (res.statusText || '服务未就绪/编译中'),
+                  isRateLimit: false,
+                  isNonScript: false,
+                  isHmrError: false
+                };
+                var httpWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
+                scheduleEntryRetry(httpWait + Math.floor(Math.random() * 400), '入口返回 HTTP ' + res.status + '，等待服务就绪');
+                return null;
+              }
+
+              return res.text().then(function(bodyText) {
+                var head = String(bodyText || '').slice(0, 240);
+                var ctValid = isValidScriptContentType(ct);
+                var bodyBad = looksLikeErrorOrHtmlBody(head);
+                if (bodyBad || (!ctValid && ct.toLowerCase().indexOf('html') !== -1)) {
+                  lastEntryFailure = {
+                    code: 'ENTRY_NON_SCRIPT',
+                    status: res.status,
+                    contentType: ct || 'unknown',
+                    detail: head.replace(/\s+/g, ' ').slice(0, 100) || '空响应',
+                    isRateLimit: /rate\s+exceeded/i.test(head),
+                    isNonScript: true,
+                    isHmrError: false
+                  };
+                  bootCapturedErrors.push('Non-script response for ' + baseEntry + ': HTTP ' + res.status + ' (' + (ct || 'unknown') + ')');
+                  if (entryAttempts >= MAX_ENTRY_ATTEMPTS) {
+                    showFallbackPanel(null, false);
+                    return;
+                  }
+                  var nsWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
+                  scheduleEntryRetry(nsWait + Math.floor(Math.random() * 400), '入口暂未返回合法脚本 (' + (ct || '异常内容') + ')');
+                  return;
+                }
+
+                // 确认服务已返回合法的 JS/ESM 模块内容后再挂载主入口
+                lastEntryFailure = { code: '', status: 200, contentType: ct, detail: '', isRateLimit: false, isNonScript: false, isHmrError: false };
+                backendCheckState.rateLimited = false;
+                mountEntryScriptTag(probeUrl);
+              });
+            }).catch(function(err) {
+              if (timer) clearTimeout(timer);
+              var errMsg = (err && err.message) ? err.message : '网络异常或超时';
+              lastEntryFailure = {
+                code: 'ENTRY_NETWORK_ERROR',
+                status: 0,
+                contentType: '',
+                detail: errMsg,
+                isRateLimit: false,
+                isNonScript: false,
+                isHmrError: false
+              };
+              bootCapturedErrors.push('Entry probe failed: ' + errMsg);
+              var netWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
+              scheduleEntryRetry(netWait + Math.floor(Math.random() * 400), '连接主入口服务超时，正在重试');
+            }).then(function() {
+              entryProbeInFlight = false;
+            }, function() {
+              entryProbeInFlight = false;
+            });
+          }
+
+          function probeBackendHealth(callback) {
+            if (dismissed || isRepairing || healthProbeInFlight) return;
+            var now = Date.now();
+            if (backendCheckState.cooldownUntil > now) {
+              if (callback) callback(false);
               return;
             }
             healthProbeInFlight = true;
             try {
               var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-              var timer = controller ? setTimeout(function() { try { controller.abort(); } catch(e) {} }, 2500) : null;
+              var timer = controller ? setTimeout(function() { try { controller.abort(); } catch(e) {} }, 3000) : null;
               fetch('/api/health?t=' + now, {
                 cache: 'no-store',
                 signal: controller ? controller.signal : undefined
@@ -497,10 +925,11 @@
                   backendCheckState.rateLimited = true;
                   backendCheckState.consecutive429 = (backendCheckState.consecutive429 || 0) + 1;
                   var retryAfter = parseRetryAfterMs(res);
-                  var expWait = Math.min(30000, 4000 * Math.pow(2, Math.max(0, backendCheckState.consecutive429 - 1)));
-                  var cooldownMs = Math.max(expWait, retryAfter);
+                  var expWait = Math.min(45000, 6000 * Math.pow(2, Math.max(0, backendCheckState.consecutive429 - 1)));
+                  var jitter = Math.floor(Math.random() * 1000);
+                  var cooldownMs = Math.max(expWait, retryAfter) + jitter;
                   backendCheckState.cooldownUntil = Date.now() + cooldownMs;
-                  backendCheckState.error = 'HTTP 429';
+                  backendCheckState.error = 'HTTP 429 (Rate exceeded)';
                   scheduleNextHealthProbe(cooldownMs);
                   if (callback) callback(false);
                   return null;
@@ -509,7 +938,7 @@
                   backendCheckState.ok = false;
                   backendCheckState.rateLimited = false;
                   backendCheckState.error = 'HTTP ' + res.status;
-                  scheduleNextHealthProbe(3500);
+                  scheduleNextHealthProbe(6000 + Math.floor(Math.random() * 1000));
                   if (callback) callback(false);
                   return null;
                 }
@@ -524,16 +953,16 @@
                   backendCheckState.consecutive429 = 0;
                   backendCheckState.cooldownUntil = 0;
                 }
-                scheduleNextHealthProbe(backendCheckState.ok ? 6000 : 3500);
+                scheduleNextHealthProbe(backendCheckState.ok ? 15000 : 6000);
 
-                // 若服务端 bootId 发生变化，说明刚完成升级或重启：静默清理过期临时缓存并更新 bootId，不阻断进入主界面
+                // 若服务端 bootId 发生变化，说明刚完成升级或重启：安全清理过期临时缓存（保留持仓与设置）并标记版本对齐
                 try {
                   if (backendCheckState.bootId) {
                     var prevBootId = localStorage.getItem('SAVIOR_LAST_SERVER_BOOT_ID');
                     if (prevBootId && prevBootId !== backendCheckState.bootId) {
                       isUpgradeDetected = true;
-                      purgeTransientCachesSafely();
-                      purgeBrowserStaticCachesAsync(600);
+                      purgeTransientCachesSafely(false);
+                      purgeBrowserStaticCachesAsync(700);
                     }
                     localStorage.setItem('SAVIOR_LAST_SERVER_BOOT_ID', backendCheckState.bootId);
                   }
@@ -546,7 +975,7 @@
                 backendCheckState.ok = false;
                 backendCheckState.rateLimited = false;
                 backendCheckState.error = (err && err.message) ? err.message : '连接超时';
-                scheduleNextHealthProbe(3500);
+                scheduleNextHealthProbe(6000 + Math.floor(Math.random() * 1000));
                 if (callback) callback(false);
               }).then(function() {
                 healthProbeInFlight = false;
@@ -558,7 +987,7 @@
               backendCheckState.checked = true;
               backendCheckState.ok = false;
               backendCheckState.error = '探测异常';
-              scheduleNextHealthProbe(3500);
+              scheduleNextHealthProbe(6000);
               if (callback) callback(false);
             }
           }
@@ -579,7 +1008,7 @@
               isStorageBloated = totalStorageChars > 2.5 * 1024 * 1024;
 
               if (!lastBuildSig || isUpgradeDetected || isStorageBloated) {
-                var cleaned = purgeTransientCachesSafely();
+                var cleaned = purgeTransientCachesSafely(false);
                 if (isUpgradeDetected) {
                   purgeBrowserStaticCachesAsync(700);
                 }
@@ -595,10 +1024,7 @@
           function dismissShield() {
             if (dismissed) return;
             dismissed = true;
-            if (watchdog !== null) {
-              clearInterval(watchdog);
-              watchdog = null;
-            }
+            clearAllBootTimers();
             resetLoopGuard();
             stripBootHealParamsFromUrl();
             if (bar) bar.style.width = '100%';
@@ -617,59 +1043,128 @@
           }
           window.__SAVIOR_DISMISS_SHIELD__ = dismissShield;
 
-          // 手动重载：重置防死循环计数器后干净重载
+          // 手动重新加载：清理卡死定时器与重试计数，保留持仓与设置，执行一次干净重载
           window.__SAVIOR_FORCE_RELOAD__ = function() {
+            if (isRepairing) return;
             var rootEl = document.getElementById('root');
             var isReactRendered = rootEl && (
-              window.__MAIN_APP_MOUNTED__ || 
-              window.isReactReady || 
+              window.__MAIN_APP_MOUNTED__ ||
+              window.isReactReady ||
               rootEl.querySelector('[data-reactroot], header, nav, main, div[class*="bg-"]')
             );
             if (isReactRendered) {
               dismissShield();
               return;
             }
+            isRepairing = true;
+            clearAllBootTimers();
+            healthProbeInFlight = false;
+            entryProbeInFlight = false;
             window.__BOOT_FATAL_ERROR__ = null;
             resetLoopGuard();
-            purgeTransientCachesSafely();
-            purgeBrowserStaticCachesAsync(700).then(function() {
+            if (text) text.innerText = '正在干净重新加载主界面...';
+            purgeBrowserStaticCachesAsync(600).then(function() {
               window.location.replace(buildReloadUrl('force_boot'));
             });
           };
 
-          // 一键修复缓存（无 alert 弹窗，绝对保留持仓、账号、侦察兵与全部策略设置）
+          // 快速修复缓存并重启：清干净临时缓存、sessionStorage 残留、CacheStorage/SW、状态锁与重连定时器，100% 保留持仓、台账、侦察兵与设置
           window.__SAVIOR_REPAIR_CACHE__ = function() {
-            var removed = purgeTransientCachesSafely();
+            if (isRepairing) return;
+            isRepairing = true;
+            clearAllBootTimers();
+            healthProbeInFlight = false;
+            entryProbeInFlight = false;
+            entryScriptMounted = false;
+            entryLoadVerified = false;
+            backendCheckState.cooldownUntil = 0;
+            backendCheckState.consecutive429 = 0;
+            backendCheckState.rateLimited = false;
+            bootCapturedErrors = [];
+            window.__BOOT_FATAL_ERROR__ = null;
+            lastEntryFailure = { code: '', status: 0, contentType: '', detail: '', isRateLimit: false, isNonScript: false, isHmrError: false };
+            devHmrWaitAttempts = 0;
+
+            var removed = purgeTransientCachesSafely(true);
             resetLoopGuard();
-            recordBootDiagnostic('UPGRADE_CACHE_CONFLICT', '手动一键清理临时缓存', '已清理 ' + removed.length + ' 项临时缓存与静态资源缓存池，持仓/账号/侦察兵配置与系统设置完整保留。', 'INFO');
+            try {
+              localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", computeBuildSignature());
+            } catch(e) {}
             if (actionHint) {
               actionHint.style.display = 'block';
-              actionHint.innerText = '✅ 已安全清理 ' + removed.length + ' 项过期缓存与静态缓存池（持仓、账号与策略设置完整保留），正在平滑重启...';
+              actionHint.innerText = '✅ 已清理 ' + removed.length + ' 项过期缓存与临时状态锁（持仓、台账、侦察兵与全部设置已严格保留），正在干净重启...';
             }
-            purgeBrowserStaticCachesAsync(800).then(function() {
+            if (text) text.innerText = '缓存清理完成，正在重新进入主界面...';
+            purgeBrowserStaticCachesAsync(900).then(function() {
               setTimeout(function() {
                 window.location.replace(buildReloadUrl('cache_repaired'));
-              }, 200);
+              }, 300);
             });
           };
 
           window.addEventListener('SAVIOR_APP_READY', dismissShield);
 
-          // 🛡️ [3. 智能启动探针与自动自愈看门狗]
+          // 🛡️ [3. 启动就绪探测 → 入口脚本预检 → 退避重试挂载（不再盲目硬加载/无限重载）]
           var elapsed = 0;
           var autoRecoverAttempted = false;
-          var rateLimitAutoReloadAttempted = false;
 
-          // 立即探测一次后端健康状态
-          probeBackendHealth();
+          function triggerBoundedAutoHealReload(reasonCode, statusMsg) {
+            if (isRepairing || backendCheckState.rateLimited || lastEntryFailure.isRateLimit) return false;
+            var guard = getLoopGuard();
+            if (guard.count >= MAX_AUTO_RELOAD_COUNT) return false;
+            autoRecoverAttempted = true;
+            clearAllBootTimers();
+            bumpLoopGuard(reasonCode);
+            var removed = purgeTransientCachesSafely(false);
+            try {
+              localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", computeBuildSignature());
+            } catch(e) {}
+            recordBootDiagnostic(
+              'UPGRADE_CACHE_CONFLICT',
+              '升级/缓存清单不匹配自动对齐重试',
+              '已清理 ' + removed.length + ' 项过期临时缓存（严格保留持仓/台账/设置），执行第 ' + (guard.count + 1) + '/' + MAX_AUTO_RELOAD_COUNT + ' 次自动对齐重载。',
+              'INFO'
+            );
+            if (bar) bar.style.width = '92%';
+            if (text) text.innerText = statusMsg || '检测到版本或脚本清单更新，正在自动对齐缓存...';
+            if (diag) diag.style.display = 'none';
+            if (tools) tools.style.display = 'none';
+            var cooldownWait = 800 * Math.pow(2, Math.max(0, guard.count));
+            purgeBrowserStaticCachesAsync(700).then(function() {
+              autoReloadTimer = setTimeout(function() {
+                autoReloadTimer = null;
+                window.location.replace(buildReloadUrl('auto_upgrade_heal'));
+              }, cooldownWait);
+            });
+            return true;
+          }
+
+          // 第 1 步：轻量错峰健康探测，确认服务就绪后立即触发入口脚本预检与动态挂载
+          scheduleNextHealthProbe(350);
+          healthDelayTimer = setTimeout(function() {
+            healthDelayTimer = null;
+            if (dismissed || isRepairing) return;
+            probeBackendHealth(function(isReady) {
+              if (dismissed || isRepairing) return;
+              if (isReady) {
+                probeAndMountEntry();
+              } else if (backendCheckState.rateLimited && backendCheckState.cooldownUntil > Date.now()) {
+                scheduleEntryRetry(backendCheckState.cooldownUntil - Date.now(), '启动探测触发 HTTP 429 限流');
+              } else {
+                // 即使健康探针暂未返回 ok（如非 429 慢启动），也按退避窗口探测入口脚本
+                scheduleEntryRetry(1200, '等待服务端口 3000 就绪');
+              }
+            });
+          }, 350);
 
           watchdog = setInterval(function() {
-            elapsed += 100;
+            if (dismissed || isRepairing) return;
+            elapsed += 200;
 
             var rootEl = document.getElementById('root');
             var isReactRendered = rootEl && (
-              window.__MAIN_APP_MOUNTED__ || 
-              window.isReactReady || 
+              window.__MAIN_APP_MOUNTED__ ||
+              window.isReactReady ||
               rootEl.querySelector('[data-reactroot], header, nav, main, div[class*="bg-"]')
             );
 
@@ -679,133 +1174,83 @@
             }
 
             var now = Date.now();
-            // 仅在到达下一次退避窗口且无在途探测时才发起 /api/health 探测，防止 429 风暴
-            if (now >= nextHealthProbeAt && now >= backendCheckState.cooldownUntil && !healthProbeInFlight) {
-              probeBackendHealth();
+            if (!entryScriptMounted && now >= nextHealthProbeAt && now >= backendCheckState.cooldownUntil && !healthProbeInFlight) {
+              probeBackendHealth(function(isReady) {
+                if (isReady && !entryScriptMounted && !entryProbeInFlight && !entryRetryTimer && entryAttempts < MAX_ENTRY_ATTEMPTS) {
+                  probeAndMountEntry();
+                }
+              });
             }
 
-            // 进度条与友好状态反馈
             if (bar && text && !fallbackShown) {
-              if (backendCheckState.rateLimited && backendCheckState.cooldownUntil > now) {
+              if ((backendCheckState.rateLimited || lastEntryFailure.isRateLimit) && backendCheckState.cooldownUntil > now) {
                 var remainSec = Math.max(1, Math.ceil((backendCheckState.cooldownUntil - now) / 1000));
-                bar.style.width = Math.min(88, 60 + Math.floor(elapsed / 1200)) + '%';
-                text.innerText = '检测到短暂限流保护 (HTTP 429)，已自动退避 ' + remainSec + 's 后恢复进入主界面...';
-              } else if (elapsed < 600) {
-                bar.style.width = '45%';
-                text.innerText = '正在初始化风控引擎...';
-              } else if (!backendCheckState.ok && elapsed < 20000) {
-                bar.style.width = Math.min(82, 50 + Math.floor(elapsed / 500)) + '%';
-                text.innerText = '正在等待本地交易服务端口 (3000) 就绪...';
-              } else if (elapsed < 4000) {
-                bar.style.width = '85%';
-                text.innerText = isUpgradeDetected ? '检测到系统升级，正在平滑对齐新版资源...' : '正在预热行情通道与核心界面...';
-              } else {
-                bar.style.width = Math.min(96, 85 + Math.floor((elapsed - 4000) / 1500)) + '%';
-                text.innerText = window.__ENTRY_SCRIPT_EXECUTED__
-                  ? '主程序正在渲染初始化，请稍候...'
-                  : '正在载入前端核心模块，请稍候...';
+                bar.style.width = Math.min(88, 55 + Math.floor(elapsed / 1200)) + '%';
+                text.innerText = '检测到短暂限流 (HTTP 429)，退避等待 ' + remainSec + 's 后恢复（第 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次）...';
+              } else if (!entryScriptMounted && nextEntryRetryAt > now && entryAttempts > 0) {
+                var retrySec = Math.max(1, Math.ceil((nextEntryRetryAt - now) / 1000));
+                text.innerText = '正在等待服务/入口脚本就绪，' + retrySec + 's 后第 ' + Math.min(MAX_ENTRY_ATTEMPTS, entryAttempts + 1) + '/' + MAX_ENTRY_ATTEMPTS + ' 次重试...';
+              } else if (entryScriptMounted && !window.__ENTRY_SCRIPT_EXECUTED__) {
+                bar.style.width = Math.min(94, 82 + Math.floor(elapsed / 2500)) + '%';
+                text.innerText = '入口脚本已挂载，正在载入核心交易模块...';
+              } else if (window.__ENTRY_SCRIPT_EXECUTED__) {
+                bar.style.width = Math.min(96, 88 + Math.floor(elapsed / 3000)) + '%';
+                text.innerText = '主程序正在渲染初始化，请稍候...';
               }
             }
 
-            // 执行自动无感对齐与重载（最多 2 次，防止死循环；保留所有持仓、台账与用户设置）
-            function triggerAutoHealReload(reasonCode, statusMsg) {
-              var guard = getLoopGuard();
-              if (guard.count >= 2) return false;
-              autoRecoverAttempted = true;
-              bumpLoopGuard(reasonCode);
-              var removed = purgeTransientCachesSafely();
-              try {
-                localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", computeBuildSignature());
-              } catch(e) {}
-              recordBootDiagnostic(
-                'UPGRADE_CACHE_CONFLICT',
-                '升级/缓存不匹配自动对齐重试',
-                '已自动清理 ' + removed.length + ' 项过期缓存与静态缓存池（保留持仓/台账/设置），并执行第 ' + (guard.count + 1) + ' 次自动对齐进入主页面。',
-                'INFO'
-              );
-              if (bar) bar.style.width = '92%';
-              if (text) text.innerText = statusMsg || '检测到版本或脚本清单更新，正在自动对齐缓存并进入主页面...';
-              if (diag) diag.style.display = 'none';
-              if (tools) tools.style.display = 'none';
-              purgeBrowserStaticCachesAsync(700).then(function() {
-                setTimeout(function() {
-                  window.location.replace(buildReloadUrl('auto_upgrade_heal'));
-                }, 150);
-              });
-              return true;
-            }
+            if (autoRecoverAttempted) return;
 
-            // 若因启动瞬时 429 导致入口脚本未载入，且 /api/health 已恢复正常，则自动无感重载进入主界面（最多 2 次防死循环）
-            if (!rateLimitAutoReloadAttempted && fallbackShown && backendCheckState.ok && !window.__ENTRY_SCRIPT_EXECUTED__) {
-              var rlGuard = getLoopGuard();
-              if (rlGuard.count < 2) {
-                rateLimitAutoReloadAttempted = true;
-                bumpLoopGuard('HEALTH_RECOVERED_AFTER_429');
-                if (text) text.innerText = '本地服务已恢复正常，正在自动重新载入进入主界面...';
-                if (diag) diag.style.display = 'none';
-                setTimeout(function() {
-                  window.location.replace(buildReloadUrl('health_recovered'));
-                }, 300);
+            // 仅对真正的生产清单/哈希错配做有上限（最多 3 次）的自动对齐重载，且绝不在 HTTP 429 期间触发
+            var errJoined = bootCapturedErrors.join(' | ');
+            var isProdHashMismatch = (
+              !lastEntryFailure.isNonScript &&
+              !lastEntryFailure.isRateLimit &&
+              !backendCheckState.rateLimited &&
+              entryScriptMounted &&
+              isManifestOrChunkError(errJoined) &&
+              resolveEntrySrc().indexOf('/assets/') !== -1
+            );
+            if (isProdHashMismatch && getLoopGuard().count < MAX_AUTO_RELOAD_COUNT) {
+              if (triggerBoundedAutoHealReload('PROD_CHUNK_MISMATCH', '检测到新版资源哈希更新，正在自动对齐缓存...')) {
                 return;
               }
             }
 
-            // 升级后若后端已就绪（且非限流退避中），一旦检测到脚本清单/模块哈希不匹配，立即优先自动对齐缓存并直达主页面
-            var errJoined = bootCapturedErrors.join(' | ');
-            var isModuleMismatch = isManifestOrChunkError(errJoined);
-            if (
-              !autoRecoverAttempted &&
-              !backendCheckState.rateLimited &&
-              (
-                isModuleMismatch ||
-                (backendCheckState.ok && isUpgradeDetected && elapsed >= 7000 && !window.__ENTRY_SCRIPT_EXECUTED__) ||
-                (backendCheckState.ok && elapsed >= 18000 && !window.__ENTRY_SCRIPT_EXECUTED__)
-              )
-            ) {
-              var healed = triggerAutoHealReload(
-                isModuleMismatch ? 'MODULE_MISMATCH' : (isUpgradeDetected ? 'UPGRADE_STALL' : 'ENTRY_SCRIPT_STALL'),
-                '检测到代码变更或缓存未对齐，正在自动清理旧缓存并进入主页面...'
-              );
-              if (healed) return;
-            }
-
-            // 自动自愈期间暂不弹出手动拦截页
-            if (autoRecoverAttempted) return;
-
-            // 动态超时阈值：入口脚本正在初始化时给予充足宽限（35s），限流退避期 55s，后端启动期 40s，避免误拦
-            var timeoutLimit = backendCheckState.rateLimited
-              ? 55000
-              : (backendCheckState.ok ? (window.__ENTRY_SCRIPT_EXECUTED__ ? 35000 : 28000) : 40000);
+            // 入口预检次数耗尽或严重运行时异常时，立刻停在兜底页并展示精确原因
             var hasHardFatal = Boolean(window.__BOOT_FATAL_ERROR__) && !isManifestOrChunkError(window.__BOOT_FATAL_ERROR__);
-            if (!fallbackShown && (elapsed >= timeoutLimit || hasHardFatal)) {
-              // 连续自动自愈尚未耗尽前，再做最后一次静默对齐兜底
-              if (!hasHardFatal && !window.__ENTRY_SCRIPT_EXECUTED__ && backendCheckState.ok && getLoopGuard().count < 2) {
-                if (triggerAutoHealReload('TIMEOUT_AUTO_HEAL', '加载较慢，正在自动对齐最新资源并重试进入主页面...')) {
-                  return;
-                }
-              }
-
-              fallbackShown = true;
-              var stallCause = classifyBootStall();
-              recordBootDiagnostic(stallCause.code, stallCause.label, stallCause.detail, hasHardFatal ? 'ERROR' : 'WARN');
-
-              if (bar) bar.style.width = '100%';
-              if (text) {
-                text.innerText = hasHardFatal
-                  ? '自动自愈未能消除启动异常，已为您定位根因并提供手动恢复工具：'
-                  : (stallCause.code === 'BACKEND_RATE_LIMITED'
-                    ? '当前请求短暂受限，系统正持续自动退避恢复中：'
-                    : '多次自动对齐后仍未进入主页面，已为您保留兜底恢复工具：');
-              }
-              if (diag) {
-                diag.style.display = 'block';
-                diag.innerText = '本次卡住的具体原因：【' + stallCause.label + '】' + stallCause.detail;
-              }
-              if (tools) tools.style.display = 'flex';
+            var timeoutLimit = (backendCheckState.rateLimited || lastEntryFailure.isRateLimit)
+              ? 75000
+              : (window.__ENTRY_SCRIPT_EXECUTED__ ? 40000 : 50000);
+            if (!fallbackShown && (hasHardFatal || elapsed >= timeoutLimit)) {
+              showFallbackPanel(null, hasHardFatal);
             }
-          }, 100);
+          }, 200);
 
-          // 精准捕获前端致命启动异常（严格过滤非致命外部资源/HMR/ResizeObserver噪音；清单/模块不匹配走自动自愈）
+          // 开发模式下提前绑定 /@vite/client 的 load/error 状态，确保先加载完成再挂载 /index.tsx
+          if (IS_DEV_MODE) {
+            var initialViteClient = findViteClientScriptEl();
+            if (initialViteClient) {
+              initialViteClient.addEventListener('load', function() {
+                initialViteClient.setAttribute('data-savior-vite-loaded', '1');
+              });
+              initialViteClient.addEventListener('error', function() {
+                initialViteClient.setAttribute('data-savior-vite-error', '1');
+                lastEntryFailure = {
+                  code: 'DEV_HMR_INTERRUPTED',
+                  status: 0,
+                  contentType: '',
+                  detail: '开发热更新客户端 /@vite/client 加载失败',
+                  isRateLimit: false,
+                  isNonScript: false,
+                  isHmrError: true
+                };
+                bootCapturedErrors.push('Failed to load module script: /@vite/client');
+                showFallbackPanel(null, true);
+              });
+            }
+          }
+
           window.addEventListener('error', function(e) {
             try {
               if (window.__MAIN_APP_MOUNTED__) return;
@@ -819,19 +1264,47 @@
                   return;
                 }
                 if (tag === 'SCRIPT' && target.getAttribute && target.getAttribute('type') === 'module') {
-                  bootCapturedErrors.push('Failed to load module script: ' + (target.getAttribute('src') || 'entry'));
+                  var modSrc = target.getAttribute('src') || 'entry';
+                  bootCapturedErrors.push('Failed to load module script: ' + modSrc);
+                  if (isViteInternalUrl(modSrc)) {
+                    target.setAttribute('data-savior-vite-error', '1');
+                    lastEntryFailure = {
+                      code: 'DEV_HMR_INTERRUPTED',
+                      status: 0,
+                      contentType: '',
+                      detail: '开发热更新客户端 ' + modSrc + ' 加载受阻',
+                      isRateLimit: false,
+                      isNonScript: false,
+                      isHmrError: true
+                    };
+                    showFallbackPanel(null, true);
+                  }
                   return;
                 }
               }
               var errMsg = (e && (e.message || (e.error && e.error.message))) || '';
               if (!errMsg) return;
-              if (/ResizeObserver loop|@vite\/client|isAnyFuseEnabled/i.test(errMsg)) return;
+              if (/ResizeObserver loop|isAnyFuseEnabled/i.test(errMsg)) return;
+              if (isHmrContextError(errMsg)) {
+                bootCapturedErrors.push(errMsg);
+                window.__BOOT_FATAL_ERROR__ = errMsg;
+                lastEntryFailure = {
+                  code: 'DEV_HMR_INTERRUPTED',
+                  status: 0,
+                  contentType: '',
+                  detail: errMsg.slice(0, 160),
+                  isRateLimit: false,
+                  isNonScript: false,
+                  isHmrError: true
+                };
+                showFallbackPanel(null, true);
+                return;
+              }
               if (/QuotaExceededError/i.test(errMsg)) {
-                purgeTransientCachesSafely();
+                purgeTransientCachesSafely(false);
                 return;
               }
               bootCapturedErrors.push(errMsg);
-              // 模块/清单哈希不匹配优先交由看门狗自动清理旧缓存并重载进入主页面，不直接卡在拦截页
               if (!isManifestOrChunkError(errMsg)) {
                 window.__BOOT_FATAL_ERROR__ = errMsg;
               }
@@ -844,7 +1317,7 @@
               var reasonMsg = (e && e.reason && (e.reason.message || String(e.reason))) || '';
               if (!reasonMsg || /@vite\/client|WebSocket closed without opened|Failed to fetch/i.test(reasonMsg)) return;
               if (/QuotaExceededError/i.test(reasonMsg)) {
-                purgeTransientCachesSafely();
+                purgeTransientCachesSafely(false);
                 return;
               }
               bootCapturedErrors.push(reasonMsg);

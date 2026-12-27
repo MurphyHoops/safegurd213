@@ -9,11 +9,22 @@
  * 3. 本服务使用 Web Worker + Web WakeLock + Web Audio 三重防护，保障浏览器切后台依然无间断保活！
  */
 
+import {
+  clearApiRateLimit,
+  isApiRateLimited,
+  markApiRateLimited,
+} from '../src/utils/apiFetch';
+
+const HEALTH_SCOPE = 'health';
+const HEALTH_PING_MIN_GAP_MS = 25000;
+
 class BrowserKeepAlive {
   private worker: Worker | null = null;
   private wakeLock: any = null;
   private audioCtx: AudioContext | null = null;
   private isInitialized = false;
+  private isPingingBackend = false;
+  private lastPingAt = 0;
 
   public init() {
     if (this.isInitialized || typeof window === 'undefined') return;
@@ -65,7 +76,7 @@ class BrowserKeepAlive {
             if (timer) clearInterval(timer);
             timer = setInterval(() => {
               self.postMessage('TICK');
-            }, 5000); // 每 5 秒发送一次后台脉冲
+            }, 30000); // 每 30 秒发送一次后台保活脉冲（降低网关请求压力）
           } else if (e.data === 'STOP') {
             if (timer) clearInterval(timer);
             timer = null;
@@ -86,7 +97,7 @@ class BrowserKeepAlive {
       console.log('🛡️ [BrowserKeepAlive] Web Worker 后台保活守护已成功启动');
     } catch (err) {
       console.warn('⚠️ [BrowserKeepAlive] Web Worker 启动降级，使用主线程保活:', err);
-      setInterval(() => this.pingBackend(), 8000);
+      setInterval(() => this.pingBackend(), 45000);
     }
 
     // 6. 初始化静音音频流（保持 Web Audio 激活，阻止 V8 彻底挂起引擎）
@@ -141,11 +152,27 @@ class BrowserKeepAlive {
 
   private pingBackend() {
     if (typeof fetch === 'undefined') return;
+    if (this.isPingingBackend || isApiRateLimited(HEALTH_SCOPE)) return;
+    const now = Date.now();
+    if (now - this.lastPingAt < HEALTH_PING_MIN_GAP_MS) return;
+    this.isPingingBackend = true;
+    this.lastPingAt = now;
     try {
-      fetch('/api/health?t=' + Date.now(), { cache: 'no-store', priority: 'low' })
-        .then(() => {})
-        .catch(() => {});
-    } catch (_) {}
+      fetch('/api/health?t=' + now, { cache: 'no-store', priority: 'low' })
+        .then((res) => {
+          if (res.status === 429) {
+            markApiRateLimited(HEALTH_SCOPE, res, 15000, 90000);
+          } else if (res.ok) {
+            clearApiRateLimit(HEALTH_SCOPE);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.isPingingBackend = false;
+        });
+    } catch (_) {
+      this.isPingingBackend = false;
+    }
   }
 }
 

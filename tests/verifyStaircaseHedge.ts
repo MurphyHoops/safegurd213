@@ -27,7 +27,10 @@ import {
   buildSevenNodeParamsFromTier,
   calcAvg1HKlineAmplitude,
   normalizeFourTierVolatilityConfig,
+  resolveActiveVolatilityThresholds,
   resolveVolatilityTier,
+  toStaircaseVolatilitySettings,
+  type StaircaseVolatilitySettings,
 } from '../services/staircaseHedge/fourTierVolatility';
 import {
   applyUnwindToState,
@@ -36,6 +39,7 @@ import {
 } from '../services/staircaseHedge/hedgeUnwindRestore';
 import { checkHedgingRules } from '../services/rules/hedging_rules';
 import { checkRescueRules } from '../services/rules/rescue_rules';
+import { classifyAndBuildLifecycles } from '../services/tradeLogClassifier';
 import { DEFAULT_SETTINGS } from '../config/defaultSettings';
 import { PositionSide, type AppSettings, type Position } from '../types';
 
@@ -1164,6 +1168,898 @@ async function runStaircaseHedgeVerification() {
   assert.equal(liveCalls.filter((c) => c.purpose === 'REOPEN_A').length, reopenCountBefore, '已达maxRounds=1严禁继续REOPEN_A');
 
   console.log('✅ 测试 12 通过：修复1~5与实盘7节点异步闭环（子账本隔离/失败退避/精确减A/ALL_DONE拦截）全部通过');
+
+  // ------------------------------------------------------------------
+  // 13. MarketSimulator 联调回归：节点1砍仓+开对冲无死锁 / 复开清旧态 / 高单价小币数保留 / reverseOpenMain 单位
+  // ------------------------------------------------------------------
+  console.log('\n[测试 13] MarketSimulator 真实联调：DOGS -2.78% 节点1开对冲、复开重置、BTC 小数量保留与金额口径...');
+  const hadWin13 = 'window' in globalThis;
+  const prevWin13 = (globalThis as { window?: unknown }).window;
+  const hadLs13 = 'localStorage' in globalThis;
+  const prevLs13 = (globalThis as { localStorage?: unknown }).localStorage;
+  const mockLs13 = createMockLocalStorage({});
+  Object.defineProperty(globalThis, 'window', {
+    value: { localStorage: mockLs13, speechSynthesis: null },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockLs13,
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const { MarketSimulator } = await import('../services/marketSimulator');
+    const simSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      profit: {
+        ...DEFAULT_SETTINGS.profit,
+        enabled: false,
+      },
+      hedging: {
+        ...DEFAULT_SETTINGS.hedging,
+        enabled: false,
+      },
+      stopLoss: {
+        ...DEFAULT_SETTINGS.stopLoss,
+        hedgeProfitClear: false,
+        callbackProfitClear: false,
+        amputationEnabled: false,
+        staircaseAntiLiqEnabled: true,
+        staircaseMaxRounds: 2,
+        staircaseFourTierConfig: DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
+      },
+      system: {
+        ...DEFAULT_SETTINGS.system,
+        realTrading: false,
+        okxSimulated: false,
+        voiceBroadcast: false,
+      },
+    };
+
+    const dogsEntry = 0.00002252;
+    const dogsAmount = 100 / dogsEntry;
+    const dogsInitPos: Position = {
+      symbol: 'DOGS',
+      side: PositionSide.SHORT,
+      amount: dogsAmount,
+      initialAmount: dogsAmount,
+      entryPrice: dogsEntry,
+      markPrice: dogsEntry,
+      liquidationPrice: dogsEntry * 1.5,
+      unrealizedPnL: 0,
+      unrealizedPnLPercentage: 0,
+      entryId: 'DOGS_MAIN_1',
+      entryTime: 1000,
+      cost_usdt: 100,
+      leverage: 20,
+      isReopened: true,
+    };
+
+    const sim = new MarketSimulator(
+      { marginBalance: 1000, totalBalance: 1000, totalUnrealizedPnL: 0, availableBalance: 900, marginRatio: 0, maintenanceMargin: 0 } as any,
+      [dogsInitPos],
+      simSettings,
+      () => {},
+      [],
+      [],
+      []
+    );
+    (sim as any).bootTime = 0;
+
+    // 13A: DOGS 空单亏损 2.78%（超过第 1 档节点 1 阈值 2.0%）
+    const dogsLossPrice = dogsEntry * 1.0278;
+    sim.updateRealPrices({ DOGS: dogsLossPrice });
+    sim.tick(true);
+
+    const posAfterN1 = sim.getPositions().filter((p) => p.symbol === 'DOGS');
+    const stAfterN1 = sim.staircaseSimBridge.getSymbolState('DOGS');
+    assert.equal(stAfterN1?.sevenNodeState?.currentNode, 1, 'DOGS -2.78% 必须成功推进至节点 1');
+    const legAAfterN1 = posAfterN1.find((p) => p.side === PositionSide.SHORT);
+    const hedgeAfterN1 = posAfterN1.find((p) => p.side === PositionSide.LONG);
+    assert.ok(legAAfterN1 && legAAfterN1.cost_usdt && Math.abs(legAAfterN1.cost_usdt - 75) < 0.2, '原 A 必须砍仓 25U 剩 ~75U');
+    assert.ok(hedgeAfterN1 && hedgeAfterN1.amount > 0, '节点 1 砍 A 后必须成功开出反向多单对冲，绝不能被 isHedged 死锁拦截');
+    assert.equal(legAAfterN1?.isHedged, true);
+
+    // 同一亏损价再次 tick 不得重复砍仓
+    sim.tick(true);
+    const legAAfterSecondTick = sim.getPositions().find((p) => p.symbol === 'DOGS' && p.side === PositionSide.SHORT);
+    assert.ok(legAAfterSecondTick && Math.abs((legAAfterSecondTick.cost_usdt || 0) - 75) < 0.2, '节点 1 已完成时不得连续砍仓');
+
+    // 13B: 即使外部留下了 ALL_DONE 旧状态，只要主仓平仓/换成新的 entryId（复开仓位），必须自动重置重新守护
+    const prevState = sim.staircaseSimBridge.getSymbolState('DOGS')!;
+    (sim.staircaseSimBridge as any).states.set('DOGS', {
+      ...prevState,
+      stage: 'ALL_DONE',
+      completedRounds: 2,
+      trackedLegAEntryId: 'DOGS_MAIN_1',
+    });
+    sim.closePair(legAAfterN1!.entryId, hedgeAfterN1!.entryId, '手动全平');
+    assert.equal(sim.staircaseSimBridge.getSymbolState('DOGS'), null, 'closePair 全平后必须立即清理旧阶梯状态');
+
+    const reopenedEntry = 0.00003;
+    sim.updateRealPrices({ DOGS: reopenedEntry });
+    sim.openPosition('DOGS', PositionSide.SHORT, 100, reopenedEntry, undefined, undefined, undefined, {
+      isReopened: true,
+      reopenCount: 2,
+    });
+    // 再人为注入一份残留 ALL_DONE 旧状态（模拟本地缓存未经过 closePair 直接重载后的新 entryId 复开）
+    const reopenedPos = sim.getPositions().find((p) => p.symbol === 'DOGS')!;
+    (sim.staircaseSimBridge as any).states.set('DOGS', {
+      ...prevState,
+      stage: 'ALL_DONE',
+      completedRounds: 2,
+      trackedLegAEntryId: 'DOGS_MAIN_OLD_CLOSED',
+    });
+    assert.notEqual(reopenedPos.entryId, 'DOGS_MAIN_OLD_CLOSED');
+
+    sim.updateRealPrices({ DOGS: reopenedEntry * 1.0278 });
+    sim.tick(true);
+    const reopenedState = sim.staircaseSimBridge.getSymbolState('DOGS');
+    assert.equal(reopenedState?.stage, 'RUNNING', '复开新仓位不得沿用旧 ALL_DONE 卡死');
+    assert.equal(reopenedState?.sevenNodeState?.currentNode, 1, '复开新仓位达到 -2.78% 应重新触发节点 1');
+    assert.equal(
+      sim.getPositions().filter((p) => p.symbol === 'DOGS').length,
+      2,
+      '复开新仓位触发节点 1 后应持有原 A 与对冲单'
+    );
+
+    // 13C: 高单价小币数（如 BTC 0.0002 个 = 20U）在第 1 档（0~2%）砍仓至节点 5（-6%）后剩余 0.00005 BTC (5U) 不得被 cutMainAForSevenNode <=0.0001 误删
+    const btcEntry = 100_000;
+    sim.openPosition('BTC', PositionSide.LONG, 20, btcEntry);
+    // 第 1 档阈值：-2%(N1), -3.6%(N2), -4%(N3), -5.6%(N4), -6%(N5)
+    sim.updateRealPrices({ BTC: 96_000 }); // -4% (节点 1->2->3)
+    sim.tick(true);
+    sim.updateRealPrices({ BTC: 94_000 }); // -6% (节点 4->5, 此时原A 剩 5U = 0.00005 BTC)
+    sim.tick(true);
+    const btcState = sim.staircaseSimBridge.getSymbolState('BTC');
+    assert.equal(btcState?.sevenNodeState?.currentNode, 5, 'BTC 在第 1 档 -6% 应停在节点 5');
+    const btcLegA = ((sim as any).positions as Position[]).find(
+      (p) => p.symbol === 'BTC' && !p.mainPositionId && !p.entryId.startsWith(SEVEN_NODE_LEG_B_PREFIX)
+    );
+    assert.ok(btcLegA && btcLegA.amount > 0 && btcLegA.amount < 0.0001, 'BTC 小数量剩余 5U 原A在节点5后不得被 cutMainAForSevenNode 误删');
+
+    // 13D: reverseOpenMain / fullClearAndReopenA 通过 MarketSimulator.openPosition 传入 USDT 金额而非币数（无二次除价）
+    const revPrice = 0.00004;
+    sim.openPosition('PEPE', PositionSide.LONG, 100, revPrice);
+    const pepePos = sim.getPositions().find((p) => p.symbol === 'PEPE');
+    assert.ok(pepePos && Math.abs(pepePos.amount * pepePos.entryPrice - 100) < 0.1, 'openPosition 按 USDT 金额开仓必须准确');
+
+    // 13E: 7 节点独立交易流水验证（砍仓、原 B 开/加仓、对冲加仓、节点 5 清退还原、trimMainPositionQuantity）
+    const dogsCutLogs = sim.tradeLogs.filter(
+      (l) => l.symbol === 'DOGS' && l.status === 'CLOSED' && l.log_role === 'PROCESS_CUT'
+    );
+    assert.equal(dogsCutLogs.length, 2, 'DOGS 两轮节点 1 砍仓应各生成 1 条独立 PROCESS_CUT 流水');
+    assert.ok(Math.abs(dogsCutLogs[0].cost_usdt - 25) < 0.2, 'DOGS 砍仓流水 cost_usdt 应约等于 25U');
+    assert.ok((dogsCutLogs[0].profit_usdt || 0) < 0, 'DOGS 亏损砍仓流水 profit_usdt 应为负值');
+
+    const btcLogsBeforeUnwind = sim.tradeLogs.filter((l) => l.symbol === 'BTC');
+    const btcCuts = btcLogsBeforeUnwind.filter((l) => l.status === 'CLOSED' && l.log_role === 'PROCESS_CUT');
+    const btcBRefills = btcLogsBeforeUnwind.filter((l) => l.log_role === 'PROCESS_REFILL' && !l.is_hedge);
+    const btcHedgeRefills = btcLogsBeforeUnwind.filter((l) => l.log_role === 'PROCESS_REFILL' && l.is_hedge);
+    assert.equal(btcCuts.length, 3, 'BTC 推进至节点 5（N1/N3/N5）必须生成 3 条独立 PROCESS_CUT 砍仓流水');
+    assert.equal(btcBRefills.length, 2, 'BTC 推进至节点 5（N2/N4）必须生成 2 条独立原 B PROCESS_REFILL 流水');
+    assert.equal(btcHedgeRefills.length, 2, 'BTC 推进至节点 5（N3/N5）必须生成 2 条独立防爆对冲加仓流水');
+
+    // 使用标准 100U 仓位验证节点 5 推进及回到原 A 开仓价触发清退还原（清对冲 + 合并 B->A + 补足 25U 缺口）
+    sim.openPosition('AVAX', PositionSide.LONG, 100, 100);
+    sim.updateRealPrices({ AVAX: 96 }); // N1->N2->N3
+    sim.tick(true);
+    sim.updateRealPrices({ AVAX: 94 }); // N4->N5
+    sim.tick(true);
+    sim.updateRealPrices({ AVAX: 100 }); // 回到原 A 开仓价，触发节点 5 清退还原
+    sim.tick(true);
+
+    const avaxLogsAfterUnwind = sim.tradeLogs.filter((l) => l.symbol === 'AVAX');
+    const avaxCuts = avaxLogsAfterUnwind.filter((l) => l.status === 'CLOSED' && l.log_role === 'PROCESS_CUT');
+    const avaxBRefillsAfterUnwind = avaxLogsAfterUnwind.filter((l) => l.log_role === 'PROCESS_REFILL' && !l.is_hedge);
+    const avaxHedgeClose = avaxLogsAfterUnwind.filter((l) => l.status === 'CLOSED' && l.is_hedge);
+    assert.equal(avaxCuts.length, 3, 'AVAX 节点 5 应生成 3 条独立 PROCESS_CUT 砍仓流水');
+    assert.equal(avaxBRefillsAfterUnwind.length, 3, 'AVAX 节点 5 清退还原补足 25U 后应有 2 条原B开/加仓 + 1 条清退还原补仓流水');
+    assert.equal(avaxHedgeClose.length, 1, 'AVAX 节点 5 清退还原应生成 1 条对冲平仓流水');
+
+    const avaxLifecycle = classifyAndBuildLifecycles(
+      avaxLogsAfterUnwind,
+      ((sim as any).positions as Position[]).filter((p) => p.symbol === 'AVAX'),
+      new Set<string>(),
+      new Map<string, number>()
+    );
+    assert.equal(avaxLifecycle.lifecycleEntries.length, 1, 'AVAX 整个 7 节点砍/加/还原/平对冲流水应聚合为同一周期');
+    assert.equal(avaxLifecycle.lifecycleEntries[0].cutCount, 3);
+    assert.equal(avaxLifecycle.lifecycleEntries[0].refillCount, 5);
+
+    // 13F: 节点 7 晋升 B 为 A + trimMainPositionQuantity 独立减仓流水校验
+    sim.openPosition('SOL', PositionSide.LONG, 100, 100);
+    sim.updateRealPrices({ SOL: 95 });
+    sim.tick(true);
+    sim.updateRealPrices({ SOL: 91.5 });
+    sim.tick(true);
+    const solLogsAtN7 = sim.tradeLogs.filter((l) => l.symbol === 'SOL');
+    const solCutsAtN7 = solLogsAtN7.filter((l) => l.status === 'CLOSED' && l.log_role === 'PROCESS_CUT');
+    const solBAtN7 = solLogsAtN7.filter((l) => l.log_role === 'PROCESS_REFILL' && !l.is_hedge);
+    assert.equal(solCutsAtN7.length, 4, 'SOL 推进至节点 7（N1/N3/N5/N7）应生成 4 条独立砍仓流水');
+    assert.equal(solBAtN7.length, 3, 'SOL 推进至节点 7（N2/N4/N6）应生成 3 条独立原 B 开/加仓流水');
+
+    // 回到原 A 开仓价 100 -> 节点 7 晋升 B 为主仓 A
+    sim.updateRealPrices({ SOL: 100 });
+    sim.tick(true);
+    const solPromotedPos = ((sim as any).positions as Position[]).find((p) => p.symbol === 'SOL');
+    assert.ok(solPromotedPos && solPromotedPos.entryId.startsWith('MAIN_'), '节点 7 还原后原 B 应晋升为 MAIN_ 主仓');
+    const solPromotedOpenLog = sim.tradeLogs.find(
+      (l) => l.symbol === 'SOL' && l.entry_id === solPromotedPos!.entryId && l.status === 'OPEN'
+    );
+    assert.ok(solPromotedOpenLog, '原 B 晋升为主仓 A 后必须有对应的独立 OPEN 流水锚点');
+
+    // trimMainPositionQuantity 单独减仓流水验证
+    const trimRes = (sim as any).trimMainPositionQuantity(solPromotedPos, solPromotedPos!.amount * 0.25, 102, '清退还原测试减仓');
+    assert.ok(trimRes && trimRes.filledQty > 0);
+    const solTrimCut = sim.tradeLogs.find(
+      (l) => l.symbol === 'SOL' && l.parent_entry_id === solPromotedPos!.entryId && l.status === 'CLOSED' && l.log_role === 'PROCESS_CUT'
+    );
+    assert.ok(solTrimCut && (solTrimCut.profit_usdt || 0) > 0, 'trimMainPositionQuantity 必须写入独立 PROCESS_CUT 减仓流水');
+
+    console.log('✅ 测试 13 通过：MarketSimulator 联调闭环（节点1防死锁/复开清旧态/BTC小数量保留/金额口径/7节点独立交易流水）全部通过');
+  } finally {
+    if (hadWin13) {
+      Object.defineProperty(globalThis, 'window', { value: prevWin13, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    if (hadLs13) {
+      Object.defineProperty(globalThis, 'localStorage', { value: prevLs13, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 14. 智能匹配（4档动态）vs 手动固定模式、自定义均幅范围、K线根数、3轮原B比例 & 状态保留
+  // ------------------------------------------------------------------
+  console.log('\n[测试 14] AUTO_TIER / FIXED_MANUAL 模式切换、自定义区间、3轮原B比例与联调生效...');
+
+  // 14A: 导出视图模型 StaircaseVolatilitySettings 字段契约检查
+  const baseNormalized = normalizeFourTierVolatilityConfig(DEFAULT_FOUR_TIER_VOLATILITY_CONFIG);
+  const viewSettings: StaircaseVolatilitySettings = toStaircaseVolatilitySettings(baseNormalized);
+  assert.equal(viewSettings.mode, 'AUTO_TIER');
+  assert.equal(viewSettings.lookbackBars1H, 12);
+  assert.equal(viewSettings.tiers.length, 4);
+  assert.deepEqual(viewSettings.tiers.map((t) => t.tierId), [1, 2, 3, 4]);
+  assert.equal(viewSettings.tiers[0].minAvgAmplitudePct, 0);
+  assert.equal(viewSettings.tiers[0].maxAvgAmplitudePct, 2);
+  assert.equal(viewSettings.tiers[0].cutAndHedgeLossStepPct, 2);
+  assert.equal(viewSettings.tiers[0].legBTriggerMultiplier, 1.8);
+  assert.deepEqual(viewSettings.tiers[0].legBAddRatiosOfInitial, [0.25, 0.25, 0.5]);
+  assert.equal(viewSettings.manualFixed.fixedLossStepPct, 2);
+  assert.equal(viewSettings.manualFixed.fixedLegBTriggerMultiplier, 1.8);
+  assert.deepEqual(viewSettings.manualFixed.fixedLegBAddRatiosOfInitial, [0.25, 0.25, 0.5]);
+
+  // 14B: 自定义 1H 均幅区间 & 自定义 lookbackBars1H 在 AUTO_TIER 下动态生效
+  const customAutoCfg = normalizeFourTierVolatilityConfig({
+    ...baseNormalized,
+    mode: 'AUTO_TIER',
+    lookbackBars1H: 4,
+    tiers: baseNormalized.tiers.map((t) =>
+      t.id === 'TIER_2_MILD'
+        ? {
+            ...t,
+            minAvgAmplitude: 0.015,
+            maxAvgAmplitude: 0.035,
+            inclusiveMin: true,
+            inclusiveMax: true,
+            cutAndHedgeStepLossRatio: 0.035,
+            legBLossMultiplier: 1.5,
+            cutRatio: 0.3,
+            hedgeOpenRatio: 0.2,
+            legBAddRatio: 0.2,
+            legBAddRatios: [0.2, 0.3, 0.4],
+          }
+        : t
+    ),
+    manualFixed: {
+      fixedLossStepPct: 4.5,
+      fixedLegBTriggerMultiplier: 1.6,
+      fixedCutRatioOfInitial: 0.2,
+      fixedHedgeOpenRatioOfInitial: 0.3,
+      fixedLegBAddRatiosOfInitial: [0.15, 0.25, 0.45],
+    },
+  });
+
+  // 最近 4 根振幅为 2.5%（早期 8 根为 8%），lookbackBars1H=4 应只取最近 4 根 -> 命中自定义第 2 档 (1.5%~3.5%)
+  const mixedKlines = [
+    ...Array.from({ length: 8 }, () => ({ open: 100, high: 108, low: 100 })),
+    ...Array.from({ length: 4 }, () => ({ open: 100, high: 102.5, low: 100 })),
+  ];
+  const avgLast4 = calcAvg1HKlineAmplitude(mixedKlines, customAutoCfg.lookbackBars1H);
+  assert.ok(Math.abs(avgLast4 - 0.025) < 1e-6);
+  const autoResolved = resolveActiveVolatilityThresholds(avgLast4, customAutoCfg);
+  assert.equal(autoResolved.mode, 'AUTO_TIER');
+  assert.equal(autoResolved.tier.id, 'TIER_2_MILD');
+  assert.ok(Math.abs(autoResolved.tier.cutAndHedgeStepLossRatio - 0.035) < 1e-6);
+  assert.ok(Math.abs(autoResolved.legBTriggerLossRatio - 0.0525) < 1e-6);
+  assert.deepEqual(autoResolved.tier.legBAddRatios, [0.2, 0.3, 0.4]);
+
+  // 14C: 切换至 FIXED_MANUAL：忽略极端振幅（不跳档）且完整保留 AUTO_TIER 自定义档位
+  const switchedManualCfg = normalizeFourTierVolatilityConfig({
+    ...customAutoCfg,
+    mode: 'FIXED_MANUAL',
+  });
+  assert.equal(switchedManualCfg.enabled, false);
+  const manualAtLowAmp = resolveActiveVolatilityThresholds(0.005, switchedManualCfg);
+  const manualAtExtremeAmp = resolveActiveVolatilityThresholds(0.18, switchedManualCfg);
+  assert.equal(manualAtLowAmp.mode, 'FIXED_MANUAL');
+  assert.equal(manualAtExtremeAmp.mode, 'FIXED_MANUAL');
+  assert.ok(Math.abs(manualAtLowAmp.tier.cutAndHedgeStepLossRatio - 0.045) < 1e-6);
+  assert.ok(Math.abs(manualAtExtremeAmp.tier.cutAndHedgeStepLossRatio - 0.045) < 1e-6);
+  assert.ok(Math.abs(manualAtExtremeAmp.legBTriggerLossRatio - 0.072) < 1e-6);
+  assert.equal(manualAtExtremeAmp.tier.cutRatio, 0.2);
+  assert.equal(manualAtExtremeAmp.tier.hedgeOpenRatio, 0.3);
+  assert.deepEqual(manualAtExtremeAmp.tier.legBAddRatios, [0.15, 0.25, 0.45]);
+
+  // 切换回 AUTO_TIER 后，原先编辑的第 2 档区间与比例必须完整保留
+  const switchedBackAuto = normalizeFourTierVolatilityConfig({
+    ...switchedManualCfg,
+    mode: 'AUTO_TIER',
+  });
+  assert.equal(switchedBackAuto.enabled, true);
+  assert.equal(switchedBackAuto.lookbackBars1H, 4);
+  assert.equal(switchedBackAuto.tiers[1].minAvgAmplitude, 0.015);
+  assert.deepEqual(switchedBackAuto.tiers[1].legBAddRatios, [0.2, 0.3, 0.4]);
+  assert.equal(switchedBackAuto.manualFixed.fixedLossStepPct, 4.5);
+
+  // 14D: sevenNodeCycle 支持 3 轮独立 legBAddRatios（节点 2/4/6）
+  const mappedManual = buildSevenNodeParamsFromTier(manualAtExtremeAmp);
+  const cfgWith3B = {
+    ...DEFAULT_STAIRCASE_CONFIG,
+    baseAmountU: 100,
+    cutRatio: mappedManual.cutRatio,
+    hedgeOpenRatio: mappedManual.hedgeOpenRatio,
+    legBAddRatio: mappedManual.legBAddRatio,
+    legBAddRatios: mappedManual.legBAddRatios,
+    longNodeThresholds: mappedManual.longNodeThresholds,
+    shortNodeThresholds: mappedManual.shortNodeThresholds,
+  };
+  let s14 = createInitialSevenNodeState({ side: 'LONG', baseAmountU: 100, entryPrice: 100 });
+  // N1: -4.5% -> 砍20U(剩80U), 对冲30U
+  s14 = runStaircaseTick(s14, 95.5, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 1);
+  assert.equal(s14.legA.amountU, 80);
+  assert.equal(s14.hedge.amountU, 30);
+  // N2: -7.2% -> 原B第1轮 15U
+  s14 = runStaircaseTick(s14, 92.8, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 2);
+  assert.equal(s14.legB.amountU, 15);
+  // N3: -9.0% -> 砍20U(剩60U), 对冲30U(累计60U)
+  s14 = runStaircaseTick(s14, 91.0, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 3);
+  assert.equal(s14.legA.amountU, 60);
+  assert.equal(s14.hedge.amountU, 60);
+  // N4: -11.7% (4.5 + 7.2) -> 原B第2轮 +25U (累计40U)
+  s14 = runStaircaseTick(s14, 88.3, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 4);
+  assert.equal(s14.legB.amountU, 40);
+  // N5: -13.5% -> 砍20U(剩40U), 对冲30U(累计90U)
+  s14 = runStaircaseTick(s14, 86.5, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 5);
+  assert.equal(s14.legA.amountU, 40);
+  assert.equal(s14.hedge.amountU, 90);
+  // N6: -16.2% (9.0 + 7.2) -> 原B第3轮 +45U (累计85U)
+  s14 = runStaircaseTick(s14, 83.8, cfgWith3B).nextState;
+  assert.equal(s14.currentNode, 6);
+  assert.equal(s14.legB.amountU, 85);
+
+  // 14E: MarketSimulator 在 FIXED_MANUAL 模式下不被旧 staircaseNodeTriggerStartPct 覆盖
+  const hadWin14 = 'window' in globalThis;
+  const prevWin14 = (globalThis as { window?: unknown }).window;
+  const hadLs14 = 'localStorage' in globalThis;
+  const prevLs14 = (globalThis as { localStorage?: unknown }).localStorage;
+  const mockLs14 = createMockLocalStorage({});
+  Object.defineProperty(globalThis, 'window', {
+    value: { localStorage: mockLs14, speechSynthesis: null },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockLs14,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const { MarketSimulator } = await import('../services/marketSimulator');
+    const manualSimSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      profit: { ...DEFAULT_SETTINGS.profit, enabled: false },
+      hedging: { ...DEFAULT_SETTINGS.hedging, enabled: false },
+      stopLoss: {
+        ...DEFAULT_SETTINGS.stopLoss,
+        hedgeProfitClear: false,
+        callbackProfitClear: false,
+        amputationEnabled: false,
+        staircaseAntiLiqEnabled: true,
+        staircaseMaxRounds: 2,
+        // 故意设置旧字段为 2%，而 manualFixed 设为 5%，验证不会被旧字段覆盖
+        staircaseNodeTriggerStartPct: 2,
+        staircaseFourTierConfig: normalizeFourTierVolatilityConfig({
+          ...DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
+          mode: 'FIXED_MANUAL',
+          manualFixed: {
+            fixedLossStepPct: 5,
+            fixedLegBTriggerMultiplier: 1.8,
+            fixedCutRatioOfInitial: 0.2,
+            fixedHedgeOpenRatioOfInitial: 0.3,
+            fixedLegBAddRatiosOfInitial: [0.15, 0.25, 0.5],
+          },
+        }),
+      },
+      system: {
+        ...DEFAULT_SETTINGS.system,
+        realTrading: false,
+        okxSimulated: false,
+        voiceBroadcast: false,
+      },
+    };
+    const ethPos: Position = {
+      symbol: 'ETH',
+      side: PositionSide.LONG,
+      amount: 1,
+      initialAmount: 1,
+      entryPrice: 100,
+      markPrice: 100,
+      liquidationPrice: 50,
+      unrealizedPnL: 0,
+      unrealizedPnLPercentage: 0,
+      entryId: 'ETH_MAIN_MANUAL',
+      entryTime: 1000,
+      cost_usdt: 100,
+      leverage: 20,
+    };
+    const sim14 = new MarketSimulator(
+      { marginBalance: 1000, totalBalance: 1000, totalUnrealizedPnL: 0, availableBalance: 900, marginRatio: 0, maintenanceMargin: 0 } as any,
+      [ethPos],
+      manualSimSettings,
+      () => {},
+      [],
+      [],
+      []
+    );
+    (sim14 as any).bootTime = 0;
+
+    // 跌幅 3% < 固定步长 5%，不得提前触发（证明未被旧 staircaseNodeTriggerStartPct=2% 覆盖）
+    sim14.updateRealPrices({ ETH: 97 });
+    sim14.tick(true);
+    assert.equal(sim14.staircaseSimBridge.getSymbolState('ETH')?.sevenNodeState?.currentNode ?? 0, 0);
+
+    // 跌幅 5% === 固定步长 5%，应触发节点 1：砍 20U（剩 80U）+ 开对冲 30U
+    sim14.updateRealPrices({ ETH: 95 });
+    sim14.tick(true);
+    const ethState = sim14.staircaseSimBridge.getSymbolState('ETH');
+    assert.equal(ethState?.sevenNodeState?.currentNode, 1);
+    assert.equal(ethState?.resolvedVolatilityTier?.mode, 'FIXED_MANUAL');
+    const ethLegA = sim14.getPositions().find((p) => p.symbol === 'ETH' && p.side === PositionSide.LONG);
+    const ethHedge = sim14.getPositions().find((p) => p.symbol === 'ETH' && p.side === PositionSide.SHORT);
+    assert.ok(ethLegA && Math.abs((ethLegA.cost_usdt || 0) - 80) < 0.2, `固定砍20%后原A应剩80U，实际=${ethLegA?.cost_usdt}`);
+    const ethHedgeNotional = ethHedge ? (ethHedge.cost_usdt || ethHedge.amount * ethHedge.entryPrice) : 0;
+    assert.ok(ethHedge && Math.abs(ethHedgeNotional - 30) < 0.2, `固定对冲30%应开30U，实际=${ethHedgeNotional}`);
+  } finally {
+    if (hadWin14) {
+      Object.defineProperty(globalThis, 'window', { value: prevWin14, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    if (hadLs14) {
+      Object.defineProperty(globalThis, 'localStorage', { value: prevLs14, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+
+  console.log('✅ 测试 14 通过：AUTO_TIER / FIXED_MANUAL 切换保留、自定义区间/根数、3轮原B比例与联调全部通过');
+
+  // =========================================================================
+  // 测试 15: 实盘通路修复回归（平仓 quantity、跳节点 OPEN_B+ADD_B 放行、实盘 tradeLogs 分级与 STR_ 去重）
+  // =========================================================================
+  const hadWin15 = 'window' in globalThis;
+  const prevWin15 = (globalThis as { window?: unknown }).window;
+  const hadLs15 = 'localStorage' in globalThis;
+  const prevLs15 = (globalThis as { localStorage?: unknown }).localStorage;
+  const mockLs15 = createMockLocalStorage({});
+  Object.defineProperty(globalThis, 'window', {
+    value: { localStorage: mockLs15, speechSynthesis: null },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockLs15,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const bridgeLive = new StaircaseSimBridge({
+      getKlines1h: () => Array.from({ length: 12 }, () => ({ high: 101, low: 100 })),
+      persistToStorage: false,
+    });
+    const recordedLiveReqs: Array<{
+      purpose: string;
+      action: string;
+      side: PositionSide;
+      quantity?: number;
+      amountUsdt?: number;
+    }> = [];
+    const recordedLiveLogs: Array<{ purpose: string; orderId?: string; nodeTriggered?: number }> = [];
+    let livePositions: Position[] = [
+      {
+        symbol: 'IDUSDT',
+        side: PositionSide.LONG,
+        amount: 10,
+        initialAmount: 10,
+        entryPrice: 100,
+        markPrice: 100,
+        liquidationPrice: 50,
+        unrealizedPnL: 0,
+        unrealizedPnLPercentage: 0,
+        entryId: 'ID_LIVE_MAIN',
+        entryTime: 1000,
+        cost_usdt: 1000,
+        leverage: 20,
+        exchange: 'BINANCE',
+      },
+    ];
+    let liveOrderSeq = 5000;
+    let currentMockMarkPrice = 100;
+    const execLiveMock = async (req: {
+      symbol: string;
+      exchange: 'BINANCE' | 'OKX';
+      side: PositionSide;
+      action: 'OPEN' | 'CLOSE';
+      quantity?: number;
+      amountUsdt?: number;
+      leverage: number;
+      purpose: string;
+      reason: string;
+    }) => {
+      recordedLiveReqs.push({
+        purpose: req.purpose,
+        action: req.action,
+        side: req.side,
+        quantity: req.quantity,
+        amountUsdt: req.amountUsdt,
+      });
+      const orderId = String(++liveOrderSeq);
+      const px = currentMockMarkPrice;
+      const qty = req.quantity && req.quantity > 0 ? req.quantity : (req.amountUsdt || 0) / px;
+      if (req.action === 'CLOSE') {
+        const idx = livePositions.findIndex((p) => p.side === req.side);
+        if (idx >= 0) {
+          livePositions[idx].amount = Math.max(0, livePositions[idx].amount - qty);
+          livePositions[idx].cost_usdt = livePositions[idx].amount * livePositions[idx].entryPrice;
+          if (livePositions[idx].amount <= 1e-6) {
+            livePositions.splice(idx, 1);
+          }
+        }
+      } else {
+        const existing = livePositions.find((p) => p.side === req.side);
+        if (existing) {
+          const newTotal = existing.amount + qty;
+          existing.entryPrice = (existing.amount * existing.entryPrice + qty * px) / newTotal;
+          existing.amount = newTotal;
+          existing.cost_usdt = (existing.cost_usdt || 0) + (req.amountUsdt || qty * px);
+        } else {
+          livePositions.push({
+            symbol: 'IDUSDT',
+            side: req.side,
+            amount: qty,
+            initialAmount: qty,
+            entryPrice: px,
+            markPrice: px,
+            liquidationPrice: 150,
+            unrealizedPnL: 0,
+            unrealizedPnLPercentage: 0,
+            entryId: `LIVE_${req.side}_${orderId}`,
+            entryTime: Date.now(),
+            cost_usdt: req.amountUsdt || qty * px,
+            leverage: 20,
+            exchange: 'BINANCE',
+          });
+        }
+      }
+      return {
+        success: true,
+        filledQty: qty,
+        avgPrice: px,
+        filledAmountU: req.amountUsdt || qty * px,
+        orderId,
+      };
+    };
+
+    const liveFourTier = normalizeFourTierVolatilityConfig({
+      ...DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
+      mode: 'FIXED_MANUAL',
+      manualFixed: {
+        fixedLossStepPct: 4,
+        fixedLegBTriggerMultiplier: 1.8,
+        fixedCutRatioOfInitial: 0.25,
+        fixedHedgeOpenRatioOfInitial: 0.25,
+        fixedLegBAddRatiosOfInitial: [0.25, 0.25, 0.5],
+      },
+    });
+
+    // Tick 0: init
+    await bridgeLive.stepLiveSymbol({
+      symbol: 'IDUSDT',
+      sameSymbolPositions: livePositions,
+      markPrice: 100,
+      exchange: 'BINANCE',
+      leverage: 20,
+      maxRounds: 2,
+      slotTotalAmountU: 1000,
+      fourTierVolatilityConfig: liveFourTier,
+      enabled: true,
+      now: 1000,
+      executeOrder: execLiveMock,
+      onLiveTradeLog: (e) => recordedLiveLogs.push({ purpose: e.purpose, orderId: e.orderId, nodeTriggered: e.nodeTriggered }),
+    });
+
+    // Tick 1: 急跌至 88 (-12% 同时跨节点 1,2,3,4,5) -> 同一 Tick 内必须发出 OPEN_B 和 ADD_B
+    currentMockMarkPrice = 88;
+    livePositions.forEach((p) => { p.markPrice = 88; });
+    await bridgeLive.stepLiveSymbol({
+      symbol: 'IDUSDT',
+      sameSymbolPositions: livePositions,
+      markPrice: 88,
+      exchange: 'BINANCE',
+      leverage: 20,
+      maxRounds: 2,
+      slotTotalAmountU: 1000,
+      fourTierVolatilityConfig: liveFourTier,
+      enabled: true,
+      now: 2000,
+      executeOrder: execLiveMock,
+      onLiveTradeLog: (e) => recordedLiveLogs.push({ purpose: e.purpose, orderId: e.orderId, nodeTriggered: e.nodeTriggered }),
+    });
+    assert.ok(recordedLiveReqs.some((r) => r.purpose === 'OPEN_B'), '急跌跳节点必须触发 OPEN_B');
+    assert.ok(recordedLiveReqs.some((r) => r.purpose === 'ADD_B'), '急跌跳节点同一 tick 必须继续触发 ADD_B');
+    assert.ok(recordedLiveLogs.some((l) => l.purpose === 'CUT_A') && recordedLiveLogs.some((l) => l.purpose === 'OPEN_HEDGE'));
+    assert.ok(recordedLiveLogs.some((l) => l.purpose === 'OPEN_B') && recordedLiveLogs.some((l) => l.purpose === 'ADD_B'));
+
+    // Tick 2: 回调回升至 100.5（触发节点 5 等量回调至原A开仓价解套平对冲 CLOSE_HEDGE）-> 验证 CLOSE_HEDGE 必须携带非空 >0 quantity
+    currentMockMarkPrice = 100.5;
+    livePositions.forEach((p) => { p.markPrice = 100.5; });
+    await bridgeLive.stepLiveSymbol({
+      symbol: 'IDUSDT',
+      sameSymbolPositions: livePositions,
+      markPrice: 100.5,
+      exchange: 'BINANCE',
+      leverage: 20,
+      maxRounds: 2,
+      slotTotalAmountU: 1000,
+      fourTierVolatilityConfig: liveFourTier,
+      enabled: true,
+      now: 3000,
+      executeOrder: execLiveMock,
+      onLiveTradeLog: (e) => recordedLiveLogs.push({ purpose: e.purpose, orderId: e.orderId, nodeTriggered: e.nodeTriggered }),
+    });
+    const unwindCloseHedgeReq = recordedLiveReqs.find((r) => r.purpose === 'CLOSE_HEDGE');
+    assert.ok(unwindCloseHedgeReq && typeof unwindCloseHedgeReq.quantity === 'number' && unwindCloseHedgeReq.quantity > 0, '实盘 CLOSE_HEDGE 解套平仓必须携带正数 quantity');
+    assert.ok(recordedLiveLogs.some((l) => l.purpose === 'CLOSE_HEDGE'), 'CLOSE_HEDGE 成功必须写入 onLiveTradeLog');
+
+    // Tick 3~: 基于解套后新原A开仓价继续下跌穿过节点 7 (-16%)，再深跌至 -32%（冲高对冲峰值）并回升至 -26% -> 触发节点 7 全平重开 (CLOSE_MAIN & CLOSE_HEDGE)
+    const entryAfterUnwind = Number(bridgeLive.getSymbolState('IDUSDT')?.sevenNodeState?.legA.entryPrice || livePositions[0]?.entryPrice || 94);
+    const round2Factors = [0.96, 0.928, 0.92, 0.888, 0.88, 0.848, 0.84, 0.68, 0.74];
+    for (let idx = 0; idx < round2Factors.length; idx++) {
+      const p = Math.round(entryAfterUnwind * round2Factors[idx] * 100) / 100;
+      currentMockMarkPrice = p;
+      livePositions.forEach((pos) => { pos.markPrice = p; });
+      await bridgeLive.stepLiveSymbol({
+        symbol: 'IDUSDT',
+        sameSymbolPositions: livePositions,
+        markPrice: p,
+        exchange: 'BINANCE',
+        leverage: 20,
+        maxRounds: 2,
+        slotTotalAmountU: 1000,
+        fourTierVolatilityConfig: liveFourTier,
+        enabled: true,
+        now: 10000 + idx * 10000,
+        executeOrder: execLiveMock,
+        onLiveTradeLog: (e) => recordedLiveLogs.push({ purpose: e.purpose, orderId: e.orderId, nodeTriggered: e.nodeTriggered }),
+      });
+    }
+    const closeMainReq = recordedLiveReqs.find((r) => r.purpose === 'CLOSE_MAIN');
+    assert.ok(closeMainReq && typeof closeMainReq.quantity === 'number' && closeMainReq.quantity > 0, '实盘 CLOSE_MAIN 节点7全平必须携带正数 quantity');
+    assert.ok(recordedLiveLogs.some((l) => l.purpose === 'CLOSE_MAIN'), 'CLOSE_MAIN 成功必须写入 onLiveTradeLog');
+    assert.ok(recordedLiveLogs.some((l) => l.purpose === 'REOPEN_A'), 'REOPEN_A 成功必须写入 onLiveTradeLog');
+
+    // 验证节点 7 全平 CLOSE_MAIN & CLOSE_HEDGE 携带非空 quantity + MarketSimulator 实盘流水记录 & STR_ 去重
+    const { MarketSimulator } = await import('../services/marketSimulator');
+    const liveSimSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      profit: { ...DEFAULT_SETTINGS.profit, enabled: false },
+      hedging: { ...DEFAULT_SETTINGS.hedging, enabled: false },
+      stopLoss: {
+        ...DEFAULT_SETTINGS.stopLoss,
+        staircaseAntiLiqEnabled: true,
+        staircaseFourTierConfig: liveFourTier,
+      },
+      system: { ...DEFAULT_SETTINGS.system, realTrading: true, voiceBroadcast: false },
+    };
+    const simLive = new MarketSimulator(
+      { marginBalance: 5000, totalBalance: 5000, totalUnrealizedPnL: 0, availableBalance: 4000, marginRatio: 0, maintenanceMargin: 0 } as any,
+      [
+        {
+          symbol: 'ID',
+          side: PositionSide.LONG,
+          amount: 10,
+          initialAmount: 10,
+          entryPrice: 100,
+          markPrice: 100,
+          liquidationPrice: 50,
+          unrealizedPnL: 0,
+          unrealizedPnLPercentage: 0,
+          entryId: 'ID_REAL_MAIN',
+          entryTime: 1000,
+          cost_usdt: 1000,
+          leverage: 20,
+          exchange: 'BINANCE',
+        },
+      ],
+      liveSimSettings,
+      () => {},
+      [],
+      [],
+      []
+    );
+    (simLive as any).bootTime = 0;
+
+    // 测试 handleInstantBinanceTrade 对 STR_ 前缀订单不生成通用“手机APP/外部/系统”开仓日志，而 recordLiveStaircaseTradeLog 写入精准角色
+    simLive.handleInstantBinanceTrade({
+      symbol: 'IDUSDT',
+      side: 'SELL',
+      positionSide: 'SHORT',
+      action: 'OPEN',
+      cumFilledQty: 2.6,
+      avgPrice: 96,
+      price: 96,
+      orderStatus: 'FILLED',
+      orderId: '991001',
+      clientOrderId: 'STR_ID_abc_xyz',
+      tradeTime: Date.now(),
+    });
+    assert.equal(simLive.tradeLogs.filter((l) => l.binance_order_id === '991001').length, 0, 'STR_ 前缀 WS 回报不得生成通用手机APP开仓日志');
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'OPEN_HEDGE',
+      side: PositionSide.SHORT,
+      action: 'OPEN',
+      nodeTriggered: 1,
+      filledQty: 2.6,
+      avgPrice: 96,
+      filledAmountU: 249.6,
+      orderId: '991001',
+      reason: '阶梯防爆7节点实盘节点1开/加对冲',
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    // 二次同 orderId 触发应去重不新增
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'OPEN_HEDGE',
+      side: PositionSide.SHORT,
+      action: 'OPEN',
+      nodeTriggered: 1,
+      filledQty: 2.6,
+      avgPrice: 96,
+      filledAmountU: 249.6,
+      orderId: '991001',
+      reason: '阶梯防爆7节点实盘节点1开/加对冲',
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    const hedgeOpenLogs = simLive.tradeLogs.filter((l) => l.binance_order_id === '991001');
+    assert.equal(hedgeOpenLogs.length, 1, '同 orderId 不得重复插入交易流水');
+    assert.equal(hedgeOpenLogs[0].log_role, 'HEDGE_OPEN');
+    assert.equal(hedgeOpenLogs[0].is_hedge, true);
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'OPEN_HEDGE',
+      side: PositionSide.SHORT,
+      action: 'OPEN',
+      nodeTriggered: 3,
+      filledQty: 2.7,
+      avgPrice: 92,
+      filledAmountU: 248.4,
+      orderId: '991003',
+      reason: '阶梯防爆7节点实盘节点3开/加对冲',
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    const hedgeRefillLog = simLive.tradeLogs.find((l) => l.binance_order_id === '991003');
+    assert.equal(hedgeRefillLog?.log_role, 'PROCESS_REFILL');
+    assert.equal(hedgeRefillLog?.is_hedge, true);
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'CUT_A',
+      side: PositionSide.LONG,
+      action: 'CLOSE',
+      nodeTriggered: 1,
+      filledQty: 2.5,
+      avgPrice: 96,
+      filledAmountU: 240,
+      orderId: '991002',
+      reason: '阶梯防爆7节点实盘节点1砍仓原A',
+      entryPriceHint: 100,
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    const cutLog = simLive.tradeLogs.find((l) => l.binance_order_id === '991002');
+    assert.equal(cutLog?.log_role, 'PROCESS_CUT');
+    assert.equal(cutLog?.status, 'CLOSED');
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'CLOSE_MAIN',
+      side: PositionSide.LONG,
+      action: 'CLOSE',
+      nodeTriggered: 7,
+      filledQty: 10,
+      avgPrice: 72,
+      filledAmountU: 720,
+      orderId: '991007',
+      reason: '阶梯防爆7节点实盘全平主仓',
+      entryPriceHint: 90,
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    assert.equal(simLive.tradeLogs.find((l) => l.binance_order_id === '991007')?.log_role, 'MAIN_CLOSE');
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'CLOSE_HEDGE',
+      side: PositionSide.SHORT,
+      action: 'CLOSE',
+      nodeTriggered: 7,
+      filledQty: 10,
+      avgPrice: 72,
+      filledAmountU: 720,
+      orderId: '991008',
+      reason: '阶梯防爆7节点实盘全平对冲',
+      entryPriceHint: 92,
+      mainEntryIdHint: 'ID_REAL_MAIN',
+    });
+    assert.equal(simLive.tradeLogs.find((l) => l.binance_order_id === '991008')?.log_role, 'HEDGE_CLOSE');
+
+    (simLive as any).recordLiveStaircaseTradeLog({
+      symbol: 'ID',
+      exchange: 'BINANCE',
+      purpose: 'REOPEN_A',
+      side: PositionSide.LONG,
+      action: 'OPEN',
+      nodeTriggered: 7,
+      filledQty: 13.88,
+      avgPrice: 72,
+      filledAmountU: 1000,
+      orderId: '991009',
+      reason: '阶梯防爆7节点实盘全平重开原A',
+    });
+    const reopenLog = simLive.tradeLogs.find((l) => l.binance_order_id === '991009');
+    assert.equal(reopenLog?.log_role, 'MAIN_OPEN');
+    assert.equal(reopenLog?.is_reopened, true);
+  } finally {
+    if (hadWin15) {
+      Object.defineProperty(globalThis, 'window', { value: prevWin15, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    if (hadLs15) {
+      Object.defineProperty(globalThis, 'localStorage', { value: prevLs15, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+  console.log('✅ 测试 15 通过：实盘平仓 quantity、跳节点 OPEN_B+ADD_B 放行、实盘 tradeLogs 分级与 STR_ 去重全部通过');
 
   console.log('\n🎉 ALL_STAIRCASE_HEDGE_TESTS_PASSED');
 }

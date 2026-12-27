@@ -79,12 +79,19 @@ export const recordFlightAction = (actionType: string, details: string | object)
     // 异步防抖写 LocalStorage，绝不阻塞当前计算主线程
     scheduleFlightBufferPersist();
 
-    // 异步非阻塞推送到服务端遥测接口
-    fetch('/api/telemetry/flight-recorder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(entry)
-    }).catch(() => {});
+    // 异步非阻塞推送到服务端遥测接口（429 冷却期内仅保留本地缓冲）
+    if (Date.now() >= telemetryCooldownUntil) {
+      fetch('/api/telemetry/flight-recorder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(entry)
+      })
+        .then((res) => {
+          if (res.status === 429) noteTelemetry429(res);
+          else if (res.ok) resetTelemetry429();
+        })
+        .catch(() => {});
+    }
   } catch (_) {}
 };
 
@@ -134,14 +141,52 @@ export const clearFlightBuffer = () => {
 /**
  * 高频心跳定时器（每 1000ms 触发一次）
  */
+const HEARTBEAT_INTERVAL_MS = 10000;
+const HEARTBEAT_BOOT_DELAY_MS = 4000;
+const HEARTBEAT_429_BASE_MS = 15000;
+const HEARTBEAT_429_MAX_MS = 60000;
+
 let heartbeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
+let heartbeatBootDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeatLifecycleBound = false;
 let isHeartbeatInFlight = false;
 let lastHeartbeatInFlightSince = 0;
 let lastHeartbeatLoopAt = 0;
+let telemetryCooldownUntil = 0;
+let telemetryConsecutive429 = 0;
+
+const parseRetryAfterMsLocal = (resp: Response, maxMs: number): number => {
+  try {
+    const raw = resp.headers?.get?.('Retry-After');
+    if (!raw) return 0;
+    const trimmed = raw.trim();
+    const sec = Number(trimmed);
+    if (Number.isFinite(sec) && sec > 0) return Math.min(maxMs, Math.ceil(sec * 1000));
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs) && dateMs > Date.now()) return Math.min(maxMs, dateMs - Date.now());
+  } catch (_) {}
+  return 0;
+};
+
+const noteTelemetry429 = (resp?: Response | null) => {
+  telemetryConsecutive429 += 1;
+  const retryAfter = resp ? parseRetryAfterMsLocal(resp, HEARTBEAT_429_MAX_MS) : 0;
+  const expWait = Math.min(
+    HEARTBEAT_429_MAX_MS,
+    HEARTBEAT_429_BASE_MS * Math.pow(2, Math.max(0, telemetryConsecutive429 - 1))
+  );
+  const jitter = Math.floor(Math.random() * 1000);
+  telemetryCooldownUntil = Date.now() + Math.max(expWait, retryAfter) + jitter;
+};
+
+const resetTelemetry429 = () => {
+  telemetryConsecutive429 = 0;
+  telemetryCooldownUntil = 0;
+};
 
 const sendHeartbeatPauseSignal = () => {
   flushFlightBufferToStorage();
+  if (Date.now() < telemetryCooldownUntil) return;
   try {
     const payload = JSON.stringify({ timestamp: Date.now(), paused: true });
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -159,21 +204,24 @@ const sendHeartbeatPauseSignal = () => {
 };
 
 export const startHeartbeatWatchdog = () => {
-  if (heartbeatIntervalTimer) return;
+  if (heartbeatIntervalTimer || heartbeatBootDelayTimer) return;
   lastHeartbeatLoopAt = Date.now();
 
   const sendHeartbeat = () => {
     try {
       const now = Date.now();
-      const loopDelta = lastHeartbeatLoopAt > 0 ? now - lastHeartbeatLoopAt : 1000;
+      const loopDelta = lastHeartbeatLoopAt > 0 ? now - lastHeartbeatLoopAt : HEARTBEAT_INTERVAL_MS;
       lastHeartbeatLoopAt = now;
-      const clockJumpDetected = loopDelta > 8000;
+      const clockJumpDetected = loopDelta > 18000;
 
       if (typeof document !== 'undefined' && document.hidden) {
         return;
       }
-      // 🛡️ 防止同源 HTTP 连接池排队导致 isHeartbeatInFlight 长期锁死：超过 4.5s 自动破锁重发
-      if (isHeartbeatInFlight && (now - lastHeartbeatInFlightSince < 4500)) {
+      if (now < telemetryCooldownUntil) {
+        return;
+      }
+      // 🛡️ 防止同源 HTTP 连接池排队导致 isHeartbeatInFlight 长期锁死：超过 12s 自动破锁重发
+      if (isHeartbeatInFlight && (now - lastHeartbeatInFlightSince < 12000)) {
         return;
       }
 
@@ -187,7 +235,7 @@ export const startHeartbeatWatchdog = () => {
       lastHeartbeatInFlightSince = now;
 
       const abortSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(4000)
+        ? AbortSignal.timeout(5000)
         : undefined;
 
       fetch('/api/telemetry/heartbeat', {
@@ -203,6 +251,13 @@ export const startHeartbeatWatchdog = () => {
           lastAction
         })
       })
+        .then((res) => {
+          if (res.status === 429) {
+            noteTelemetry429(res);
+          } else if (res.ok) {
+            resetTelemetry429();
+          }
+        })
         .catch(() => {})
         .finally(() => {
           isHeartbeatInFlight = false;
@@ -222,17 +277,27 @@ export const startHeartbeatWatchdog = () => {
           sendHeartbeatPauseSignal();
         } else {
           lastHeartbeatLoopAt = Date.now();
-          sendHeartbeat();
+          if (Date.now() >= telemetryCooldownUntil) {
+            sendHeartbeat();
+          }
         }
       });
     }
   }
 
-  sendHeartbeat();
-  heartbeatIntervalTimer = setInterval(sendHeartbeat, 1000);
+  // 启动错峰延迟 4s 后再发首包心跳，避开首屏加载与重启瞬时限流窗口（远低于服务端 25s 看门狗阈值）
+  heartbeatBootDelayTimer = setTimeout(() => {
+    heartbeatBootDelayTimer = null;
+    sendHeartbeat();
+    heartbeatIntervalTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+  }, HEARTBEAT_BOOT_DELAY_MS);
 };
 
 export const stopHeartbeatWatchdog = () => {
+  if (heartbeatBootDelayTimer) {
+    clearTimeout(heartbeatBootDelayTimer);
+    heartbeatBootDelayTimer = null;
+  }
   if (heartbeatIntervalTimer) {
     clearInterval(heartbeatIntervalTimer);
     heartbeatIntervalTimer = null;

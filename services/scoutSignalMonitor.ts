@@ -20,6 +20,7 @@ import {
   getBinancePositionRateLimitState,
 } from './leadTraderSearchService';
 import {
+  getSafeProxyHost,
   PrivateAccountBalance,
   privateHttpRequest,
   PrivateWsChannelState,
@@ -99,6 +100,8 @@ export interface ScoutMonitorTaskConfig {
   apiKey?: string;
   apiSecret?: string;
   passphrase?: string;
+  // 可选：按侦察兵节点指定代理 URL（用于分散公域持仓探测出口 IP，缓解 90801003）
+  proxyUrl?: string;
   // 信号过滤管线配置
   followOpen: boolean;
   followAdd: boolean;
@@ -410,22 +413,22 @@ interface PublicCacheEntry {
 }
 
 const POLL_INTERVAL_MS = 2000;
-const BINANCE_PUBLIC_POLL_INTERVAL_MS = 8000; // 币安公域持仓安全轮询间隔上限 8 秒
-const BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS = 2200; // 币安公域单/双路最小轮询间隔 2.2 秒（避免 1s 硬扫触发 90801003）
+const BINANCE_PUBLIC_POLL_INTERVAL_MS = 12000; // 币安公域持仓安全轮询间隔上限 12 秒
+const BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS = 3500; // 币安公域单/双路最小轮询间隔 3.5 秒（避免多路硬扫触发 90801003）
 const PRIVATE_WS_RECONCILE_INTERVAL_MS = 15000; // 私有 WS 在线时每 15 秒执行一次静默兜底对账
 const PRIVATE_REST_FALLBACK_INTERVAL_MS = 1500; // 私有小号 REST 快速轮询 1.5 秒
-const BINANCE_COPY_WALLET_POLL_INTERVAL_MS = 2200; // 币安跟单子钱包兜底对账节流 2.2 秒
+const BINANCE_COPY_WALLET_POLL_INTERVAL_MS = 3000; // 币安跟单子钱包兜底对账节流 3.0 秒
 const BINANCE_SLOW_PROBE_INTERVAL_MS = 12_000; // 币安 SAPI/余额低频探针周期 12 秒，与 1.5s 持仓查询彻底解耦
 const OKX_SLOW_PROBE_INTERVAL_MS = 12_000; // 欧易余额/带单员列表低频探针周期 12 秒，与快速仓位查询彻底解耦
 const PASSIVE_SUB_META_SYNC_INTERVAL_MS = 15_000; // Tier 1 公域直读时小号余额与账本后台被动对账周期 15 秒
-const BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS = [12_000, 25_000, 45_000]; // 兜底触发 90801003 独立轻退避阶梯
+const BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS = [15_000, 30_000, 60_000, 120_000]; // 兜底触发 90801003 独立指数退避阶梯
 const OKX_59263_LEAD_DIRECT_POLL_INTERVAL_MS = 1800; // 欧易 59263 降级带单员直读高频对账间隔 1.8 秒
 const WS_MICRO_DEBOUNCE_MS = 0; // 0ms 零延迟即时推送：WS 推送到达立即更新快照与事件总线
 const REST_CLOSE_DOUBLE_CONFIRM_MS = 600; // 兜底 REST 无成交提示时的 0.6 秒快速二次复核防误平仓
 const LOW_BALANCE_WARNING_USDT = 20; // 小号可用缓冲金低于 20 USDT 触发温和预警
-const BINANCE_SLOT_STAGGER_STEP_MS = 1200; // 多槽位启动错峰步长 1.2 秒
-const PUBLIC_CACHE_TTL_MS = 1000;
-const BINANCE_PUBLIC_CACHE_TTL_MS = 1200; // 币安公域共享缓存 1.2 秒，多槽位复用同时消除双层陈旧等待
+const BINANCE_SLOT_STAGGER_STEP_MS = 2200; // 多槽位启动错峰步长 2.2 秒
+const PUBLIC_CACHE_TTL_MS = 1500;
+const BINANCE_PUBLIC_CACHE_TTL_MS = 3000; // 币安公域共享缓存 3.0 秒，多槽位复用显著压低请求频率
 const MAX_PUBLIC_CACHE_ENTRIES = 100;
 const MAX_FILTER_LOGS_PER_TASK = 30;
 const UPSTREAM_TIMEOUT_MS = 8000;
@@ -1103,7 +1106,7 @@ class ScoutSignalMonitor {
         ).length;
         return Math.max(
           BINANCE_PUBLIC_MIN_POLL_INTERVAL_MS,
-          Math.min(BINANCE_PUBLIC_POLL_INTERVAL_MS, Math.max(1, activeBinancePublic) * 2200)
+          Math.min(BINANCE_PUBLIC_POLL_INTERVAL_MS, Math.max(1, activeBinancePublic) * 3000)
         );
       }
       return POLL_INTERVAL_MS;
@@ -1663,6 +1666,7 @@ class ScoutSignalMonitor {
         ) {
           const freshDetail = await fetchBinanceLeadPortfolioDetailDirect(routing.cleanLeadId, {
             timeoutMs: 6000,
+            proxyUrl: task.config.proxyUrl,
           }).catch(() => null);
           if (freshDetail?.success) {
             task.lastBinanceDetailCheckAt = Date.now();
@@ -1686,7 +1690,14 @@ class ScoutSignalMonitor {
                     controller.signal,
                     bypassCache
                   );
-                } catch {}
+                } catch (altErr: any) {
+                  if (
+                    altErr instanceof BinanceRateLimitPollError ||
+                    /90801003|429|频率限制/i.test(String(altErr?.message || ''))
+                  ) {
+                    throw altErr;
+                  }
+                }
               }
             }
           }
@@ -1801,11 +1812,12 @@ class ScoutSignalMonitor {
       if (isRateLimited) {
         const posCd = getBinancePositionRateLimitState();
         const fallbackStep =
-          task.consecutiveFailures === 1
-            ? 12_000
-            : task.consecutiveFailures === 2
-              ? 25_000
-              : 45_000;
+          BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS[
+            Math.min(
+              Math.max(0, task.consecutiveFailures - 1),
+              BINANCE_LEAD_FALLBACK_COOLDOWN_STEPS_MS.length - 1
+            )
+          ];
         const rawCd =
           err instanceof BinanceRateLimitPollError ? err.cooldownRemainingMs : 0;
         rateLimitDelayMs = Math.max(posCd.remainingMs, rawCd, fallbackStep);
@@ -1885,7 +1897,8 @@ class ScoutSignalMonitor {
       throw new Error('缺少有效的带单员 ID');
     }
 
-    const cacheKey = `${config.exchange}:${cleanId}`;
+    const safeProxyTag = config.proxyUrl ? `:${getSafeProxyHost(config.proxyUrl) || 'custom-proxy'}` : '';
+    const cacheKey = `${config.exchange}:${cleanId}${safeProxyTag}`;
     if (!bypassCache) {
       const cached = this.publicLeadCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
@@ -1895,7 +1908,7 @@ class ScoutSignalMonitor {
       this.publicLeadCache.delete(cacheKey);
     }
 
-    if (config.exchange === 'BINANCE') {
+    if (config.exchange === 'BINANCE' && !config.proxyUrl) {
       const cd = getBinancePositionRateLimitState();
       if (cd.active) {
         throw new BinanceRateLimitPollError(BINANCE_RATE_LIMIT_FRIENDLY_MSG, cd.remainingMs);
@@ -1906,8 +1919,8 @@ class ScoutSignalMonitor {
     if (!inflight) {
       inflight = (async () => {
         if (config.exchange === 'BINANCE') {
-          // 币安公域直连直接走 leadTraderSearchService 全局 3.0s 串行节流队列，避免与搜索雷达/验证连接并发撞车
-          return this.queryBinancePublicLeadPositions(cleanId);
+          // 币安公域直连走 leadTraderSearchService 全局 POSITIONS 串行节流车道 + 可选节点代理
+          return this.queryBinancePublicLeadPositions(cleanId, config.proxyUrl);
         }
         await this.acquireThrottle(config.exchange);
         return this.queryOkxPublicLeadPositions(cleanId);
@@ -1933,19 +1946,21 @@ class ScoutSignalMonitor {
   }
 
   private async queryBinancePublicLeadPositions(
-    portfolioId: string
+    portfolioId: string,
+    proxyUrl?: string
   ): Promise<{ positions: ScoutRawPosition[]; warning?: string }> {
     const direct = await fetchBinancePublicLeadPositionsDirect(portfolioId, {
       throttle: true,
       mergeBySide: false,
       timeoutMs: 8000,
+      proxyUrl,
     });
 
     if (!direct.success) {
       if (direct.rateLimited || direct.code === '90801003' || direct.status === 429) {
         throw new BinanceRateLimitPollError(
           direct.error || BINANCE_RATE_LIMIT_FRIENDLY_MSG,
-          direct.cooldownRemainingMs || getBinancePositionRateLimitState().remainingMs || 12_000
+          direct.cooldownRemainingMs || getBinancePositionRateLimitState().remainingMs || 15_000
         );
       }
       throw new Error(
@@ -2582,6 +2597,7 @@ class ScoutSignalMonitor {
         if (needDetailProbe) {
           const freshDetail = await fetchBinanceLeadPortfolioDetailDirect(boundLeadId, {
             timeoutMs: 6000,
+            proxyUrl: config.proxyUrl,
           }).catch(() => null);
           if (freshDetail?.success) {
             detailInfo = {
@@ -2604,7 +2620,20 @@ class ScoutSignalMonitor {
                 signal,
                 shouldBypassLeadCache
               );
-            } catch {}
+            } catch (altErr: any) {
+              const altMsg = String(altErr?.message || '');
+              if (
+                altErr instanceof BinanceRateLimitPollError ||
+                /90801003|429|频率限制/i.test(altMsg)
+              ) {
+                fallbackSucceeded = false;
+                fallbackErr = altMsg || BINANCE_RATE_LIMIT_FRIENDLY_MSG;
+                isRateLimitErr = true;
+                if (altErr instanceof BinanceRateLimitPollError) {
+                  errCooldownMs = altErr.cooldownRemainingMs;
+                }
+              }
+            }
           }
         }
 

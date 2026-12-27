@@ -160,6 +160,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
                 handleChange('stopLoss', 'hedgeProfitClear', false);
                 handleChange('stopLoss', 'callbackProfitClear', false);
                 handleChange('stopLoss', 'amputationEnabled', false);
+                handleChange('stopLoss', 'fuseEnabled', false);
             } else if (feature === 'amputationEnabled') {
                 handleChange('stopLoss', 'hedgeProfitClear', false);
                 handleChange('stopLoss', 'callbackProfitClear', false);
@@ -466,7 +467,13 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
             {expandedModule === 3 && (
                 <RescueTacticsModule 
                     settings={settings.stopLoss} 
-                    onChange={(k, v) => handleChange('stopLoss', k, v)} 
+                    onChange={(k, v) => {
+                        if (k === 'fuseEnabled' && v && settings.stopLoss.staircaseAntiLiqEnabled) {
+                            handleChange('stopLoss', 'fuseEnabled', false);
+                            return;
+                        }
+                        handleChange('stopLoss', k, v);
+                    }} 
                     toggleFeature={toggleModule3Feature}
                     onShowStrategyInfo={() => setShowStrategy43Info(true)}
                     slotTotalAmountU={staircaseSlotSummary.slotTotalAmountU}

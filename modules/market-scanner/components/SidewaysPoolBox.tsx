@@ -23,6 +23,7 @@ export const SidewaysPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
     const [isCollapsed, setIsCollapsed] = usePersistedState<boolean>('SCANNER_SIDEWAYS_POOL_COLLAPSED', false);
     const [searchTerm, setSearchTerm] = useState('');
     const [copied, setCopied] = useState(false);
+    const [showAllPool, setShowAllPool] = useState(false);
     const [pool, setPool] = usePersistedState<SidewaysPoolItem[]>('SCANNER_SIDEWAYS_FILTERED_POOL', []);
     const isMountedRef = useRef(true);
 
@@ -141,7 +142,7 @@ export const SidewaysPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
                         </div>
                     ) : (
                         <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto custom-scrollbar p-1 bg-slate-950/60 rounded border border-slate-900">
-                            {filteredList.map((item) => {
+                            {(showAllPool ? filteredList : filteredList.slice(0, 40)).map((item) => {
                                 const cleanSym = item.symbol.replace('USDT', '');
                                 return (
                                     <div
@@ -156,6 +157,15 @@ export const SidewaysPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
                                     </div>
                                 );
                             })}
+                            {filteredList.length > 40 && (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAllPool(p => !p)}
+                                    className="px-1.5 py-0.5 rounded border border-cyan-700/50 bg-cyan-950/40 text-[9px] text-cyan-300 hover:bg-cyan-900/50 cursor-pointer"
+                                >
+                                    {showAllPool ? '收起至40项' : `展开全部(${filteredList.length})`}
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>

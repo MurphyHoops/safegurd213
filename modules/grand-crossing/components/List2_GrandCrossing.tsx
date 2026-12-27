@@ -314,6 +314,8 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
 
     // 🛡️ [方案 1: DOM 节点防爆与按需物理渲染上限 - 默认初始显示前 30 个信号卡片]
     const [visibleCount, setVisibleCount] = useState(30);
+    const [visiblePreWaitCount, setVisiblePreWaitCount] = useState(30);
+    const [visibleStandbyCount, setVisibleStandbyCount] = useState(30);
 
     // Separate Lists and filter groupedResults by direction for strict separation with 100% deduplication
     const { longs, shorts } = useMemo(() => {
@@ -879,7 +881,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                     <span>※</span>
                                     <span>穿越候选观察中（K线穿4线 / EMA10×EMA30 / 单K穿4线 待9宫格与顺势确认达标 · 10穿30待EMA40确认），达标后立即标为信号K线推入列表3/4</span>
                                 </div>
-                                {preWaitList.map((item, idx) => {
+                                {preWaitList.slice(0, visiblePreWaitCount).map((item, idx) => {
                                     if (!item) return null;
                                     const primaryWait = item.groupedResults?.[0];
                                     const is10x30Cross = primaryWait?.crossType === 'ema10_20' || (primaryWait?.crossType === 'ema10_30' && !!primaryWait?.isMaCrossed);
@@ -927,6 +929,27 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                         </div>
                                     );
                                 })}
+                                {preWaitList.length > visiblePreWaitCount && (
+                                    <div className="py-1.5 px-2 bg-cyan-950/30 border border-cyan-500/30 rounded flex items-center justify-between text-[9px] text-cyan-300">
+                                        <span>已显示前 {visiblePreWaitCount} / {preWaitList.length} 项</span>
+                                        <div className="flex items-center gap-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisiblePreWaitCount(p => Math.min(p + 30, preWaitList.length))}
+                                                className="px-1.5 py-0.5 bg-cyan-900/50 hover:bg-cyan-800/60 rounded border border-cyan-500/40 cursor-pointer"
+                                            >
+                                                +30
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisiblePreWaitCount(preWaitList.length)}
+                                                className="px-1.5 py-0.5 bg-cyan-600/30 hover:bg-cyan-600/60 rounded border border-cyan-400/40 cursor-pointer"
+                                            >
+                                                全部
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>
@@ -999,7 +1022,7 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                 <div className="text-[8.5px] text-amber-400/70 px-1 mb-1 font-mono">
                                     ※ 已开仓币种避让暂停下发列表3/4，遵从列表2同款寿命根数与反向死叉清理规则
                                 </div>
-                                {holdingStandbyList.map((item, idx) => (
+                                {holdingStandbyList.slice(0, visibleStandbyCount).map((item, idx) => (
                                     item ? (
                                         <div key={`standby-${item.symbol}-${idx}`} className="relative rounded-lg border border-amber-500/40 bg-amber-950/20 p-1 shadow-sm">
                                             <div className="flex items-center justify-between text-[8.5px] font-bold text-amber-300 bg-amber-900/40 px-2 py-0.5 rounded mb-1 border border-amber-500/30">
@@ -1020,6 +1043,27 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
                                         </div>
                                     ) : null
                                 ))}
+                                {holdingStandbyList.length > visibleStandbyCount && (
+                                    <div className="py-1.5 px-2 bg-amber-950/30 border border-amber-500/30 rounded flex items-center justify-between text-[9px] text-amber-300">
+                                        <span>已显示前 {visibleStandbyCount} / {holdingStandbyList.length} 项</span>
+                                        <div className="flex items-center gap-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisibleStandbyCount(p => Math.min(p + 30, holdingStandbyList.length))}
+                                                className="px-1.5 py-0.5 bg-amber-900/50 hover:bg-amber-800/60 rounded border border-amber-500/40 cursor-pointer"
+                                            >
+                                                +30
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisibleStandbyCount(holdingStandbyList.length)}
+                                                className="px-1.5 py-0.5 bg-amber-600/30 hover:bg-amber-600/60 rounded border border-amber-400/40 cursor-pointer"
+                                            >
+                                                全部
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>

@@ -32,6 +32,8 @@ export interface StaircaseConfig {
   hedgeOpenRatio?: number;
   /** 每次补入原仓位 B 占基准金额比例（默认 0.25 即 1/4，节点 6 为 2 倍，可由 4 档波动参数动态覆写） */
   legBAddRatio?: number;
+  /** 原仓位 B 各轮补仓占基准金额比例数组（3轮分别对应节点 2/4/6，若未提供则回退 legBAddRatio） */
+  legBAddRatios?: number[];
   /** 当前命中的 4 档波动标识（仅用于留痕与展示） */
   activeTierId?: VolatilityTierId;
   /** 当前命中的 4 档波动名称（仅用于留痕与展示） */
@@ -414,10 +416,24 @@ export function stepStaircaseCycle(
     config.legBAddRatio !== undefined && Number.isFinite(config.legBAddRatio) && config.legBAddRatio > 0 && config.legBAddRatio <= 1
       ? config.legBAddRatio
       : 0.25;
+  const pickRoundRatio = (idx: number, fallback: number) => {
+    const arr = config.legBAddRatios;
+    if (Array.isArray(arr) && Number.isFinite(arr[idx]) && arr[idx] > 0 && arr[idx] <= 1) {
+      return arr[idx];
+    }
+    return fallback;
+  };
   const cutUnitU = round2(config.baseAmountU * safeCutRatio);
   const hedgeUnitU = round2(config.baseAmountU * safeHedgeRatio);
-  const legBUnitU = round2(config.baseAmountU * safeLegBRatio);
-  const legBNode6U = round2(legBUnitU * 2);
+  const legBUnitU = round2(config.baseAmountU * pickRoundRatio(0, safeLegBRatio));
+  const legBNode4U = round2(config.baseAmountU * pickRoundRatio(1, safeLegBRatio));
+  const legBNode6U =
+    Array.isArray(config.legBAddRatios) &&
+    Number.isFinite(config.legBAddRatios[2]) &&
+    config.legBAddRatios[2] > 0 &&
+    config.legBAddRatios[2] <= 1
+      ? round2(config.baseAmountU * config.legBAddRatios[2])
+      : round2(legBUnitU * 2);
 
   syncLivePnlAndExtremes(next, currentPrice, config);
 
@@ -723,7 +739,7 @@ export function stepStaircaseCycle(
             next.legB.amountU,
             next.legB.qty,
             next.legB.avgEntryPrice,
-            legBUnitU,
+            legBNode4U,
             currentPrice
           );
           next.legB.amountU = addedB.amountU;
@@ -735,10 +751,10 @@ export function stepStaircaseCycle(
             nextState: next,
             totalLegALossU,
             orders: {
-              addLegBU: legBUnitU,
+              addLegBU: legBNode4U,
               addLegBQty: addedB.addedQty,
             },
-            reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}触发节点4：补入${legBUnitU}U并入原B（保持与原A独立，加权均价${addedB.avgEntryPrice.toFixed(4)}）`,
+            reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}触发节点4：补入${legBNode4U}U并入原B（保持与原A独立，加权均价${addedB.avgEntryPrice.toFixed(4)}）`,
           };
         }
 

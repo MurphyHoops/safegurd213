@@ -1611,7 +1611,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
               // 有跟单持仓或跟单探测数据时默认展开；无数据时保持简洁折叠；用户手动切换后在当前会话内保留其选择
               const hasScoutFollowData = Boolean(
                 aggregatedTrackedCount > 0 ||
-                  (syncedSnapshot && syncedSnapshot.positions.length > 0) ||
+                  (Array.isArray(syncedSnapshot?.positions) && syncedSnapshot.positions.length > 0) ||
                   (Array.isArray(scout.detectedPositions) && scout.detectedPositions.length > 0) ||
                   copyWalletBal !== null ||
                   (isHiddenApi &&

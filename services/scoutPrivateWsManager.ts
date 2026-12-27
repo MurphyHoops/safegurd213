@@ -274,8 +274,38 @@ let cachedExpectedEgressInfo: OkxExpectedEgressInfo = {
 let egressProbeInFlight: Promise<OkxExpectedEgressInfo> | null = null;
 const EGRESS_CACHE_TTL_MS = 60_000;
 
-export function getConfiguredProxyUrl(): string {
-  return String(
+let proxyPoolIndex = 0;
+
+function normalizeHttpProxyUrl(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return trimmed;
+  } catch {
+    return '';
+  }
+}
+
+export function getSafeProxyHost(proxyUrl?: string | null): string | null {
+  const raw = normalizeHttpProxyUrl(String(proxyUrl || ''));
+  if (!raw) return null;
+  try {
+    return new URL(raw).host || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getConfiguredProxyPool(): string[] {
+  const multiRaw = String(
+    process.env.SCOUT_PROXY_URLS ||
+      process.env.BINANCE_BAPI_PROXY_URLS ||
+      process.env.PROXY_URLS ||
+      ''
+  ).trim();
+  const singleRaw = String(
     process.env.HTTPS_PROXY ||
       process.env.https_proxy ||
       process.env.HTTP_PROXY ||
@@ -284,28 +314,91 @@ export function getConfiguredProxyUrl(): string {
       process.env.all_proxy ||
       ''
   ).trim();
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string) => {
+    const norm = normalizeHttpProxyUrl(candidate);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      unique.push(norm);
+    }
+  };
+  if (multiRaw) {
+    for (const part of multiRaw.split(/[\s,;]+/)) {
+      add(part);
+    }
+  }
+  add(singleRaw);
+  return unique;
+}
+
+export function getConfiguredProxyUrl(): string {
+  const pool = getConfiguredProxyPool();
+  if (pool.length === 0) return '';
+  return pool[proxyPoolIndex % pool.length] || pool[0] || '';
+}
+
+export function rotateConfiguredProxyNode(): {
+  rotated: boolean;
+  activeHost: string | null;
+  poolSize: number;
+  activeIndex: number;
+} {
+  const pool = getConfiguredProxyPool();
+  if (pool.length <= 1) {
+    return {
+      rotated: false,
+      activeHost: getSafeProxyHost(pool[0]),
+      poolSize: pool.length,
+      activeIndex: 0,
+    };
+  }
+  proxyPoolIndex = (proxyPoolIndex + 1) % pool.length;
+  return {
+    rotated: true,
+    activeHost: getSafeProxyHost(pool[proxyPoolIndex]),
+    poolSize: pool.length,
+    activeIndex: proxyPoolIndex,
+  };
+}
+
+export function getProxyPoolSummary(): {
+  poolSize: number;
+  activeIndex: number;
+  activeHost: string | null;
+  hosts: string[];
+} {
+  const pool = getConfiguredProxyPool();
+  const activeIndex = pool.length > 0 ? proxyPoolIndex % pool.length : 0;
+  return {
+    poolSize: pool.length,
+    activeIndex,
+    activeHost: pool.length > 0 ? getSafeProxyHost(pool[activeIndex]) : null,
+    hosts: pool.map((u) => getSafeProxyHost(u) || 'proxy'),
+  };
 }
 
 export function getSafeProxyMeta(): { proxyConfigured: boolean; proxyHost: string | null } {
   const raw = getConfiguredProxyUrl();
   if (!raw) return { proxyConfigured: false, proxyHost: null };
-  try {
-    const parsed = new URL(raw);
-    return { proxyConfigured: true, proxyHost: parsed.host || null };
-  } catch {
-    return { proxyConfigured: true, proxyHost: null };
+  return { proxyConfigured: true, proxyHost: getSafeProxyHost(raw) };
+}
+
+export function getProxyAgentForUrl(proxyUrl?: string | null): HttpsProxyAgent<string> | undefined {
+  const cleanUrl = normalizeHttpProxyUrl(String(proxyUrl || ''));
+  if (!cleanUrl) return undefined;
+  let agent = proxyAgentCache.get(cleanUrl);
+  if (!agent) {
+    agent = new Ipv4PinnedHttpsProxyAgent(cleanUrl);
+    proxyAgentCache.set(cleanUrl, agent);
   }
+  return agent;
 }
 
 export function getSharedProxyAgent(): HttpsProxyAgent<string> | undefined {
   const proxyUrl = getConfiguredProxyUrl();
   if (!proxyUrl) return undefined;
-  let agent = proxyAgentCache.get(proxyUrl);
-  if (!agent) {
-    agent = new Ipv4PinnedHttpsProxyAgent(proxyUrl);
-    proxyAgentCache.set(proxyUrl, agent);
-  }
-  return agent;
+  return getProxyAgentForUrl(proxyUrl);
 }
 
 /**
@@ -324,7 +417,11 @@ export function getOkxDirectIpv4HttpsAgent(): https.Agent {
   return okxDirectIpv4Agent;
 }
 
-export function getOkxTransportAgent(): HttpsProxyAgent<string> | https.Agent {
+export function getOkxTransportAgent(proxyUrl?: string | null): HttpsProxyAgent<string> | https.Agent {
+  if (proxyUrl) {
+    const explicitAgent = getProxyAgentForUrl(proxyUrl);
+    if (explicitAgent) return explicitAgent;
+  }
   return getSharedProxyAgent() || getOkxDirectIpv4HttpsAgent();
 }
 

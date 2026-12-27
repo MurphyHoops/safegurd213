@@ -144,6 +144,8 @@ export interface HedgeCycleState {
   fourTierAvgAmplitude?: number;
   /** 当前命中的 4 档波动阈值快照 */
   resolvedVolatilityTier?: ResolvedTierThresholds;
+  /** 正在守护的原始主仓 entryId（用于识别平仓后再开/复开新仓位并自动清理旧周期状态） */
+  trackedLegAEntryId?: string;
   lastReconciledAt: number;
   lastError?: string;
   updatedAt: number;

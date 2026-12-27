@@ -2975,6 +2975,52 @@ async function startServer() {
                 console.log(`[Binance Order] Calculated qty for ${formattedSymbol}: ${finalQty} (${amountUsdt} USDT @ ${currentPrice})`);
             }
 
+            if ((!finalQty || isNaN(finalQty) || finalQty <= 0) && action === "CLOSE") {
+                try {
+                    const posTimestamp = getSyncedTimestamp();
+                    const posQueryString = `symbol=${formattedSymbol}&timestamp=${posTimestamp}&recvWindow=60000`;
+                    const posSignature = crypto
+                        .createHmac("sha256", apiSecret)
+                        .update(posQueryString)
+                        .digest("hex");
+                    const posRes = await fetchWithFallback(`https://fapi.binance.com/fapi/v2/positionRisk?${posQueryString}&signature=${posSignature}`, {
+                        headers: { "X-MBX-APIKEY": apiKey }
+                    }, 5000);
+                    if (posRes.ok) {
+                        const posData = await posRes.json();
+                        if (Array.isArray(posData)) {
+                            const exactMatch = posData.find((p: any) => {
+                                const raw = parseFloat(p.positionAmt || "0");
+                                if (Math.abs(raw) <= 0) return false;
+                                if (side === "LONG") return p.positionSide === "LONG" || (p.positionSide === "BOTH" && raw > 0);
+                                if (side === "SHORT") return p.positionSide === "SHORT" || (p.positionSide === "BOTH" && raw < 0);
+                                return false;
+                            });
+                            const remAmt = exactMatch ? Math.abs(parseFloat(exactMatch.positionAmt || "0")) : 0;
+                            if (remAmt > 0) {
+                                finalQty = remAmt;
+                                console.log(`[Binance Order] Resolved CLOSE quantity from live Binance position for ${formattedSymbol} (${side}): ${finalQty}`);
+                            } else {
+                                console.log(`[Binance Order] Live Binance position for ${formattedSymbol} (${side}) is already 0 during CLOSE fallback. Treating as ALREADY_CLOSED.`);
+                                return res.json({
+                                    success: true,
+                                    orderId: "ALREADY_CLOSED",
+                                    symbol: formattedSymbol,
+                                    side: side === "LONG" ? "SELL" : "BUY",
+                                    positionSide: side === "LONG" ? "LONG" : "SHORT",
+                                    qty: 0,
+                                    price: currentPrice,
+                                    leverage: appliedLeverage,
+                                    message: `仓位在币安已处于已结清/已平仓状态`
+                                });
+                            }
+                        }
+                    }
+                } catch (closeLookupErr: any) {
+                    console.warn(`[Binance Order] CLOSE fallback position lookup failed for ${formattedSymbol}:`, closeLookupErr?.message || closeLookupErr);
+                }
+            }
+
             if (!finalQty || isNaN(finalQty) || finalQty <= 0) {
                 return res.status(400).json({ success: false, error: "无法确定合法的交易数量 (quantity 必须大于0)" });
             }
@@ -3146,8 +3192,8 @@ async function startServer() {
             }
 
             // 3.6 Handle OPEN action duplicate prevention (Physical Interceptor on Binance with rapid 1.5s non-blocking check)
-            // 🔒 [第三层：服务端网关级防连续重复补仓硬锁]
-            if (action === "OPEN" && req.body.isRefill === true) {
+            // 🔒 [第三层：服务端网关级防连续重复补仓硬锁] (阶梯防爆7节点跳节点连续开/补原B允许合法穿透)
+            if (action === "OPEN" && req.body.isRefill === true && req.body.isStaircaseOrder !== true) {
                 const refillKey = `${apiKey.slice(-6)}_${formattedSymbol}_${side}`;
                 const lastRefillReq = serverRefillFloodGuard.get(refillKey) || 0;
                 const now = Date.now();
@@ -4163,16 +4209,30 @@ async function startServer() {
         }
 
         try {
-            const [posResult, detailResult] = await Promise.all([
-                fetchBinancePublicLeadPositionsDirect(cleanId, {
-                    throttle: false,
-                    mergeBySide: true,
-                    timeoutMs: 8000,
-                }),
-                fetchBinanceLeadPortfolioDetailDirect(cleanId, {
+            const rawProxyUrl = typeof req.body?.proxyUrl === "string" ? req.body.proxyUrl.trim() : "";
+            let validatedProxyUrl: string | undefined;
+            if (rawProxyUrl) {
+                try {
+                    const parsed = new URL(rawProxyUrl);
+                    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                        validatedProxyUrl = rawProxyUrl;
+                    }
+                } catch {}
+            }
+
+            // 串行先查持仓、仅在未限流时再查详情（避免单次探测并发撞击 bapi 触发 90801003）
+            const posResult = await fetchBinancePublicLeadPositionsDirect(cleanId, {
+                throttle: true,
+                mergeBySide: true,
+                timeoutMs: 8000,
+                ...(validatedProxyUrl ? { proxyUrl: validatedProxyUrl } : {}),
+            });
+            const detailResult = posResult.rateLimited
+                ? { success: false as const, status: 429, traderId: cleanId, rateLimited: true }
+                : await fetchBinanceLeadPortfolioDetailDirect(cleanId, {
                     timeoutMs: 6000,
-                }),
-            ]);
+                    ...(validatedProxyUrl ? { proxyUrl: validatedProxyUrl } : {}),
+                });
 
             const nickname = detailResult.success ? detailResult.nickname : undefined;
             const positionShow = detailResult.success ? detailResult.positionShow : undefined;
@@ -4185,6 +4245,10 @@ async function startServer() {
                 return res.status(200).json({
                     success: false,
                     code: String(posResult.code || posResult.status || "ERR"),
+                    rateLimited: Boolean(posResult.rateLimited),
+                    cooldownRemainingMs: posResult.cooldownRemainingMs,
+                    proxyNode: posResult.proxyNode,
+                    rotatedToHost: posResult.rotatedToHost ?? null,
                     error: `${posResult.error || `HTTP ${posResult.status || "ERR"}（阶段：拉取公开持仓）：币安公域带单查询失败`}${hiddenHint}`,
                 });
             }

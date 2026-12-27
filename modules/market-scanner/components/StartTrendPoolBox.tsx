@@ -24,6 +24,7 @@ export const StartTrendPoolBox: React.FC<Props> = ({ scanConfig }) => {
     const [isCollapsed, setIsCollapsed] = usePersistedState<boolean>('SCANNER_START_TREND_POOL_COLLAPSED', false);
     const [searchTerm, setSearchTerm] = useState('');
     const [copied, setCopied] = useState(false);
+    const [showAllPool, setShowAllPool] = useState(false);
     const [isScanning, setIsScanning] = useState(false);
     const [progress, setProgress] = useState({ current: 0, total: 0, passed: 0, currentSymbol: '' });
     const [isAutoScan, setIsAutoScan] = usePersistedState<boolean>('SCANNER_START_TREND_AUTO_SCAN', true);
@@ -838,29 +839,40 @@ export const StartTrendPoolBox: React.FC<Props> = ({ scanConfig }) => {
                                     : '未找到匹配搜索条件的币种'}
                             </div>
                         ) : (
-                            displayList.map((item, idx) => (
-                                <div 
-                                    key={`${item.symbol || 'item'}-${item.direction || 'dir'}-${idx}`}
-                                    className={`px-1.5 py-0.5 rounded border transition-all flex items-center gap-1 group cursor-default ${
-                                        item.direction === 'LONG' 
-                                            ? 'bg-emerald-950/40 border-emerald-800/60 hover:border-emerald-500 text-emerald-300' 
-                                            : 'bg-rose-950/40 border-rose-800/60 hover:border-rose-500 text-rose-300'
-                                    }`}
-                                    title={`${item.symbol}: 启动方向 ${item.direction === 'LONG' ? '做多' : '做空'} | 涨跌幅 ${item.changePct}% | 回撤 ${item.pullbackPct}% (命中组合${item.matchedGroup})`}
-                                >
-                                    {item.direction === 'LONG' ? (
-                                        <ArrowUpRight size={11} className="text-emerald-400 shrink-0" />
-                                    ) : (
-                                        <ArrowDownRight size={11} className="text-rose-400 shrink-0" />
-                                    )}
-                                    <span className="font-mono font-bold text-[9px]">
-                                        {item.symbol}
-                                    </span>
-                                    <span className="font-mono text-[8px] opacity-80">
-                                        {item.changePct > 0 ? `+${item.changePct}%` : `${item.changePct}%`}
-                                    </span>
-                                </div>
-                            ))
+                            <>
+                                {(showAllPool ? displayList : displayList.slice(0, 40)).map((item, idx) => (
+                                    <div 
+                                        key={`${item.symbol || 'item'}-${item.direction || 'dir'}-${idx}`}
+                                        className={`px-1.5 py-0.5 rounded border transition-all flex items-center gap-1 group cursor-default ${
+                                            item.direction === 'LONG' 
+                                                ? 'bg-emerald-950/40 border-emerald-800/60 hover:border-emerald-500 text-emerald-300' 
+                                                : 'bg-rose-950/40 border-rose-800/60 hover:border-rose-500 text-rose-300'
+                                        }`}
+                                        title={`${item.symbol}: 启动方向 ${item.direction === 'LONG' ? '做多' : '做空'} | 涨跌幅 ${item.changePct}% | 回撤 ${item.pullbackPct}% (命中组合${item.matchedGroup})`}
+                                    >
+                                        {item.direction === 'LONG' ? (
+                                            <ArrowUpRight size={11} className="text-emerald-400 shrink-0" />
+                                        ) : (
+                                            <ArrowDownRight size={11} className="text-rose-400 shrink-0" />
+                                        )}
+                                        <span className="font-mono font-bold text-[9px]">
+                                            {item.symbol}
+                                        </span>
+                                        <span className="font-mono text-[8px] opacity-80">
+                                            {item.changePct > 0 ? `+${item.changePct}%` : `${item.changePct}%`}
+                                        </span>
+                                    </div>
+                                ))}
+                                {displayList.length > 40 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowAllPool(p => !p)}
+                                        className="px-1.5 py-0.5 rounded border border-amber-700/50 bg-amber-950/40 text-[9px] text-amber-300 hover:bg-amber-900/50 cursor-pointer"
+                                    >
+                                        {showAllPool ? '收起至40项' : `展开全部(${displayList.length})`}
+                                    </button>
+                                )}
+                            </>
                         )}
                     </div>
                 </div>

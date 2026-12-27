@@ -67,7 +67,8 @@ export const DcaInlineCard: React.FC<InlineProps> = ({
         }
     };
 
-    const mainPositions = activePositions.filter(p => !p.isHedge && !p.isHedged);
+    const safeActivePositions = Array.isArray(activePositions) ? activePositions.filter(Boolean) : [];
+    const mainPositions = safeActivePositions.filter(p => !p.isHedge && !p.isHedged);
 
     return (
         <div className="w-full max-w-[760px] mx-auto bg-[#0d1017] border border-amber-500/50 rounded-xl shadow-2xl overflow-hidden flex flex-col font-sans select-none my-1 transition-all">
@@ -622,7 +623,7 @@ export const DcaInlineCard: React.FC<InlineProps> = ({
                                     const dcaCount = pos.dcaCount || 0;
                                     const maxCount = cfg.maxCount ?? 2;
                                     const unpnlPct = pos.unrealizedPnLPercentage || 0;
-                                    const records = pos.dcaRecords || [];
+                                    const records = Array.isArray(pos?.dcaRecords) ? pos.dcaRecords : [];
                                     const isExpanded = !!expandedHistory[pos.entryId];
 
                                     return (

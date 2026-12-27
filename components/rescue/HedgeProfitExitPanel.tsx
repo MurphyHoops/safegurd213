@@ -3,16 +3,26 @@ import { Layers, Compass, Info, AlertTriangle, Activity, RotateCcw } from 'lucid
 import { StopLossSettings } from '../../types';
 import {
   DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
+  buildTierRangeLabel,
   calcFourStepAmountFromTotal,
   clearStaircaseBrowserCache,
+  formatPctClean,
   normalizeFourTierVolatilityConfig,
+  normalizeLegBAddRatios,
   type AmplitudeSourceStatus,
   type DirectionState,
+  type FixedManualStepConfig,
   type HedgeCycleState,
+  type VolatilityMode,
   type VolatilityTierConfig,
   type VolatilityTierId,
 } from '../../services/staircaseHedge/strategyEngine';
 import { STAIRCASE_SIM_STATE_STORAGE_KEY } from '../../services/staircaseHedge/simBridge';
+import {
+  clearApiRateLimit,
+  isApiRateLimited,
+  markApiRateLimited,
+} from '../../src/utils/apiFetch';
 
 export type HedgeExitSubOption =
   | 'HEDGE_PROFIT_CLEAR'
@@ -178,6 +188,9 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
         // 忽略损坏缓存
       }
 
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (isApiRateLimited('staircase-status')) return;
+
       if (currentController) {
         currentController.abort();
       }
@@ -187,7 +200,12 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
           cache: 'no-store',
           signal: currentController.signal,
         });
+        if (resp.status === 429) {
+          markApiRateLimited('staircase-status', resp, 15000, 60000);
+          return;
+        }
         if (!resp.ok || cancelled) return;
+        clearApiRateLimit('staircase-status');
         const data = (await resp.json()) as {
           success?: boolean;
           config?: { enabled?: boolean; lastError?: string | null };
@@ -206,13 +224,16 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
       }
     };
 
-    void refresh();
+    const bootTimer = setTimeout(() => {
+      if (!cancelled) void refresh();
+    }, 2000);
     const timer = setInterval(() => {
       void refresh();
-    }, 4000);
+    }, 8000);
 
     return () => {
       cancelled = true;
+      clearTimeout(bootTimer);
       clearInterval(timer);
       if (currentController) currentController.abort();
     };
@@ -283,10 +304,40 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   };
 
   const fourTierCfg = normalizeFourTierVolatilityConfig(settings.staircaseFourTierConfig);
-  const [showFourTierEditor, setShowFourTierEditor] = useState(false);
+  const globalLegBMultiplier = Number(
+    (fourTierCfg.tiers[0]?.legBLossMultiplier ?? 1.8).toFixed(2)
+  );
 
   const updateFourTierCfg = (next: typeof fourTierCfg) => {
     onChange('staircaseFourTierConfig', next);
+  };
+
+  const updateVolatilityMode = (mode: VolatilityMode) => {
+    // 切换模式时完整保留 tiers 与 manualFixed 两套参数，不丢失状态
+    updateFourTierCfg({
+      ...fourTierCfg,
+      mode,
+      enabled: mode === 'AUTO_TIER',
+    });
+  };
+
+  const updateLookbackBars = (bars: number) => {
+    const safeBars = Math.min(200, Math.max(1, Math.floor(bars)));
+    updateFourTierCfg({
+      ...fourTierCfg,
+      lookbackBars1H: safeBars,
+    });
+  };
+
+  const updateGlobalLegBMultiplier = (mult: number) => {
+    const safeMult = Number(Math.max(0.1, mult).toFixed(2));
+    updateFourTierCfg({
+      ...fourTierCfg,
+      tiers: fourTierCfg.tiers.map((t) => ({
+        ...t,
+        legBLossMultiplier: safeMult,
+      })),
+    });
   };
 
   const updateTierField = (
@@ -295,7 +346,45 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   ) => {
     updateFourTierCfg({
       ...fourTierCfg,
-      tiers: fourTierCfg.tiers.map((t) => (t.id === tierId ? { ...t, ...patch } : t)),
+      tiers: fourTierCfg.tiers.map((t, idx) => {
+        if (t.id !== tierId) return t;
+        const merged = { ...t, ...patch };
+        if (
+          patch.minAvgAmplitude !== undefined ||
+          patch.maxAvgAmplitude !== undefined ||
+          patch.inclusiveMin !== undefined
+        ) {
+          merged.label = buildTierRangeLabel(
+            (idx + 1) as 1 | 2 | 3 | 4,
+            merged.minAvgAmplitude,
+            merged.maxAvgAmplitude,
+            merged.inclusiveMin
+          );
+        }
+        return merged;
+      }),
+    });
+  };
+
+  const updateManualFixed = (patch: Partial<FixedManualStepConfig>) => {
+    updateFourTierCfg({
+      ...fourTierCfg,
+      manualFixed: {
+        ...fourTierCfg.manualFixed,
+        ...patch,
+      },
+    });
+  };
+
+  const updateManualFixedLegBRatio = (roundIdx: 0 | 1 | 2, pctVal: number) => {
+    const ratio = Math.min(1, Math.max(0.01, pctVal / 100));
+    const nextRatios = normalizeLegBAddRatios(
+      fourTierCfg.manualFixed.fixedLegBAddRatiosOfInitial,
+      0.25
+    );
+    nextRatios[roundIdx] = Number(ratio.toFixed(4));
+    updateManualFixed({
+      fixedLegBAddRatiosOfInitial: nextRatios,
     });
   };
 
@@ -533,150 +622,272 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             </div>
           </div>
 
-          {/* 12根1H平均振幅 4 档动态参数配置 */}
+          {/* 近 N 根 1H 平均振幅：智能匹配（4档动态） vs 手动固定参数 */}
           <div className="bg-slate-950/60 border border-cyan-500/30 rounded p-2 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setShowFourTierEditor((prev) => !prev)}
-                className="flex items-center gap-1 text-[10px] font-bold text-cyan-300 hover:text-cyan-200"
-              >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1 text-[10px] font-bold text-cyan-300">
                 <Info size={10} className="text-cyan-400" />
-                12根1H均幅 4档动态参数 ({showFourTierEditor ? '收起配置' : '展开配置'})
-              </button>
-              <div className="flex items-center gap-1.5">
+                <span>波动参数模式</span>
+              </div>
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={resetFourTierDefaults}
                   className="text-[9px] text-slate-400 hover:text-cyan-300 border border-slate-700 rounded px-1.5 py-0.5"
-                  title="恢复默认 4 档（2% / 3% / 4% / 5%，倍数 1.8，比例 25%）"
+                  title="一键恢复默认 4 档（2% / 3% / 4% / 5%，倍数 1.8，12根1H）及手动固定默认值"
                 >
-                  恢复4档
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateFourTierCfg({ ...fourTierCfg, enabled: !fourTierCfg.enabled })}
-                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border transition-colors ${
-                    fourTierCfg.enabled
-                      ? 'bg-cyan-600/30 border-cyan-500/60 text-cyan-200'
-                      : 'bg-slate-800 border-slate-700 text-slate-400'
-                  }`}
-                >
-                  {fourTierCfg.enabled ? '已启用' : '已停用'}
+                  恢复默认
                 </button>
               </div>
             </div>
 
-            <div className="space-y-0.5 text-[9px] text-slate-400 font-mono">
-              {fourTierCfg.tiers.map((tier) => {
-                const legBPct = tier.cutAndHedgeStepLossRatio * tier.legBLossMultiplier * 100;
-                const isActive = liveStatus.activeTierLabel === tier.label;
-                return (
-                  <div
-                    key={tier.id}
-                    className={`flex items-center justify-between gap-1 px-1 py-0.5 rounded ${
-                      isActive ? 'bg-cyan-950/60 text-cyan-200 border border-cyan-500/40' : ''
-                    }`}
-                  >
-                    <span className={isActive ? 'text-cyan-200 font-bold' : 'text-slate-300'}>
-                      {tier.label}
-                    </span>
-                    <span>
-                      步长{(tier.cutAndHedgeStepLossRatio * 100).toFixed(1).replace(/\.0$/, '')}% / B触发
-                      {legBPct.toFixed(1).replace(/\.0$/, '')}% / 砍{Math.round(tier.cutRatio * 100)}%·冲
-                      {Math.round(tier.hedgeOpenRatio * 100)}%·B{Math.round(tier.legBAddRatio * 100)}%
-                    </span>
-                  </div>
-                );
-              })}
+            {/* 模式切换开关（保留各自参数配置，不丢状态） */}
+            <div className="grid grid-cols-2 gap-1 bg-slate-900/90 p-0.5 rounded border border-slate-700/60">
+              <button
+                type="button"
+                onClick={() => updateVolatilityMode('AUTO_TIER')}
+                className={`text-[9px] font-bold py-1 px-1.5 rounded transition-colors ${
+                  fourTierCfg.mode === 'AUTO_TIER'
+                    ? 'bg-cyan-600/35 border border-cyan-400/60 text-cyan-100'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                智能匹配（4档动态）
+              </button>
+              <button
+                type="button"
+                onClick={() => updateVolatilityMode('FIXED_MANUAL')}
+                className={`text-[9px] font-bold py-1 px-1.5 rounded transition-colors ${
+                  fourTierCfg.mode === 'FIXED_MANUAL'
+                    ? 'bg-amber-600/35 border border-amber-400/60 text-amber-100'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                手动固定参数
+              </button>
             </div>
 
-            {showFourTierEditor && (
-              <div className="space-y-2 pt-1.5 border-t border-slate-700/50">
-                {fourTierCfg.tiers.map((tier) => (
-                  <div
-                    key={tier.id}
-                    className="bg-slate-900/80 border border-slate-700/50 rounded p-1.5 space-y-1.5 text-[9px]"
-                  >
-                    <div className="flex items-center justify-between text-cyan-300 font-bold">
-                      <span>{tier.label}</span>
-                      <span className="font-mono text-slate-400">
-                        B触发={(tier.cutAndHedgeStepLossRatio * tier.legBLossMultiplier * 100).toFixed(2).replace(/\.00$/, '')}%
+            {/* 1H 均幅统计 K 线根数 */}
+            <div className="flex items-center justify-between gap-2 text-[9px] text-slate-400">
+              <span>1H 均幅统计周期（默认 12 根）</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  step={1}
+                  min={1}
+                  max={200}
+                  value={fourTierCfg.lookbackBars1H}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    if (Number.isFinite(v) && v >= 1) {
+                      updateLookbackBars(v);
+                    }
+                  }}
+                  className="w-14 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-cyan-300 font-mono text-center"
+                />
+                <span className="text-slate-500">根</span>
+              </div>
+            </div>
+
+            {fourTierCfg.mode === 'AUTO_TIER' ? (
+              <>
+                <div className="flex items-center justify-between gap-2 text-[9px] text-slate-400">
+                  <span>固定 B 触发倍数（默认 1.8 倍）</span>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      step={0.1}
+                      min={0.1}
+                      value={globalLegBMultiplier}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v) && v > 0) {
+                          updateGlobalLegBMultiplier(v);
+                        }
+                      }}
+                      className="w-14 bg-slate-800 border border-cyan-500/40 rounded px-1 py-0.5 text-cyan-300 font-mono text-center"
+                    />
+                    <span className="text-slate-500">倍</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5 border-t border-slate-800/70">
+                  <span className="text-[9px] font-bold text-cyan-300">
+                    {fourTierCfg.lookbackBars1H}根1H均幅 4档动态参数
+                  </span>
+                  <span className="text-[8px] text-slate-500">区间/步长/B倍数可改</span>
+                </div>
+
+                <div className="space-y-1.5 text-[9px] font-mono">
+                  {fourTierCfg.tiers.map((tier, idx) => {
+                    const effectiveMult = globalLegBMultiplier;
+                    const legBPct = tier.cutAndHedgeStepLossRatio * effectiveMult * 100;
+                    const legBRatios = normalizeLegBAddRatios(tier.legBAddRatios, tier.legBAddRatio);
+                    const isActive = liveStatus.activeTierLabel === tier.label;
+                    const isTier4 = idx === 3 || tier.id === 'TIER_4_EXTREME';
+                    return (
+                      <div
+                        key={tier.id}
+                        className={`rounded border p-1.5 space-y-1 ${
+                          isActive
+                            ? 'bg-cyan-950/50 border-cyan-500/50 text-cyan-100'
+                            : 'bg-slate-900/75 border-slate-700/50 text-slate-300'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className={`font-bold ${isActive ? 'text-cyan-200' : 'text-cyan-300'}`}>
+                              第{idx + 1}档
+                            </span>
+                            {isTier4 ? (
+                              <div className="flex items-center gap-0.5 text-slate-400">
+                                <span>&gt;</span>
+                                <input
+                                  type="number"
+                                  step={0.1}
+                                  min={0}
+                                  value={Number((tier.minAvgAmplitude * 100).toFixed(2))}
+                                  onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    if (Number.isFinite(v) && v >= 0) {
+                                      updateTierField(tier.id, {
+                                        minAvgAmplitude: v / 100,
+                                        maxAvgAmplitude: null,
+                                      });
+                                    }
+                                  }}
+                                  className="w-12 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white text-center"
+                                />
+                                <span>%</span>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-0.5 text-slate-400">
+                                <input
+                                  type="number"
+                                  step={0.1}
+                                  min={0}
+                                  value={Number((tier.minAvgAmplitude * 100).toFixed(2))}
+                                  onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    if (Number.isFinite(v) && v >= 0) {
+                                      updateTierField(tier.id, { minAvgAmplitude: v / 100 });
+                                    }
+                                  }}
+                                  className="w-12 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white text-center"
+                                />
+                                <span>%~</span>
+                                <input
+                                  type="number"
+                                  step={0.1}
+                                  min={0}
+                                  value={
+                                    tier.maxAvgAmplitude === null
+                                      ? ''
+                                      : Number((tier.maxAvgAmplitude * 100).toFixed(2))
+                                  }
+                                  onChange={(e) => {
+                                    const raw = e.target.value.trim();
+                                    if (raw === '') {
+                                      updateTierField(tier.id, { maxAvgAmplitude: null });
+                                      return;
+                                    }
+                                    const v = parseFloat(raw);
+                                    if (Number.isFinite(v) && v >= 0) {
+                                      updateTierField(tier.id, { maxAvgAmplitude: v / 100 });
+                                    }
+                                  }}
+                                  className="w-12 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white text-center"
+                                />
+                                <span>%</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <span className="text-slate-400">步长</span>
+                            <input
+                              type="number"
+                              step={0.1}
+                              min={0.1}
+                              value={Number((tier.cutAndHedgeStepLossRatio * 100).toFixed(2))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (Number.isFinite(v) && v > 0) {
+                                  updateTierField(tier.id, { cutAndHedgeStepLossRatio: v / 100 });
+                                }
+                              }}
+                              className="w-12 bg-slate-800 border border-cyan-500/40 rounded px-1 py-0.5 text-cyan-300 text-center"
+                            />
+                            <span className="text-slate-400">%</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[8px] text-slate-400 pt-0.5 border-t border-slate-800/70">
+                          <span className="text-cyan-300 font-semibold">
+                            B触发 {formatPctClean(legBPct)}% ({formatPctClean(tier.cutAndHedgeStepLossRatio * 100)}%×{formatPctClean(effectiveMult)})
+                          </span>
+                          <span>
+                            只读比例：砍{Math.round(tier.cutRatio * 100)}% · 冲{Math.round(tier.hedgeOpenRatio * 100)}% · 原B({legBRatios.map((r) => Math.round(r * 100)).join('/')})%
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {isAmplitudeDegraded && effectiveAmplitudeNotice ? (
+                  <div className="mt-1 rounded border border-amber-500/30 bg-amber-950/30 px-1.5 py-1 text-[9px] leading-snug text-amber-200">
+                    降级提示：{effectiveAmplitudeNotice}
+                  </div>
+                ) : (
+                  <div className="mt-1 rounded border border-emerald-500/30 bg-emerald-950/25 px-1.5 py-1 text-[9px] leading-snug text-emerald-200 font-mono">
+                    实测波动率：LIVE {liveStatus.avg1hAmplitudePct.toFixed(2)}%
+                    {liveStatus.activeTierLabel
+                      ? ` · ${liveStatus.activeTierLabel}`
+                      : liveStatus.activeStepLabel
+                        ? ` · ${liveStatus.activeStepLabel}`
+                        : ''}
+                  </div>
+                )}
+              </>
+            ) : (
+              (() => {
+                const mf = fourTierCfg.manualFixed;
+                const bRatios = normalizeLegBAddRatios(mf.fixedLegBAddRatiosOfInitial, 0.25);
+                const fixedStepPct = mf.fixedLossStepPct;
+                const fixedBTriPct = fixedStepPct * mf.fixedLegBTriggerMultiplier;
+                const nodePreview = [
+                  fixedStepPct,
+                  fixedBTriPct,
+                  fixedStepPct * 2,
+                  fixedStepPct * 2 + fixedBTriPct,
+                  fixedStepPct * 3,
+                  fixedStepPct * 3 + fixedBTriPct,
+                  fixedStepPct * 4,
+                ];
+                return (
+                  <div className="space-y-1.5 pt-1 border-t border-amber-500/20 text-[9px]">
+                    <div className="flex items-center justify-between text-amber-300 font-bold">
+                      <span>手动固定执行参数（不随均幅跳档）</span>
+                      <span className="font-mono text-amber-200">
+                        B触发={formatPctClean(fixedBTriPct)}%
                       </span>
                     </div>
-                    <div className="grid grid-cols-3 gap-1">
+                    <div className="grid grid-cols-4 gap-1">
                       <label className="space-y-0.5">
-                        <span className="text-slate-500 block">下限(%)</span>
-                        <input
-                          type="number"
-                          step={0.1}
-                          min={0}
-                          value={Number((tier.minAvgAmplitude * 100).toFixed(2))}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            if (Number.isFinite(v) && v >= 0) {
-                              updateTierField(tier.id, { minAvgAmplitude: v / 100 });
-                            }
-                          }}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white font-mono text-center"
-                        />
-                      </label>
-                      <label className="space-y-0.5">
-                        <span className="text-slate-500 block">上限(空=∞)</span>
-                        <input
-                          type="number"
-                          step={0.1}
-                          min={0}
-                          placeholder="∞"
-                          value={tier.maxAvgAmplitude === null ? '' : Number((tier.maxAvgAmplitude * 100).toFixed(2))}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            if (raw === '') {
-                              updateTierField(tier.id, { maxAvgAmplitude: null });
-                              return;
-                            }
-                            const v = parseFloat(raw);
-                            if (Number.isFinite(v) && v >= 0) {
-                              updateTierField(tier.id, { maxAvgAmplitude: v / 100 });
-                            }
-                          }}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white font-mono text-center"
-                        />
-                      </label>
-                      <div className="flex flex-col justify-end gap-0.5 text-[8px] text-slate-400">
-                        <label className="flex items-center gap-1 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={tier.inclusiveMin}
-                            onChange={(e) => updateTierField(tier.id, { inclusiveMin: e.target.checked })}
-                          />
-                          含下限
-                        </label>
-                        <label className="flex items-center gap-1 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={tier.inclusiveMax}
-                            onChange={(e) => updateTierField(tier.id, { inclusiveMax: e.target.checked })}
-                          />
-                          含上限
-                        </label>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-5 gap-1">
-                      <label className="space-y-0.5">
-                        <span className="text-slate-500 block">步长%</span>
+                        <span className="text-slate-500 block">固定步长%</span>
                         <input
                           type="number"
                           step={0.1}
                           min={0.1}
-                          value={Number((tier.cutAndHedgeStepLossRatio * 100).toFixed(2))}
+                          value={Number(mf.fixedLossStepPct.toFixed(2))}
                           onChange={(e) => {
                             const v = parseFloat(e.target.value);
                             if (Number.isFinite(v) && v > 0) {
-                              updateTierField(tier.id, { cutAndHedgeStepLossRatio: v / 100 });
+                              updateManualFixed({ fixedLossStepPct: v });
                             }
                           }}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-cyan-300 font-mono text-center"
+                          className="w-full bg-slate-800 border border-amber-500/40 rounded px-1 py-0.5 text-amber-200 font-mono text-center"
                         />
                       </label>
                       <label className="space-y-0.5">
@@ -685,14 +896,14 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                           type="number"
                           step={0.1}
                           min={0.1}
-                          value={tier.legBLossMultiplier}
+                          value={mf.fixedLegBTriggerMultiplier}
                           onChange={(e) => {
                             const v = parseFloat(e.target.value);
                             if (Number.isFinite(v) && v > 0) {
-                              updateTierField(tier.id, { legBLossMultiplier: v });
+                              updateManualFixed({ fixedLegBTriggerMultiplier: v });
                             }
                           }}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-cyan-300 font-mono text-center"
+                          className="w-full bg-slate-800 border border-amber-500/40 rounded px-1 py-0.5 text-amber-200 font-mono text-center"
                         />
                       </label>
                       <label className="space-y-0.5">
@@ -702,11 +913,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                           step={1}
                           min={1}
                           max={100}
-                          value={Math.round(tier.cutRatio * 100)}
+                          value={Math.round(mf.fixedCutRatioOfInitial * 100)}
                           onChange={(e) => {
                             const v = parseFloat(e.target.value);
                             if (Number.isFinite(v) && v > 0 && v <= 100) {
-                              updateTierField(tier.id, { cutRatio: v / 100 });
+                              updateManualFixed({ fixedCutRatioOfInitial: v / 100 });
                             }
                           }}
                           className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white font-mono text-center"
@@ -719,52 +930,45 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                           step={1}
                           min={1}
                           max={100}
-                          value={Math.round(tier.hedgeOpenRatio * 100)}
+                          value={Math.round(mf.fixedHedgeOpenRatioOfInitial * 100)}
                           onChange={(e) => {
                             const v = parseFloat(e.target.value);
                             if (Number.isFinite(v) && v > 0 && v <= 100) {
-                              updateTierField(tier.id, { hedgeOpenRatio: v / 100 });
-                            }
-                          }}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white font-mono text-center"
-                        />
-                      </label>
-                      <label className="space-y-0.5">
-                        <span className="text-slate-500 block">原B%</span>
-                        <input
-                          type="number"
-                          step={1}
-                          min={1}
-                          max={100}
-                          value={Math.round(tier.legBAddRatio * 100)}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            if (Number.isFinite(v) && v > 0 && v <= 100) {
-                              updateTierField(tier.id, { legBAddRatio: v / 100 });
+                              updateManualFixed({ fixedHedgeOpenRatioOfInitial: v / 100 });
                             }
                           }}
                           className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white font-mono text-center"
                         />
                       </label>
                     </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {([0, 1, 2] as const).map((rIdx) => (
+                        <label key={rIdx} className="space-y-0.5">
+                          <span className="text-slate-500 block">固定原B第{rIdx + 1}轮%</span>
+                          <input
+                            type="number"
+                            step={1}
+                            min={1}
+                            max={100}
+                            value={Math.round(bRatios[rIdx] * 100)}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (Number.isFinite(v) && v > 0 && v <= 100) {
+                                updateManualFixedLegBRatio(rIdx, v);
+                              }
+                            }}
+                            className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-mono text-center"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <div className="rounded border border-amber-500/25 bg-amber-950/20 px-1.5 py-1 text-[8px] font-mono text-amber-100/90 leading-snug">
+                      7节点阈值预览（无杠杆价格跌幅%）：
+                      {nodePreview.map((p, idx) => `N${idx + 1}:-${formatPctClean(p)}%`).join(' / ')}
+                    </div>
                   </div>
-                ))}
-              </div>
-            )}
-
-            {isAmplitudeDegraded && effectiveAmplitudeNotice ? (
-              <div className="mt-1 rounded border border-amber-500/30 bg-amber-950/30 px-1.5 py-1 text-[9px] leading-snug text-amber-200">
-                降级提示：{effectiveAmplitudeNotice}
-              </div>
-            ) : (
-              <div className="mt-1 rounded border border-emerald-500/30 bg-emerald-950/25 px-1.5 py-1 text-[9px] leading-snug text-emerald-200 font-mono">
-                实测波动率：LIVE {liveStatus.avg1hAmplitudePct.toFixed(2)}%
-                {liveStatus.activeTierLabel
-                  ? ` · ${liveStatus.activeTierLabel}`
-                  : liveStatus.activeStepLabel
-                    ? ` · ${liveStatus.activeStepLabel}`
-                    : ''}
-              </div>
+                );
+              })()
             )}
           </div>
 

@@ -24,6 +24,7 @@ export const LookbackPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
     const [searchTerm, setSearchTerm] = useState('');
     const [directionFilter, setDirectionFilter] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
     const [copied, setCopied] = useState(false);
+    const [showAllPool, setShowAllPool] = useState(false);
     const [pool, setPool] = usePersistedState<LookbackPoolItem[]>('SCANNER_LOOKBACK_FILTERED_POOL', []);
     const isMountedRef = useRef(true);
 
@@ -193,7 +194,7 @@ export const LookbackPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
                         </div>
                     ) : (
                         <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto pr-0.5 custom-scrollbar bg-[#12161c]/50 p-1 rounded border border-slate-800/40">
-                            {filteredList.map((item) => {
+                            {(showAllPool ? filteredList : filteredList.slice(0, 40)).map((item) => {
                                 const cleanSym = item.symbol.replace(/USDT$/i, '');
                                 const isLong = item.direction === 'LONG';
                                 const isShort = item.direction === 'SHORT';
@@ -223,6 +224,15 @@ export const LookbackPoolBox: React.FC<Props> = ({ scanConfig, onRunDiscovery, i
                                     </div>
                                 );
                             })}
+                            {filteredList.length > 40 && (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAllPool(p => !p)}
+                                    className="px-1.5 py-0.5 rounded border border-indigo-700/50 bg-indigo-950/40 text-[9px] text-indigo-300 hover:bg-indigo-900/50 cursor-pointer"
+                                >
+                                    {showAllPool ? '收起至40项' : `展开全部(${filteredList.length})`}
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>

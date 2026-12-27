@@ -1,6 +1,7 @@
 
 import React from 'react';
 import { AccountData, Position, TradeLog, AppSettings, PositionSide } from '../types';
+import type { HedgeCycleState } from '../services/staircaseHedge/strategyEngine';
 import { FinanceMonitorModule } from '../modules/finance-monitor';
 import { PositionsListModule } from '../modules/positions-list';
 import { MainStreamStatusBanner } from './MainStreamStatusBanner';
@@ -9,6 +10,7 @@ interface Props {
     account: AccountData;
     positions: Position[];
     tradeLogs: TradeLog[];
+    staircaseStates?: Record<string, HedgeCycleState>;
     realPrices: Record<string, number>;
     onRowLongPress: () => void;
     onShowHistory: (symbol: string) => void;
@@ -46,6 +48,7 @@ const Dashboard: React.FC<Props> = ({
     account,
     positions,
     tradeLogs,
+    staircaseStates,
     realPrices,
     isSimulating,
     onToggleSimulation,
@@ -71,15 +74,20 @@ const Dashboard: React.FC<Props> = ({
     onUpdateSettings,
     manuallyClosedSymbols = new Set<string>()
 }) => {
+    const safePositions = Array.isArray(positions) ? positions : [];
+    const safeTradeLogs = Array.isArray(tradeLogs) ? tradeLogs : [];
+    const safeRealPrices = realPrices && typeof realPrices === 'object' ? realPrices : {};
+    const safeWalletBalance = typeof account?.marginBalance === 'number' && Number.isFinite(account.marginBalance) ? account.marginBalance : 0;
+    const safeManuallyClosed = manuallyClosedSymbols instanceof Set ? manuallyClosedSymbols : new Set<string>();
     
     return (
         <div className="flex flex-col h-full gap-2">
             {/* MODULE A: FINANCE MONITOR (Stats & Global Actions) */}
             <FinanceMonitorModule 
                 account={account}
-                positions={positions}
-                tradeLogs={tradeLogs}
-                realPrices={realPrices}
+                positions={safePositions}
+                tradeLogs={safeTradeLogs}
+                realPrices={safeRealPrices}
                 isSimulating={isSimulating}
                 onToggleSimulation={onToggleSimulation}
                 onBatchClose={onBatchClose}
@@ -96,10 +104,11 @@ const Dashboard: React.FC<Props> = ({
 
             {/* MODULE B: POSITIONS LIST (Active Trades) */}
             <PositionsListModule 
-                positions={positions}
-                realPrices={realPrices}
-                walletBalance={account.marginBalance}
+                positions={safePositions}
+                realPrices={safeRealPrices}
+                walletBalance={safeWalletBalance}
                 settings={settings}
+                staircaseStates={staircaseStates}
                 onRowLongPress={onRowLongPress}
                 onShowHistory={onShowHistory}
                 onClosePosition={onClosePosition}
@@ -118,7 +127,7 @@ const Dashboard: React.FC<Props> = ({
                 onUpdateSettings={onUpdateSettings}
                 networkStatus={networkStatus}
                 isOnline={isOnline}
-                manuallyClosedSymbols={manuallyClosedSymbols}
+                manuallyClosedSymbols={safeManuallyClosed}
             />
         </div>
     );

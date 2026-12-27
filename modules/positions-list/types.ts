@@ -1,11 +1,13 @@
 
 import { Position, PositionSide, AppSettings } from '../../types';
+import type { HedgeCycleState } from '../../services/staircaseHedge/strategyEngine';
 
 export interface PositionsListProps {
     positions: Position[];
     realPrices: Record<string, number>;
     walletBalance: number;
     settings: AppSettings;
+    staircaseStates?: Record<string, HedgeCycleState>;
     onRowLongPress: () => void;
     onShowHistory: (symbol: string) => void;
     onClosePosition: (symbol: string, side: PositionSide) => void;
