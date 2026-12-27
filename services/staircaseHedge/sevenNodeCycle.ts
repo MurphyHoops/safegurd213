@@ -22,7 +22,7 @@ export interface StaircaseConfig {
   baseAmountU: number;
   /** 可调比例缓冲（默认 0.05 即 5%），用于回调盈利超亏损比例及节点 7 续跌超原 A 亏损比例 */
   profitBufferRatio: number;
-  /** 节点 7 续跌全平所需的对冲盈利自高点回撤比例（默认 0.05 即 5%，可调） */
+  /** 节点 7 续跌/纯两仓全平所需的对冲收益率自高点回调差值（默认 0.05 即 5 个百分点：如 10%-8%=2%） */
   hedgeDrawdownRatioForFullClear: number;
   /** 自不利极值反弹/回落多少比例即自动判定进入回调（默认 0.002 即 0.2%） */
   pullbackFlipRatio?: number;
@@ -256,6 +256,26 @@ export function calcTotalLegALossU(legA: OriginalLegA): number {
       ? Math.abs(legA.unrealizedPnlU)
       : 0;
   return realizedOnce + unrealizedLoss;
+}
+
+/**
+ * 计算对冲仓位当前无杠杆收益率与历史峰值收益率的百分点差值（如 10% - 8% = 2% -> 0.02），
+ * 与常规止盈、4.3 回调收割、4.4 断臂呼吸解套保持统一算法口径。
+ */
+function calcHedgePeakPullbackDiff(hedge: HedgeLeg): {
+  currentReturnRatio: number;
+  peakReturnRatio: number;
+  pullbackDiffRatio: number;
+} {
+  const costBaseU =
+    hedge.avgEntryPrice > 0 && hedge.qty > 0
+      ? hedge.avgEntryPrice * hedge.qty
+      : Math.max(0, hedge.amountU || 0);
+  const currentReturnRatio = costBaseU > 0 ? hedge.pnlU / costBaseU : 0;
+  const peakReturnRatio =
+    costBaseU > 0 && hedge.peakProfitU > 0 ? hedge.peakProfitU / costBaseU : 0;
+  const pullbackDiffRatio = Math.max(0, peakReturnRatio - currentReturnRatio);
+  return { currentReturnRatio, peakReturnRatio, pullbackDiffRatio };
 }
 
 function syncLivePnlAndExtremes(
@@ -544,18 +564,15 @@ export function stepStaircaseCycle(
     }
 
     // 1b. 节点 7 继续向不利方向运行（尚未回到原 A 开仓价）：
-    //     对冲盈利 > 原 A 全部累计亏损（防双倍）× (1 + 缓冲)，且自峰值回调达阈值 -> 全平并新建原 A
+    //     对冲盈利 > 原 A 全部累计亏损（防双倍）× (1 + 缓冲)，且收益率自峰值回调差值达阈值 -> 全平并新建原 A
     if (prev.currentNode === 7) {
       const exceedsAllLegALoss =
         hedgeProfitU > totalLegALossU * (1 + config.profitBufferRatio);
-      const pullbackRatio =
-        next.hedge.peakProfitU > 0
-          ? (next.hedge.peakProfitU - hedgeProfitU) / next.hedge.peakProfitU
-          : 0;
+      const { peakReturnRatio, pullbackDiffRatio } = calcHedgePeakPullbackDiff(next.hedge);
 
       if (
         exceedsAllLegALoss &&
-        pullbackRatio >= config.hedgeDrawdownRatioForFullClear
+        pullbackDiffRatio >= config.hedgeDrawdownRatioForFullClear
       ) {
         const freshState = createInitialSevenNodeState({
           side: prev.side,
@@ -573,7 +590,7 @@ export function stepStaircaseCycle(
             reopenLegAU: config.baseAmountU,
             reopenSide: prev.side,
           },
-          reason: `节点7续行：对冲盈利${hedgeProfitU.toFixed(2)}U覆盖原A累计亏损${totalLegALossU.toFixed(2)}U(含缓冲)且自高点回撤${(pullbackRatio * 100).toFixed(2)}%，全平并重建${config.baseAmountU}U原仓位A`,
+          reason: `节点7续行：对冲盈利${hedgeProfitU.toFixed(2)}U覆盖原A累计亏损${totalLegALossU.toFixed(2)}U(含缓冲)且收益率自峰值${(peakReturnRatio * 100).toFixed(2)}%回调${(pullbackDiffRatio * 100).toFixed(2)}%(≥${(config.hedgeDrawdownRatioForFullClear * 100).toFixed(1)}%)，全平并重建${config.baseAmountU}U原仓位A`,
         };
       }
     }
@@ -873,16 +890,13 @@ function stepTwoLegStaircaseCycle(
   const hasHedge = next.hedge.amountU > 0 && next.hedge.qty > 0;
 
   if (hasHedge) {
-    // 分支 1：对冲盈利覆盖 (原 A 亏损总和 + 历史累计对冲止损之和) × (1 + 缓冲) 且回调达标 -> 全平重建
+    // 分支 1：对冲盈利覆盖 (原 A 亏损总和 + 历史累计对冲止损之和) × (1 + 缓冲) 且收益率自峰值回调差值达标 -> 全平重建
     const targetClearU = combinedDebtU * (1 + config.profitBufferRatio);
-    const pullbackRatio =
-      next.hedge.peakProfitU > 0
-        ? (next.hedge.peakProfitU - hedgeProfitU) / next.hedge.peakProfitU
-        : 0;
+    const { peakReturnRatio, pullbackDiffRatio } = calcHedgePeakPullbackDiff(next.hedge);
     if (
       hedgeProfitU > 0 &&
       hedgeProfitU > targetClearU &&
-      pullbackRatio >= config.hedgeDrawdownRatioForFullClear
+      pullbackDiffRatio >= config.hedgeDrawdownRatioForFullClear
     ) {
       const freshState = createInitialSevenNodeState({
         side: prev.side,
@@ -899,7 +913,7 @@ function stepTwoLegStaircaseCycle(
           reopenLegAU: config.baseAmountU,
           reopenSide: prev.side,
         },
-        reason: `纯两仓对冲盈利解套：盈利${hedgeProfitU.toFixed(2)}U > (原A亏${totalLegALossU.toFixed(2)}U+历史对冲亏${priorHedgeLossU.toFixed(2)}U)×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)且回调${(pullbackRatio * 100).toFixed(2)}%，全平并重建${config.baseAmountU}U原A`,
+        reason: `纯两仓对冲盈利解套：盈利${hedgeProfitU.toFixed(2)}U > (原A亏${totalLegALossU.toFixed(2)}U+历史对冲亏${priorHedgeLossU.toFixed(2)}U)×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)且收益率自峰值${(peakReturnRatio * 100).toFixed(2)}%回调${(pullbackDiffRatio * 100).toFixed(2)}%(≥${(config.hedgeDrawdownRatioForFullClear * 100).toFixed(1)}%)，全平并重建${config.baseAmountU}U原A`,
       };
     }
 

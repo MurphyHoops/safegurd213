@@ -609,7 +609,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   </button>
                 </div>
                 <span className="text-[9px] text-slate-500 block mt-0.5 leading-tight">
-                  盈利自高点回撤达 {hedgeDrawdownPct}% 全平重开原A
+                  盈利收益率自高点回调差值达 {hedgeDrawdownPct}% 全平重开原A（如10%-8%=2%）
                 </span>
               </div>
             </div>

@@ -1581,16 +1581,18 @@ const List1_Selection: React.FC<Props> = ({
 
     // 🚀 [核心引擎: 定向推送至列表2智能漏斗与选币过滤]
     const pushConfig = scanConfig.list2PushConfig;
-    const requireTrendThreshold = Boolean(scanConfig.instantOpenEnabled || scanConfig.instantReopenEnabled);
+    const requireTrendThreshold = Boolean(
+        scanConfig.instantOpenUsePushFilter &&
+        (scanConfig.instantOpenEnabled || scanConfig.instantReopenEnabled)
+    );
     const hasAnyPushSubRule = Boolean(
         pushConfig?.enableTopN || pushConfig?.enableChg24h || pushConfig?.enableChg8am || 
         pushConfig?.enableVol24h || pushConfig?.enableVol8am || pushConfig?.enableBounce8am || pushConfig?.enableBounce24h
     );
     const isPushEffectivelyEnabled = Boolean(
         (pushConfig?.enabled !== false && hasAnyPushSubRule) || 
-        pushConfig?.enabled || 
-        scanConfig.instantOpenEnabled ||
-        scanConfig.instantReopenEnabled
+        pushConfig?.enabled ||
+        scanConfig.instantOpenUsePushFilter
     );
 
     const { list2PushCandidates, list2InstantPoolCandidates } = useMemo(() => {
@@ -1975,13 +1977,17 @@ const List1_Selection: React.FC<Props> = ({
             }
         }
         if (onInstantCandidatesUpdate) {
-            const instantStr = list2InstantPoolCandidates.map(i => `${i.symbol}_${i.price || 0}_${i.change || 0}_${i.change8am || 0}_${i.volume24h || 0}_${i.volume8am || 0}_${i.lowPrice || 0}_${i.highPrice || 0}`).join('|');
+            const effectiveInstantCandidates =
+                selectionMode === 'FOLDED' || scanConfig.instantOpenUsePushFilter
+                    ? list2InstantPoolCandidates
+                    : filteredList;
+            const instantStr = effectiveInstantCandidates.map(i => `${i.symbol}_${i.price || 0}_${i.change || 0}_${i.change8am || 0}_${i.volume24h || 0}_${i.volume8am || 0}_${i.lowPrice || 0}_${i.highPrice || 0}`).join('|');
             if (instantStr !== lastInstantPoolStrRef.current) {
                 lastInstantPoolStrRef.current = instantStr;
-                onInstantCandidatesUpdate(list2InstantPoolCandidates);
+                onInstantCandidatesUpdate(effectiveInstantCandidates);
             }
         }
-    }, [list2PushCandidates, list2InstantPoolCandidates, onFilteredUpdate, onInstantCandidatesUpdate, list1, filteredList, pushConfig, isPushEffectivelyEnabled, activeStrategyId, selectedStrategyId]);
+    }, [list2PushCandidates, list2InstantPoolCandidates, onFilteredUpdate, onInstantCandidatesUpdate, list1, filteredList, pushConfig, isPushEffectivelyEnabled, activeStrategyId, selectedStrategyId, selectionMode, scanConfig.instantOpenUsePushFilter]);
 
     return (
         <div className={`flex flex-col h-full bg-slate-900 border-r border-slate-800 flex-1 min-w-[380px] overflow-y-auto custom-scrollbar`}>
@@ -2295,48 +2301,14 @@ const List1_Selection: React.FC<Props> = ({
                     </div>
 
                     {/* 立即开仓 */}
-                    <div className="flex items-center gap-1.5 bg-slate-900 px-2 py-0.5 rounded border border-slate-800" title="有新币进入初筛列表时立即开仓（强制绑定定向推送至列表2的趋势门槛过滤条件）">
+                    <div className="flex items-center gap-1.5 bg-slate-900 px-2 py-0.5 rounded border border-slate-800" title="有新币进入市场初筛列表时立即开仓（是否叠加定向推送规则由右侧「按定向推送精筛开仓」开关独立控制）">
                         <span className="text-[8px] text-slate-400 font-bold">立即开</span>
                         <button
                             onClick={() => {
-                                setIsPushConfigOpen(true);
-                                setScanConfig(p => {
-                                    const nextInstantOpen = !p.instantOpenEnabled;
-                                    const prevPush = p.list2PushConfig;
-                                    const hasAnyTrendChecked = Boolean(
-                                        prevPush?.enableChg24h ||
-                                        prevPush?.enableChg8am ||
-                                        prevPush?.enableBounce24h ||
-                                        prevPush?.enableBounce8am
-                                    );
-                                    return { 
-                                        ...p, 
-                                        instantOpenEnabled: nextInstantOpen,
-                                        instantOpenUsePushFilter: nextInstantOpen ? true : p.instantOpenUsePushFilter,
-                                        list2PushConfig: nextInstantOpen
-                                            ? {
-                                                mode: prevPush?.mode || 'OR',
-                                                enableChg24h: prevPush?.enableChg24h ?? false,
-                                                minChg24h: (prevPush?.minChg24h && prevPush.minChg24h > 0) ? prevPush.minChg24h : 5.0,
-                                                // 若此前4项趋势涨跌幅门槛均未勾选，开启“立即开”时自动勾选 8AM 涨幅/跌幅 ≥ 3%
-                                                enableChg8am: hasAnyTrendChecked ? Boolean(prevPush?.enableChg8am) : true,
-                                                minChg8am: (prevPush?.minChg8am && prevPush.minChg8am > 0) ? prevPush.minChg8am : 3.0,
-                                                enableVol24h: prevPush?.enableVol24h ?? false,
-                                                minVol24h: prevPush?.minVol24h ?? 30.0,
-                                                enableVol8am: prevPush?.enableVol8am ?? false,
-                                                minVol8am: prevPush?.minVol8am ?? 15.0,
-                                                enableBounce24h: prevPush?.enableBounce24h ?? false,
-                                                minBounce24h: (prevPush?.minBounce24h && prevPush.minBounce24h > 0) ? prevPush.minBounce24h : 10.0,
-                                                enableBounce8am: prevPush?.enableBounce8am ?? false,
-                                                minBounce8am: (prevPush?.minBounce8am && prevPush.minBounce8am > 0) ? prevPush.minBounce8am : 10.0,
-                                                enableTopN: prevPush?.enableTopN ?? true,
-                                                topNCount: prevPush?.topNCount ?? 10,
-                                                topNSortKey: prevPush?.topNSortKey || 'CHG_8AM_ABS',
-                                                enabled: true,
-                                            }
-                                            : p.list2PushConfig
-                                    };
-                                });
+                                setScanConfig(p => ({
+                                    ...p,
+                                    instantOpenEnabled: !p.instantOpenEnabled,
+                                }));
                             }}
                             className={`relative inline-flex h-3.5 w-7 shrink-0 cursor-pointer rounded-full border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${scanConfig.instantOpenEnabled ? 'bg-emerald-500' : 'bg-slate-700'}`}
                         >
@@ -2361,12 +2333,12 @@ const List1_Selection: React.FC<Props> = ({
 
                     {/* 🎯 按定向推送至列表2的规则条件精筛开仓 */}
                     {(() => {
-                        const isPushActive = scanConfig.instantOpenUsePushFilter || scanConfig.instantOpenEnabled;
+                        const isPushActive = Boolean(scanConfig.instantOpenUsePushFilter);
                         return (
                             <div 
                                 className={`flex items-center gap-1 px-2 py-0.5 rounded border cursor-pointer transition-all ${isPushActive ? 'bg-indigo-950/60 border-indigo-500/50 text-indigo-300' : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'}`}
                                 onClick={() => setScanConfig(p => ({ ...p, instantOpenUsePushFilter: !p.instantOpenUsePushFilter }))}
-                                title="开启后，“立即开”与“平仓后续开”将严格经过‘定向推送至列表2’漏斗（如交易额、涨跌幅、Top N 截取等）规则精筛过滤后再触发开仓"
+                                title="独立可选开关：开启后，“立即开”与“平仓后续开”才会叠加‘定向推送至列表2’漏斗规则精筛；关闭后直接使用市场初筛列表开仓（仍受冷却、持仓、资金等其它风控限制）"
                             >
                                 <span className="text-[8px] font-bold">🎯 按定向推送精筛开仓</span>
                                 <span className={`text-[8px] font-mono px-1 rounded ${isPushActive ? 'bg-indigo-500 text-white font-bold' : 'bg-slate-800 text-slate-500'}`}>
@@ -3168,7 +3140,7 @@ const List1_Selection: React.FC<Props> = ({
                                 );
 
                                 if (requireTrendThreshold && !hasTrendRule) {
-                                    return '⚠️ 立即开已开启：请至少勾选一项涨跌幅/极值涨跌幅门槛(>0%)，当前已硬性拦截自动开仓';
+                                    return '⚠️ 已开启「按定向推送精筛开仓」：请至少勾选一项涨跌幅/极值涨跌幅门槛(>0%)，当前已硬性拦截自动开仓';
                                 }
 
                                 const joiner = pushConfig?.mode === 'AND' ? ' AND ' : ' OR ';

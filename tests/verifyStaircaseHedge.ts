@@ -685,18 +685,29 @@ async function runStaircaseHedgeVerification() {
   assert.equal(r7Restore.nextState.legB.amountU, 0);
   assert.equal(r7Restore.nextState.hedge.amountU, 0);
 
-  // 10E: 节点 7 续跌冲高后回调 >= 5% 且盈利 > 10U * 1.05 -> 全平并按新价格重建 100U 原 A
+  // 10E: 节点 7 续跌冲高后回调差值 >= 5%（如峰值 21.9% 回调至 16.4% -> 差值 5.5%）且盈利 > 10U * 1.05 -> 全平并按新价格重建 100U 原 A
   const s7Peak = runStaircaseTick(sL, 70); // 对冲大幅盈利 > 10.5U，刷新 peakProfitU
   assert.equal(s7Peak.decisions[0].action, 'HOLD');
-  const s7Clear = runStaircaseTick(s7Peak.nextState, 72.5); // 盈利自高点回撤 > 5%，仍远超 10.5U
+  const s7SmallPull = runStaircaseTick(s7Peak.nextState, 72.5); // 差值仅 ~2.8% < 5%，必须继续持有
+  assert.equal(s7SmallPull.decisions[0].action, 'HOLD', '差值算法下仅回调约2.8个百分点不得提前触发5%回调');
+  const s7Clear = runStaircaseTick(s7Peak.nextState, 75); // 差值 ~5.6% >= 5%，且盈利仍远超 10.5U
   assert.equal(s7Clear.decisions[0].action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT');
   assert.equal(s7Clear.nextState.currentNode, 0);
   assert.equal(s7Clear.nextState.legA.amountU, 100);
-  assert.equal(s7Clear.nextState.legA.entryPrice, 72.5);
+  assert.equal(s7Clear.nextState.legA.entryPrice, 75);
   assert.equal(s7Clear.nextState.legA.debtAmountU, 0);
   assert.equal(s7Clear.nextState.legA.realizedCutLossU, 0);
   assert.equal(s7Clear.nextState.legA.tag, 'NORMAL');
   assert.equal(s7Clear.nextState.hedge.amountU, 0);
+
+  // 10E-2: 精确验证 10% - 8% = 2% 差值算法口径
+  const diff2Cfg = { ...DEFAULT_STAIRCASE_CONFIG, hedgeDrawdownRatioForFullClear: 0.02 };
+  const sDiffPeak = runStaircaseTick(sL, sL.hedge.avgEntryPrice * 0.90, diff2Cfg); // 对冲峰值收益率 = 10%
+  assert.equal(runStaircaseTick(sDiffPeak.nextState, sL.hedge.avgEntryPrice * 0.915, diff2Cfg).decisions[0].action, 'HOLD', '10%-8.5%=1.5% < 2% 不得触发');
+  assert.equal(runStaircaseTick(sDiffPeak.nextState, sL.hedge.avgEntryPrice * 0.92, diff2Cfg).decisions[0].action, 'HOLD', '此时对冲盈利8U未超过10.5U目标，仍须满足双条件');
+  const sDiffHighPeak = runStaircaseTick(sL, sL.hedge.avgEntryPrice * 0.80, diff2Cfg); // 对冲峰值收益率 = 20%
+  assert.equal(runStaircaseTick(sDiffHighPeak.nextState, sL.hedge.avgEntryPrice * 0.815, diff2Cfg).decisions[0].action, 'HOLD', '20%-18.5%=1.5% < 2% 不得触发');
+  assert.equal(runStaircaseTick(sDiffHighPeak.nextState, sL.hedge.avgEntryPrice * 0.821, diff2Cfg).decisions[0].action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT', '20%-17.9%=2.1% >= 2% 且盈利>10.5U 必须触发');
 
   // 10F: 做空（SHORT）完全对称性验证（+4%, +7.2%, +8%, +11.2%, +12%, +15.2%, +16%，续涨冲高回落全平重开）
   let sS = createInitialSevenNodeState({ side: 'SHORT', baseAmountU: 100, entryPrice: 100 });
@@ -709,10 +720,10 @@ async function runStaircaseHedgeVerification() {
   assert.equal(sS.hedge.amountU, 100);
   assert.ok(Math.abs(calcTotalLegALossU(sS.legA) - 10) < 1e-6);
   const sSPeak = runStaircaseTick(sS, 132);
-  const sSClear = runStaircaseTick(sSPeak.nextState, 129);
+  const sSClear = runStaircaseTick(sSPeak.nextState, 126); // 差值约 5.5% >= 5% 且仍远超 10.5U
   assert.equal(sSClear.decisions[0].action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT');
   assert.equal(sSClear.nextState.side, 'SHORT');
-  assert.equal(sSClear.nextState.legA.entryPrice, 129);
+  assert.equal(sSClear.nextState.legA.entryPrice, 126);
   assert.equal(sSClear.nextState.legA.tag, 'NORMAL');
 
   // 10G: StaircaseSimBridge 模拟盘 7 节点全闭环（独立 A / B / Hedge 持仓对象隔离）
@@ -876,9 +887,11 @@ async function runStaircaseHedgeVerification() {
   }
   assert.equal(sim7.length, 2, '节点 7 后原 A 应归零移除，仅余 B(100U) 与 Hedge(100U)');
   assert.equal(bridge7.getSymbolState('SOLUSDT')?.sevenNodeState?.currentNode, 7);
-  // 续跌冲高至 70 再回调至 72.5 -> 全平重开新 A
+  // 续跌冲高至 70 (pnl≈20.82%) -> 回调至 72.5 (差值≈2.83% < 5%) 暂不全平 -> 回调至 75 (差值≈5.66% >= 5%) 全平重开新 A
   bridge7.stepSymbol({ symbol: 'SOLUSDT', sameSymbolPositions: sim7, markPrice: 70, slotTotalAmountU: 100, enabled: true, now: 5000, actions: actions7 });
-  const rReopen = bridge7.stepSymbol({ symbol: 'SOLUSDT', sameSymbolPositions: sim7, markPrice: 72.5, slotTotalAmountU: 100, enabled: true, now: 6000, actions: actions7 });
+  const rHold10G = bridge7.stepSymbol({ symbol: 'SOLUSDT', sameSymbolPositions: sim7, markPrice: 72.5, slotTotalAmountU: 100, enabled: true, now: 5500, actions: actions7 });
+  assert.ok(!rHold10G?.events.includes('NODE_7:FULL_CLEAR_AND_REOPEN_A'), '差值约 2.83% < 5% 应继续持有');
+  const rReopen = bridge7.stepSymbol({ symbol: 'SOLUSDT', sameSymbolPositions: sim7, markPrice: 75, slotTotalAmountU: 100, enabled: true, now: 6000, actions: actions7 });
   assert.ok(rReopen?.events.includes('NODE_7:FULL_CLEAR_AND_REOPEN_A'));
   assert.equal(sim7.length, 1);
   assert.equal(sim7[0].entryId, 'SOL_REOPEN_A');
@@ -1056,7 +1069,7 @@ async function runStaircaseHedgeVerification() {
   assert.equal(asymRestore.nextState.legA.realizedCutLossU, 0);
   assert.equal(asymRestore.nextState.legA.debtAmountU, 0);
   const asymPeak = runStaircaseTick(asym, 70, asymCfg);
-  const asymClear = runStaircaseTick(asymPeak.nextState, 72.5, asymCfg);
+  const asymClear = runStaircaseTick(asymPeak.nextState, 75, asymCfg); // 差值 ~5.6% >= 5%
   assert.equal(asymClear.decisions[0].action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT');
 
   // 12C: stepLiveSymbol 交易所净持仓下保留独立原 A/B 子账本、失败不推进并退避、maxRounds=1 收尾为 ALL_DONE
@@ -1160,8 +1173,13 @@ async function runStaircaseHedgeVerification() {
     symbol: 'DOGEUSDT', sameSymbolPositions: nettedPositions, markPrice: 70, exchange: 'BINANCE', leverage: 20, maxRounds: 1,
     fourTierVolatilityConfig: DEFAULT_FOUR_TIER_VOLATILITY_CONFIG, enabled: true, now: 20000, executeOrder: mockExec,
   });
-  const doneRes = await liveBridge.stepLiveSymbol({
+  const holdRes = await liveBridge.stepLiveSymbol({
     symbol: 'DOGEUSDT', sameSymbolPositions: nettedPositions, markPrice: 72.5, exchange: 'BINANCE', leverage: 20, maxRounds: 1,
+    fourTierVolatilityConfig: DEFAULT_FOUR_TIER_VOLATILITY_CONFIG, enabled: true, now: 20500, executeOrder: mockExec,
+  });
+  assert.equal(holdRes?.state.stage, 'RUNNING', '回调差值约 2.8% < 5% 应继续持有');
+  const doneRes = await liveBridge.stepLiveSymbol({
+    symbol: 'DOGEUSDT', sameSymbolPositions: nettedPositions, markPrice: 75, exchange: 'BINANCE', leverage: 20, maxRounds: 1,
     fourTierVolatilityConfig: DEFAULT_FOUR_TIER_VOLATILITY_CONFIG, enabled: true, now: 21000, executeOrder: mockExec,
   });
   assert.equal(doneRes?.state.stage, 'ALL_DONE');
@@ -2132,10 +2150,10 @@ async function runStaircaseHedgeVerification() {
   assert.equal(r2PeakShort.action, 'HOLD');
   const r2PullShort = stepStaircaseCycle(r2PeakShort.nextState, justShortPrice + 1, twoLegCfg);
   assert.equal(r2PullShort.action, 'HOLD', '对冲盈利未覆盖历史对冲止损总账时严禁全平');
-  // 继续冲高覆盖总账后再回调 >= 5% -> 全平并清零总账
-  const deepWinPrice = tlRound2.hedge.avgEntryPrice - (((totalDebtRound2 * 1.2) / tlRound2.hedge.qty));
+  // 继续冲高覆盖总账后再按差值算法回调 >= 5个百分点（需留出足够缓冲保证回调后仍 > targetClearU） -> 全平并清零总账
+  const deepWinPrice = tlRound2.hedge.avgEntryPrice - (((totalDebtRound2 * 1.8) / tlRound2.hedge.qty));
   const r2PeakWin = stepStaircaseCycle(tlRound2, deepWinPrice, twoLegCfg);
-  const deepPullPrice = deepWinPrice + (tlRound2.hedge.avgEntryPrice - deepWinPrice) * 0.08;
+  const deepPullPrice = deepWinPrice + tlRound2.hedge.avgEntryPrice * 0.06; // 收益率回调差值 6% >= 5%
   const r2Clear = stepStaircaseCycle(r2PeakWin.nextState, deepPullPrice, twoLegCfg);
   assert.equal(r2Clear.action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT');
   assert.equal(r2Clear.nextState.priorHedgeLossU || 0, 0, '全平重建后历史对冲止损总账必须清零');
@@ -2170,6 +2188,180 @@ async function runStaircaseHedgeVerification() {
   assert.equal(tlShortUnwind.action, 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE');
   assert.ok((tlShortUnwind.nextState.priorHedgeLossU || 0) > 0);
   console.log('✅ 测试 16 通过：纯两仓模式全部规则（跳过原B、2A/2B/2C、历史对冲止损+砍仓亏损总账、节点7回原价重建、做空对称）验证通过');
+
+  // ------------------------------------------------------------------
+  // 17. 回归验证：模拟盘4次阶梯加对冲跨5分钟 verifyPositions 校对严禁回写首单均价 + B/A 日志均价同步
+  // ------------------------------------------------------------------
+  console.log('\n[测试 17] ANIME 实盘截图复现：4次阶梯加对冲加权均价同步与 verifyPositions 防回写回归...');
+  const hadWin17 = 'window' in globalThis;
+  const prevWin17 = (globalThis as { window?: unknown }).window;
+  const hadLs17 = 'localStorage' in globalThis;
+  const prevLs17 = (globalThis as { localStorage?: unknown }).localStorage;
+  const mockLs17 = createMockLocalStorage({});
+  Object.defineProperty(globalThis, 'window', {
+    value: { localStorage: mockLs17, speechSynthesis: null },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockLs17,
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const { MarketSimulator } = await import('../services/marketSimulator');
+    const animeSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      profit: { ...DEFAULT_SETTINGS.profit, enabled: false },
+      hedging: { ...DEFAULT_SETTINGS.hedging, enabled: false },
+      stopLoss: {
+        ...DEFAULT_SETTINGS.stopLoss,
+        hedgeProfitClear: false,
+        callbackProfitClear: false,
+        amputationEnabled: false,
+        staircaseAntiLiqEnabled: true,
+        staircaseDisableLegB: true,
+        staircaseMaxRounds: 2,
+        staircaseProfitBufferPct: 10,
+        staircaseHedgeDrawdownPct: 4.5,
+        staircaseFourTierConfig: normalizeFourTierVolatilityConfig({
+          ...DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
+          mode: 'FIXED_MANUAL',
+          manualFixed: {
+            fixedLossStepPct: 1,
+            fixedLegBTriggerMultiplier: 1.8,
+            fixedCutRatioOfInitial: 0.25,
+            fixedHedgeOpenRatioOfInitial: 0.25,
+            fixedLegBAddRatiosOfInitial: [0.25, 0.25, 0.5],
+          },
+        }),
+      },
+      system: {
+        ...DEFAULT_SETTINGS.system,
+        realTrading: false,
+        okxSimulated: false,
+        voiceBroadcast: false,
+      },
+    };
+
+    const animeEntry = 0.0021095;
+    const animeQty = 100 / animeEntry;
+    const animeInitPos: Position = {
+      symbol: 'ANIME',
+      side: PositionSide.LONG,
+      amount: animeQty,
+      initialAmount: animeQty,
+      entryPrice: animeEntry,
+      markPrice: animeEntry,
+      liquidationPrice: animeEntry * 0.5,
+      unrealizedPnL: 0,
+      unrealizedPnLPercentage: 0,
+      entryId: 'ANIME_MAIN_17',
+      entryTime: 1000,
+      cost_usdt: 100,
+      leverage: 20,
+    };
+
+    const sim17 = new MarketSimulator(
+      { marginBalance: 1000, totalBalance: 1000, totalUnrealizedPnL: 0, availableBalance: 900, marginRatio: 0, maintenanceMargin: 0 } as any,
+      [animeInitPos],
+      animeSettings,
+      () => {},
+      [],
+      [],
+      []
+    );
+    (sim17 as any).bootTime = 0;
+
+    // 17A: 按截图 4 笔真实价格推进节点 1/3/5/7
+    const stepPrices = [0.002088, 0.0020655, 0.0020445, 0.002023];
+    for (const px of stepPrices) {
+      sim17.updateRealPrices({ ANIME: px });
+      sim17.tick(true);
+    }
+
+    const expectedTotalQty = stepPrices.reduce((acc, px) => acc + 25 / px, 0);
+    const expectedAvgEntry = 100 / expectedTotalQty;
+    const hedgePos17 = sim17.getPositions().find((p) => p.symbol === 'ANIME' && p.side === PositionSide.SHORT);
+    assert.ok(hedgePos17, '4次砍仓后必须持有 ANIME 空单对冲仓');
+    assert.ok(
+      Math.abs(hedgePos17.entryPrice - expectedAvgEntry) < 1e-8,
+      `对冲真实加权均价应为 ${expectedAvgEntry.toFixed(8)}，实际 ${hedgePos17.entryPrice.toFixed(8)}`
+    );
+    assert.ok(
+      Math.abs((hedgePos17.cost_usdt || 0) - 100) < 0.05,
+      `对冲成本应为 ~100U，实际 ${hedgePos17.cost_usdt}`
+    );
+
+    const hedgeOpenLog17 = sim17.tradeLogs.find((l) => l.entry_id === hedgePos17.entryId && l.status === 'OPEN');
+    assert.ok(hedgeOpenLog17, '必须存在对冲主开仓 OPEN 日志');
+    assert.ok(
+      Math.abs(hedgeOpenLog17.entry_price - expectedAvgEntry) < 1e-8,
+      `对冲主开仓日志 entry_price 必须同步为加权均价 ${expectedAvgEntry.toFixed(8)}，实际 ${hedgeOpenLog17.entry_price.toFixed(8)}`
+    );
+    assert.ok(
+      Math.abs((hedgeOpenLog17.cost_usdt || 0) - 100) < 0.05,
+      `对冲主开仓日志 cost_usdt 必须同步为 ~100U，实际 ${hedgeOpenLog17.cost_usdt}`
+    );
+
+    // 17B: 模拟 5 分钟 verifyPositions 校对（并额外注入一份旧首单价日志），验证绝不会被覆盖回 0.002088
+    const staleLogs = sim17.tradeLogs.map((l) =>
+      l.entry_id === hedgePos17.entryId ? { ...l, entry_price: 0.002088 } : l
+    );
+    sim17.verifyPositions(staleLogs);
+    sim17.verifyPosition(hedgePos17, staleLogs);
+    const hedgeAfterVerify = sim17.getPositions().find((p) => p.entryId === hedgePos17.entryId);
+    assert.ok(
+      hedgeAfterVerify && Math.abs(hedgeAfterVerify.entryPrice - expectedAvgEntry) < 1e-8,
+      `verifyPositions/verifyPosition 严禁将加权对冲均价回写为首单价 0.002088，实际 ${hedgeAfterVerify?.entryPrice}`
+    );
+
+    // 17C: 价格反弹至 0.0020285（真实盈利仅 +1.29U < 2.827U），绝不得提前误平仓
+    sim17.updateRealPrices({ ANIME: 0.0020285 });
+    sim17.tick(true);
+    const stAfterBounce = sim17.staircaseSimBridge.getSymbolState('ANIME');
+    assert.equal(stAfterBounce?.sevenNodeState?.currentNode, 7, '真实对冲盈利 +1.29U 未覆盖 2.57U 亏损时必须继续持有在节点7');
+    assert.ok(
+      sim17.getPositions().some((p) => p.entryId === hedgePos17.entryId),
+      '真实对冲盈利未达标时严禁提前全平重建'
+    );
+
+    // 17D: 同步验证原仓位 B 加仓 & 合并/补足原 A 的主日志均价同步
+    sim17.openPosition('TESTB', PositionSide.LONG, 25, 100);
+    const posA = sim17.getPositions().find((p) => p.symbol === 'TESTB' && !p.entryId.startsWith(SEVEN_NODE_LEG_B_PREFIX))!;
+    assert.ok(posA, '测试 17D 必须先存在独立的原 A 仓位');
+
+    const legBAdd1 = (sim17 as any).openOrAddLegBForSevenNode('TESTB', PositionSide.LONG, 25, 100, '原B开仓', 20, 'BINANCE');
+    const legBAdd2 = (sim17 as any).openOrAddLegBForSevenNode('TESTB', PositionSide.LONG, 25, 90, '原B加仓', 20, 'BINANCE');
+    assert.ok(legBAdd1 && legBAdd2);
+    const posB = sim17.getPositions().find((p) => p.symbol === 'TESTB' && p.entryId.startsWith(SEVEN_NODE_LEG_B_PREFIX))!;
+    const expectedBEntry = 50 / (25 / 100 + 25 / 90);
+    const logB = sim17.tradeLogs.find((l) => l.entry_id === posB.entryId && l.status === 'OPEN')!;
+    assert.ok(Math.abs(posB.entryPrice - expectedBEntry) < 1e-6);
+    assert.ok(Math.abs(logB.entry_price - expectedBEntry) < 1e-6, '原B加仓必须同步更新主开仓日志 entry_price');
+    assert.ok(Math.abs((logB.cost_usdt || 0) - 50) < 0.05, '原B加仓必须同步更新主开仓日志 cost_usdt');
+
+    const mergedOk = (sim17 as any).mergeOrRestoreLegAForSevenNode('TESTB', PositionSide.LONG, posA, posB, 25, false, 95, '合并原B并补足');
+    assert.equal(mergedOk, true);
+    const mergedPosA = sim17.getPositions().find((p) => p.entryId === posA.entryId)!;
+    const mergedLogA = (sim17 as any).findPrimaryOpenTradeLog(posA.entryId, 'TESTB', PositionSide.LONG);
+    assert.ok(mergedLogA && Math.abs(mergedLogA.entry_price - mergedPosA.entryPrice) < 1e-6, '合并B与补足A必须同步更新原A主开仓日志 entry_price');
+    assert.ok(mergedLogA && Math.abs((mergedLogA.cost_usdt || 0) - (mergedPosA.cost_usdt || 0)) < 0.05, '合并B与补足A必须同步更新原A主开仓日志 cost_usdt');
+
+    console.log('✅ 测试 17 通过：ANIME 4次阶梯加对冲均价同步、verifyPositions 防回写、未达标不误平及 B/A 日志同步全部通过');
+  } finally {
+    if (hadWin17) {
+      Object.defineProperty(globalThis, 'window', { value: prevWin17, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    if (hadLs17) {
+      Object.defineProperty(globalThis, 'localStorage', { value: prevLs17, configurable: true, writable: true });
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
 
   console.log('\n🎉 ALL_STAIRCASE_HEDGE_TESTS_PASSED');
 }

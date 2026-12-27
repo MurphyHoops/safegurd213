@@ -1395,98 +1395,103 @@ const buildList1InstantOpenReason = (
     ? `[列表1·平仓后续开${stratTag ? `·${options?.strategyId}` : ''}]`
     : `[列表1·立即开${stratTag ? `·${options?.strategyId}` : ''}]`;
 
+  const usePushFilter = Boolean(scanConfig?.instantOpenUsePushFilter);
   const pCfg = scanConfig?.list2PushConfig;
   const mode: 'AND' | 'OR' = pCfg?.mode === 'AND' ? 'AND' : 'OR';
-  const rawMaps = buildRaw24hMaps();
-  const evalRes = evaluateList1PushCandidate(
-    item,
-    pCfg,
-    currentPricesMap,
-    openDirection,
-    true,
-    rawMaps,
-    Date.now(),
-    { updateTrajectory: false, resolvedPriceOverride: options?.resolvedPrice, lastClosedTime: options?.lastClosedTime }
-  );
-
-  const curPrice = evalRes.curPrice;
-  const dirChg24 = evalRes.dirChg24;
-  const dirChg8am = evalRes.dirChg8am;
-  const b24Val = evalRes.b24;
-  const b8Val = evalRes.b8;
-  const v24 = evalRes.v24;
-  const v8am = evalRes.v8am;
-
-  const min24 = Math.abs(Number(pCfg?.minChg24h) || 0);
-  const max24 = Math.abs(Number(pCfg?.maxChg24h) || 0);
-  const min8 = Math.abs(Number(pCfg?.minChg8am) || 0);
-  const max8 = Math.abs(Number(pCfg?.maxChg8am) || 0);
-  const minB24 = Math.abs(Number(pCfg?.minBounce24h) || 0);
-  const maxB24 = Math.abs(Number(pCfg?.maxBounce24h) || 0);
-  const minB8 = Math.abs(Number(pCfg?.minBounce8am) || 0);
-  const maxB8 = Math.abs(Number(pCfg?.maxBounce8am) || 0);
-  const minVol24 = Number(pCfg?.minVol24h) || 0;
-  const minVol8am = Number(pCfg?.minVol8am) || 0;
-
-  const formatRange = (minVal: number, maxVal: number) =>
-    maxVal > 0 && maxVal >= minVal ? `${minVal}%~${maxVal}%` : `${minVal}%~不封顶`;
-
-  const formatSignedPct = (val: number) => `${isShort ? '-' : '+'}${Math.abs(val).toFixed(1)}%`;
-
+  const curPriceFromOverride = options?.resolvedPrice ?? resolvePrice(item.symbol, currentPricesMap, item.price);
+  let curPrice = curPriceFromOverride;
   const conditions: List1MatchedCondition[] = [];
 
-  if (evalRes.matchedTrend.chg24 && dirChg24 !== null) {
-    conditions.push({
-      category: 'TREND',
-      label: isShort ? '24H跌幅' : '24H涨幅',
-      actualText: formatSignedPct(dirChg24),
-      ruleText: formatRange(min24, max24),
-    });
-  }
+  if (usePushFilter) {
+    const rawMaps = buildRaw24hMaps();
+    const evalRes = evaluateList1PushCandidate(
+      item,
+      pCfg,
+      currentPricesMap,
+      openDirection,
+      true,
+      rawMaps,
+      Date.now(),
+      { updateTrajectory: false, resolvedPriceOverride: options?.resolvedPrice, lastClosedTime: options?.lastClosedTime }
+    );
 
-  if (evalRes.matchedTrend.chg8am && dirChg8am !== null) {
-    conditions.push({
-      category: 'TREND',
-      label: isShort ? '8AM跌幅' : '8AM涨幅',
-      actualText: formatSignedPct(dirChg8am),
-      ruleText: formatRange(min8, max8),
-    });
-  }
+    curPrice = evalRes.curPrice;
+    const dirChg24 = evalRes.dirChg24;
+    const dirChg8am = evalRes.dirChg8am;
+    const b24Val = evalRes.b24;
+    const b8Val = evalRes.b8;
+    const v24 = evalRes.v24;
+    const v8am = evalRes.v8am;
 
-  if (evalRes.matchedTrend.bounce24 && b24Val !== null) {
-    conditions.push({
-      category: 'TREND',
-      label: isShort ? '24H高点跌' : '24H低点涨',
-      actualText: formatSignedPct(b24Val),
-      ruleText: formatRange(minB24, maxB24),
-    });
-  }
+    const min24 = Math.abs(Number(pCfg?.minChg24h) || 0);
+    const max24 = Math.abs(Number(pCfg?.maxChg24h) || 0);
+    const min8 = Math.abs(Number(pCfg?.minChg8am) || 0);
+    const max8 = Math.abs(Number(pCfg?.maxChg8am) || 0);
+    const minB24 = Math.abs(Number(pCfg?.minBounce24h) || 0);
+    const maxB24 = Math.abs(Number(pCfg?.maxBounce24h) || 0);
+    const minB8 = Math.abs(Number(pCfg?.minBounce8am) || 0);
+    const maxB8 = Math.abs(Number(pCfg?.maxBounce8am) || 0);
+    const minVol24 = Number(pCfg?.minVol24h) || 0;
+    const minVol8am = Number(pCfg?.minVol8am) || 0;
 
-  if (evalRes.matchedTrend.bounce8am && b8Val !== null) {
-    conditions.push({
-      category: 'TREND',
-      label: isShort ? '8AM高点跌' : '8AM低点涨',
-      actualText: formatSignedPct(b8Val),
-      ruleText: formatRange(minB8, maxB8),
-    });
-  }
+    const formatRange = (minVal: number, maxVal: number) =>
+      maxVal > 0 && maxVal >= minVal ? `${minVal}%~${maxVal}%` : `${minVal}%~不封顶`;
 
-  if (evalRes.matchedVol.vol24) {
-    conditions.push({
-      category: 'VOLUME',
-      label: '24H成交额',
-      actualText: `${v24.toFixed(1)}M`,
-      ruleText: `≥${minVol24}M`,
-    });
-  }
+    const formatSignedPct = (val: number) => `${isShort ? '-' : '+'}${Math.abs(val).toFixed(1)}%`;
 
-  if (evalRes.matchedVol.vol8am) {
-    conditions.push({
-      category: 'VOLUME',
-      label: '8AM成交额',
-      actualText: `${v8am.toFixed(1)}M`,
-      ruleText: `≥${minVol8am}M`,
-    });
+    if (evalRes.matchedTrend.chg24 && dirChg24 !== null) {
+      conditions.push({
+        category: 'TREND',
+        label: isShort ? '24H跌幅' : '24H涨幅',
+        actualText: formatSignedPct(dirChg24),
+        ruleText: formatRange(min24, max24),
+      });
+    }
+
+    if (evalRes.matchedTrend.chg8am && dirChg8am !== null) {
+      conditions.push({
+        category: 'TREND',
+        label: isShort ? '8AM跌幅' : '8AM涨幅',
+        actualText: formatSignedPct(dirChg8am),
+        ruleText: formatRange(min8, max8),
+      });
+    }
+
+    if (evalRes.matchedTrend.bounce24 && b24Val !== null) {
+      conditions.push({
+        category: 'TREND',
+        label: isShort ? '24H高点跌' : '24H低点涨',
+        actualText: formatSignedPct(b24Val),
+        ruleText: formatRange(minB24, maxB24),
+      });
+    }
+
+    if (evalRes.matchedTrend.bounce8am && b8Val !== null) {
+      conditions.push({
+        category: 'TREND',
+        label: isShort ? '8AM高点跌' : '8AM低点涨',
+        actualText: formatSignedPct(b8Val),
+        ruleText: formatRange(minB8, maxB8),
+      });
+    }
+
+    if (evalRes.matchedVol.vol24) {
+      conditions.push({
+        category: 'VOLUME',
+        label: '24H成交额',
+        actualText: `${v24.toFixed(1)}M`,
+        ruleText: `≥${minVol24}M`,
+      });
+    }
+
+    if (evalRes.matchedVol.vol8am) {
+      conditions.push({
+        category: 'VOLUME',
+        label: '8AM成交额',
+        actualText: `${v8am.toFixed(1)}M`,
+        ruleText: `≥${minVol8am}M`,
+      });
+    }
   }
 
   // 上游列表1过滤条件摘要（大趋势模式横盘蓄势 / 回溯周期，仅只读记录配置上下文）
@@ -1530,7 +1535,7 @@ const buildList1InstantOpenReason = (
 
   const reason = condText
     ? `${reasonPrefix} ${condText}${upstreamText}`
-    : `${reasonPrefix} 趋势门槛达成${upstreamText}`;
+    : `${reasonPrefix} ${usePushFilter ? '趋势门槛达成' : '市场初筛直开'}${upstreamText}`;
 
   const signalDetails: List1InstantOpenSignalDetails = {
     type: 'LIST1_INSTANT_OPEN',
@@ -3752,15 +3757,18 @@ const ScannerDashboardInner: React.FC<
       isReopen: boolean;
     }> = [];
 
-    // 🔒 强制绑定趋势门槛过滤：基于完整预截断池执行 [下限~上限] 纯上限与 5m 时序核验（对已平仓续开接入平仓后三档核验）
+    // 仅当用户主动开启「按定向推送精筛开仓」时，才叠加定向推送漏斗与 5m K线时序核验
+    const usePushFilter = Boolean(scanConfig?.instantOpenUsePushFilter);
     const needed5mSymbols: string[] = [];
-    const pushFilteredCandidates = filterCandidatesByPushConfig(
-      effectiveInstantPool,
-      scanConfig.list2PushConfig,
-      openDirection,
-      needed5mSymbols,
-      instantOpenAfterClose ? list1ClosedTimeRef.current : undefined
-    );
+    const pushFilteredCandidates = usePushFilter
+      ? filterCandidatesByPushConfig(
+          effectiveInstantPool,
+          scanConfig.list2PushConfig,
+          openDirection,
+          needed5mSymbols,
+          instantOpenAfterClose ? list1ClosedTimeRef.current : undefined
+        )
+      : effectiveInstantPool;
 
     // 对待开仓但尚未取得 5m K线时序校验的币种按需预加载 5m K线（跳过已持仓或本周期不可开的币种，零多余流量）
     if (needed5mSymbols.length > 0) {
@@ -5333,16 +5341,19 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
     const now = Date.now();
     const closedTimes = getInitialList1ClosedTimes();
 
-    // 🔒 后台策略同样强制绑定趋势门槛过滤 + 5m K线时序核验
+    // 后台策略同样跟随「按定向推送精筛开仓」独立开关，关闭时直接使用初筛列表并保留全部既有风控
+    const usePushFilter = Boolean(scanConfig?.instantOpenUsePushFilter);
     const bgNeeded5mSymbols: string[] = [];
-    const pushFilteredCandidates = filterCandidatesByPushConfigShared(
-      list1Candidates,
-      scanConfig.list2PushConfig,
-      bgCurrentPricesRef.current,
-      openDirection,
-      true,
-      bgNeeded5mSymbols
-    );
+    const pushFilteredCandidates = usePushFilter
+      ? filterCandidatesByPushConfigShared(
+          list1Candidates,
+          scanConfig.list2PushConfig,
+          bgCurrentPricesRef.current,
+          openDirection,
+          true,
+          bgNeeded5mSymbols
+        )
+      : list1Candidates;
 
     if (bgNeeded5mSymbols.length > 0) {
       const eligibleBgNeed5m = bgNeeded5mSymbols.filter(rawSym => {

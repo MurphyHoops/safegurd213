@@ -3616,12 +3616,13 @@ export class MarketSimulator {
         );
         if (existingB) {
             const oldQty = Number(existingB.amount || 0);
+            const prevEntryPrice = Number(existingB.entryPrice || 0);
             const newQty = oldQty + addQty;
             existingB.entryPrice = newQty > 0
-                ? (oldQty * existingB.entryPrice + addQty * execPrice) / newQty
+                ? (oldQty * prevEntryPrice + addQty * execPrice) / newQty
                 : execPrice;
             existingB.amount = newQty;
-            existingB.cost_usdt = Math.round(((Number(existingB.cost_usdt) || oldQty * existingB.entryPrice) + addAmountU) * 100) / 100;
+            existingB.cost_usdt = Math.round(((Number(existingB.cost_usdt) || oldQty * prevEntryPrice) + addAmountU) * 100) / 100;
             existingB.markPrice = execPrice;
             existingB.triggerReason = reason;
 
@@ -3652,6 +3653,8 @@ export class MarketSimulator {
             const existingBOpenLog = this.tradeLogs.find(l => l.entry_id === existingB.entryId && l.status === 'OPEN');
             if (existingBOpenLog) {
                 existingBOpenLog.current_amount = newQty;
+                existingBOpenLog.entry_price = existingB.entryPrice;
+                existingBOpenLog.cost_usdt = existingB.cost_usdt;
             }
 
             this.addTradeEvent(existingB, '补仓加码', execPrice, addQty, reason);
@@ -3786,6 +3789,8 @@ export class MarketSimulator {
             const parentOpenLog = this.findPrimaryOpenTradeLog(liveA.entryId, symKey, liveA.side);
             if (parentOpenLog) {
                 parentOpenLog.current_amount = totalQty;
+                parentOpenLog.entry_price = liveA.entryPrice;
+                parentOpenLog.cost_usdt = liveA.cost_usdt;
             }
             this.addTradeEvent(liveA, '清退还原合并', execPrice, mergedBQty, reason);
         }
@@ -3827,6 +3832,8 @@ export class MarketSimulator {
             const parentOpenLog = this.findPrimaryOpenTradeLog(liveA.entryId, symKey, liveA.side);
             if (parentOpenLog) {
                 parentOpenLog.current_amount = liveA.amount;
+                parentOpenLog.entry_price = liveA.entryPrice;
+                parentOpenLog.cost_usdt = liveA.cost_usdt;
             }
             this.addTradeEvent(liveA, '补仓加码', execPrice, addQty, reason);
         } else if (!liveA && !liveB && restoreToAmountU && restoreToAmountU > 0 && execPrice > 0) {
@@ -6420,6 +6427,8 @@ export class MarketSimulator {
                                 const hedgeOpenLog = this.findPrimaryOpenTradeLog(existingHedge.entryId, symKey, hedgeSide);
                                 if (hedgeOpenLog) {
                                     hedgeOpenLog.current_amount = newQty;
+                                    hedgeOpenLog.entry_price = existingHedge.entryPrice;
+                                    hedgeOpenLog.cost_usdt = existingHedge.cost_usdt;
                                 }
 
                                 this.addTradeEvent(existingHedge, '补仓加码', execPrice, addQty, reason);
@@ -7000,6 +7009,15 @@ export class MarketSimulator {
       }
   }
 
+    private hasWeightedPriceHistory(pos: Position, refilledParentIds: Set<string>): boolean {
+        const entryId = String(pos.entryId || '');
+        if (entryId.startsWith('HEDGE_') || Boolean(pos.mainPositionId)) return true;
+        if (entryId.startsWith(SEVEN_NODE_LEG_B_PREFIX) || String(pos.triggerReason || '').includes(SEVEN_NODE_LEG_B_TAG)) return true;
+        if ((pos.dcaCount || 0) > 0 || (pos.dcaRecords && pos.dcaRecords.length > 0) || (pos.refillCount || 0) > 0) return true;
+        if (entryId && refilledParentIds.has(entryId)) return true;
+        return false;
+    }
+
     public verifyPositions(tradeLogs: TradeLog[]) {
         if (!this.positions || this.positions.length === 0 || !Array.isArray(tradeLogs) || tradeLogs.length === 0) {
             return;
@@ -7011,15 +7029,23 @@ export class MarketSimulator {
         }, 30000);
 
         const logMap = new Map<string, TradeLog>();
+        const refilledParentIds = new Set<string>();
         for (let i = 0; i < tradeLogs.length; i++) {
             const log = tradeLogs[i];
             if (log && log.entry_id && !logMap.has(log.entry_id)) {
                 logMap.set(log.entry_id, log);
             }
+            if (log && log.log_role === 'PROCESS_REFILL' && log.parent_entry_id) {
+                refilledParentIds.add(String(log.parent_entry_id));
+            }
         }
 
         let updatedAny = false;
         const nextPositions = this.positions.map(pos => {
+            // 跳过发生过加权合并/补仓的对冲仓与阶梯仓位，严禁旧首单日志反向覆盖实时加权均价
+            if (this.hasWeightedPriceHistory(pos, refilledParentIds)) {
+                return pos;
+            }
             const log = logMap.get(pos.entryId);
             if (log && Math.abs(log.entry_price - pos.entryPrice) > 0.000001) {
                 const oldPrice = pos.entryPrice;
@@ -7042,6 +7068,17 @@ export class MarketSimulator {
     }
 
     public verifyPosition(pos: Position, tradeLogs: TradeLog[]) {
+        const refilledParentIds = new Set<string>();
+        for (let i = 0; i < tradeLogs.length; i++) {
+            const l = tradeLogs[i];
+            if (l && l.log_role === 'PROCESS_REFILL' && l.parent_entry_id) {
+                refilledParentIds.add(String(l.parent_entry_id));
+            }
+        }
+        if (this.hasWeightedPriceHistory(pos, refilledParentIds)) {
+            console.log(`[Price Verification] Skip weighted-average position ${pos.symbol} (${pos.entryId}) to preserve live avg entry price ${pos.entryPrice}`);
+            return;
+        }
         const log = tradeLogs.find(l => l.entry_id === pos.entryId);
         if (log) {
             console.log(`[Price Verification] Symbol: ${pos.symbol}, PosEntry: ${pos.entryPrice}, LogEntry: ${log.entry_price}, entryId: ${pos.entryId}, LogEntryId: ${log.entry_id}`);
