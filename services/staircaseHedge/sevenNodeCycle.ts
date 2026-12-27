@@ -42,6 +42,8 @@ export interface StaircaseConfig {
   longNodeThresholds: number[];
   /** 做空触发节点（相对原 A 开仓价涨幅，默认 [0.04, 0.07, 0.08, 0.11, 0.12, 0.15, 0.16]） */
   shortNodeThresholds: number[];
+  /** 纯两仓模式：关闭原仓位 B，仅保留原仓位 A 与对冲仓（默认 false，不影响三仓 7 节点模式） */
+  disableLegB?: boolean;
 }
 
 export const DEFAULT_STAIRCASE_CONFIG: StaircaseConfig = {
@@ -138,6 +140,8 @@ export interface StaircaseCycleState {
   adverseExtremePrice?: number;
   /** 原始 A 的基准开仓价（防止中途加权或归零后丢失） */
   originalAEntryPrice?: number;
+  /** 纯两仓模式：2B/2C 回到原 A 开仓价平对冲时累计兑现的历史对冲止损总额（U，正数） */
+  priorHedgeLossU?: number;
   legA: OriginalLegA;
   legB: SubLedgerLegB;
   hedge: HedgeLeg;
@@ -370,6 +374,7 @@ export function createInitialSevenNodeState(params: {
     isPullingBack: false,
     adverseExtremePrice: entryPrice,
     originalAEntryPrice: entryPrice,
+    priorHedgeLossU: 0,
     legA: {
       amountU,
       qty,
@@ -436,6 +441,11 @@ export function stepStaircaseCycle(
       : round2(legBUnitU * 2);
 
   syncLivePnlAndExtremes(next, currentPrice, config);
+
+  // 纯两仓模式（关闭原仓位 B）：路由至独立两仓状态机，确保现有三仓 7 节点路径 100% 不受影响
+  if (config.disableLegB === true) {
+    return stepTwoLegStaircaseCycle(next, prev, currentPrice, config, cutUnitU, hedgeUnitU);
+  }
 
   const combinedABProfitU = next.legA.unrealizedPnlU + next.legB.unrealizedPnlU;
   const hedgeLossU = next.hedge.pnlU < 0 ? Math.abs(next.hedge.pnlU) : 0;
@@ -831,6 +841,283 @@ export function stepStaircaseCycle(
     totalLegALossU,
     orders: {},
     reason: '当前价格未触发新的砍仓、补仓、解套或全平条件，保持现状',
+  };
+}
+
+/**
+ * 纯两仓阶梯对冲模式（关闭原仓位 B，仅保留原仓位 A + 对冲仓）。
+ * 规则：
+ * 1. 对冲盈利 > (原 A 亏损总和 + 历史累计对冲止损之和) × (1 + profitBufferRatio) 且回撤达 hedgeDrawdownRatioForFullClear -> 全平重建原 A（清零总账）；
+ * 2. 原 A 数量 > 对冲数量：原 A 盈利 > |对冲亏损| × (1 + profitBufferRatio) -> 平对冲、补足原 A（不记入历史对冲止损总账）；
+ * 3. 原 A 数量 <= 对冲数量：价格回到原 A 初始开仓价 -> 平对冲（亏损记入 priorHedgeLossU 总账）、保留原 A 已实现砍仓亏损并补足原 A；
+ * 4. 仅沿用 4 个砍仓/对冲节点 [1, 3, 5, 7]，彻底跳过节点 2/4/6（不开原 B）。
+ */
+function stepTwoLegStaircaseCycle(
+  next: StaircaseCycleState,
+  prev: StaircaseCycleState,
+  currentPrice: number,
+  config: StaircaseConfig,
+  cutUnitU: number,
+  hedgeUnitU: number
+): StaircaseDecision {
+  const QTY_EPS = 1e-12;
+  const hedgeLossU = next.hedge.pnlU < 0 ? Math.abs(next.hedge.pnlU) : 0;
+  const hedgeProfitU = next.hedge.pnlU > 0 ? next.hedge.pnlU : 0;
+  const totalLegALossU = calcTotalLegALossU(next.legA);
+  const priorHedgeLossU = Math.max(0, Number(next.priorHedgeLossU || 0) || 0);
+  const combinedDebtU = totalLegALossU + priorHedgeLossU;
+  const origAEntry =
+    next.originalAEntryPrice && next.originalAEntryPrice > 0
+      ? next.originalAEntryPrice
+      : next.legA.entryPrice;
+  const hasHedge = next.hedge.amountU > 0 && next.hedge.qty > 0;
+
+  if (hasHedge) {
+    // 分支 1：对冲盈利覆盖 (原 A 亏损总和 + 历史累计对冲止损之和) × (1 + 缓冲) 且回调达标 -> 全平重建
+    const targetClearU = combinedDebtU * (1 + config.profitBufferRatio);
+    const pullbackRatio =
+      next.hedge.peakProfitU > 0
+        ? (next.hedge.peakProfitU - hedgeProfitU) / next.hedge.peakProfitU
+        : 0;
+    if (
+      hedgeProfitU > 0 &&
+      hedgeProfitU > targetClearU &&
+      pullbackRatio >= config.hedgeDrawdownRatioForFullClear
+    ) {
+      const freshState = createInitialSevenNodeState({
+        side: prev.side,
+        baseAmountU: config.baseAmountU,
+        entryPrice: currentPrice,
+      });
+      return {
+        action: 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT',
+        nodeTriggered: prev.currentNode || 1,
+        nextState: freshState,
+        totalLegALossU: combinedDebtU,
+        orders: {
+          closeAll: true,
+          reopenLegAU: config.baseAmountU,
+          reopenSide: prev.side,
+        },
+        reason: `纯两仓对冲盈利解套：盈利${hedgeProfitU.toFixed(2)}U > (原A亏${totalLegALossU.toFixed(2)}U+历史对冲亏${priorHedgeLossU.toFixed(2)}U)×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)且回调${(pullbackRatio * 100).toFixed(2)}%，全平并重建${config.baseAmountU}U原A`,
+      };
+    }
+
+    const legAQty = Math.max(0, next.legA.qty);
+    const hedgeQty = Math.max(0, next.hedge.qty);
+
+    // 分支 2A：原仓数量 > 对冲数量 -> 原仓盈利 > |对冲亏损| × (1 + 缓冲) 时平对冲并补足原 A（不记入总账）
+    if (legAQty > hedgeQty + QTY_EPS) {
+      const requiredProfitU = hedgeLossU * (1 + config.profitBufferRatio);
+      if (next.legA.unrealizedPnlU > 0 && next.legA.unrealizedPnlU > requiredProfitU) {
+        const closedHedgeU = next.hedge.amountU;
+        const restoreLegAU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
+        const restored =
+          restoreLegAU > 0
+            ? addWeightedPosition(
+                next.legA.amountU,
+                next.legA.qty,
+                next.legA.entryPrice,
+                restoreLegAU,
+                currentPrice
+              )
+            : {
+                amountU: next.legA.amountU,
+                qty: next.legA.qty,
+                avgEntryPrice: next.legA.entryPrice,
+                addedQty: 0,
+              };
+        next.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
+        next.legA = {
+          ...next.legA,
+          amountU: restored.amountU,
+          qty: restored.qty,
+          entryPrice: restored.avgEntryPrice,
+          tag: 'NORMAL',
+        };
+        next.originalAEntryPrice = next.legA.entryPrice;
+        next.legB = { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 };
+        next.currentNode = 0;
+        next.reachedOriginalAEntryPrice = false;
+        next.isPullingBack = false;
+        next.adverseExtremePrice = currentPrice;
+
+        return {
+          action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
+          nodeTriggered: prev.currentNode || 1,
+          nextState: next,
+          totalLegALossU: combinedDebtU,
+          orders: {
+            closeHedgeU: closedHedgeU,
+            restoreLegAU: restoreLegAU > 0 ? restoreLegAU : undefined,
+          },
+          reason: `纯两仓2A解套(原A量>对冲量)：原A盈利${next.legA.unrealizedPnlU.toFixed(2)}U > 对冲亏损${hedgeLossU.toFixed(2)}U×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)，平对冲${closedHedgeU}U并补足原A ${restoreLegAU}U（不记入对冲止损总账）`,
+        };
+      }
+    } else {
+      // 分支 2B / 2C：原仓数量 <= 对冲数量 -> 价格回到原 A 初始开仓价时平对冲（亏损记入总账）并补足原 A（保留原 A 砍仓亏损）
+      const atOrBetterThanOrigEntry =
+        origAEntry > 0 &&
+        (next.side === 'LONG' ? currentPrice >= origAEntry : currentPrice <= origAEntry);
+      if (atOrBetterThanOrigEntry) {
+        const closedHedgeU = next.hedge.amountU;
+        const realizedHedgeLossU = Math.max(0, hedgeLossU);
+        const nextPriorHedgeLossU = round2(priorHedgeLossU + realizedHedgeLossU);
+        const preservedRealizedCutLossU = Math.max(
+          Number.isFinite(next.legA.realizedCutLossU) ? Math.max(0, next.legA.realizedCutLossU) : 0,
+          Number.isFinite(next.legA.debtAmountU) ? Math.max(0, next.legA.debtAmountU) : 0
+        );
+        const restoreLegAU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
+        const restored =
+          next.legA.amountU > 0 && next.legA.qty > 0
+            ? restoreLegAU > 0
+              ? addWeightedPosition(
+                  next.legA.amountU,
+                  next.legA.qty,
+                  next.legA.entryPrice,
+                  restoreLegAU,
+                  currentPrice
+                )
+              : {
+                  amountU: next.legA.amountU,
+                  qty: next.legA.qty,
+                  avgEntryPrice: next.legA.entryPrice,
+                  addedQty: 0,
+                }
+            : addWeightedPosition(0, 0, 0, restoreLegAU > 0 ? restoreLegAU : config.baseAmountU, currentPrice);
+
+        next.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
+        next.priorHedgeLossU = nextPriorHedgeLossU;
+        next.legA = {
+          ...next.legA,
+          amountU: restored.amountU,
+          qty: restored.qty,
+          entryPrice: restored.avgEntryPrice,
+          realizedCutLossU: preservedRealizedCutLossU,
+          debtAmountU: 0,
+          unrealizedPnlU: 0,
+          tag: 'NORMAL',
+        };
+        next.originalAEntryPrice = origAEntry;
+        next.legB = { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 };
+        next.currentNode = 0;
+        next.reachedOriginalAEntryPrice = false;
+        next.isPullingBack = false;
+        next.adverseExtremePrice = currentPrice;
+
+        return {
+          action: 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE',
+          nodeTriggered: prev.currentNode || 1,
+          nextState: next,
+          totalLegALossU: preservedRealizedCutLossU + nextPriorHedgeLossU,
+          orders: {
+            closeHedgeU: closedHedgeU,
+            restoreLegAU: restoreLegAU > 0 ? restoreLegAU : undefined,
+          },
+          reason: `纯两仓2B/2C回原价(${origAEntry.toFixed(4)})：原A量≤对冲量，平对冲${closedHedgeU}U(记入对冲止损+${realizedHedgeLossU.toFixed(2)}U，累计${nextPriorHedgeLossU.toFixed(2)}U)，保留原A砍仓亏${preservedRealizedCutLossU.toFixed(2)}U并补足原A ${restoreLegAU}U`,
+        };
+      }
+    }
+  }
+
+  // 继续向不利方向推进：仅执行 4 个砍仓/对冲节点 [1, 3, 5, 7]，跳过原 B 节点 [2, 4, 6]
+  const thresholds =
+    prev.side === 'LONG' ? config.longNodeThresholds : config.shortNodeThresholds;
+  const twoLegCutNodes = [1, 3, 5, 7];
+  const targetNode = twoLegCutNodes.find((n) => n > prev.currentNode);
+
+  if (targetNode !== undefined && !next.isPullingBack && origAEntry > 0) {
+    const threshold = thresholds[targetNode - 1];
+    if (isAdverseMove(prev.side, currentPrice, origAEntry, threshold)) {
+      next.currentNode = targetNode;
+      next.adverseExtremePrice = currentPrice;
+      next.originalAEntryPrice = origAEntry;
+
+      if (targetNode === 7) {
+        const cutU = next.legA.amountU;
+        const cutQty = next.legA.qty;
+        const actualCutLoss = Math.max(
+          0,
+          -calcDirectionalPnlU(prev.side, next.legA.entryPrice, cutQty, currentPrice)
+        );
+        next.legA.amountU = 0;
+        next.legA.qty = 0;
+        next.legA.unrealizedPnlU = 0;
+        next.legA.realizedCutLossU += actualCutLoss;
+        next.legA.debtAmountU = next.legA.realizedCutLossU;
+        next.legA.tag = 'ANTI_LIQ_HEDGE';
+
+        const hedgeAdded = addWeightedPosition(
+          next.hedge.amountU,
+          next.hedge.qty,
+          next.hedge.avgEntryPrice,
+          hedgeUnitU,
+          currentPrice
+        );
+        next.hedge.amountU = hedgeAdded.amountU;
+        next.hedge.qty = hedgeAdded.qty;
+        next.hedge.avgEntryPrice = hedgeAdded.avgEntryPrice;
+
+        return {
+          action: 'CUT_A_AND_OPEN_HEDGE',
+          nodeTriggered: 7,
+          nextState: next,
+          totalLegALossU: calcTotalLegALossU(next.legA) + priorHedgeLossU,
+          orders: {
+            cutLegAU: cutU,
+            cutLegAQty: cutQty,
+            openHedgeU: hedgeUnitU,
+            openHedgeQty: hedgeAdded.addedQty,
+          },
+          reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点7：原A归零(累计砍仓亏${next.legA.realizedCutLossU.toFixed(2)}U，历史对冲亏${priorHedgeLossU.toFixed(2)}U)，加开${hedgeUnitU}U反向对冲`,
+        };
+      }
+
+      const cutU = Math.min(next.legA.amountU, cutUnitU);
+      const cutRatio = next.legA.amountU > 0 ? cutU / next.legA.amountU : 0;
+      const cutQty = next.legA.qty * cutRatio;
+      const actualCutLoss = Math.max(
+        0,
+        -calcDirectionalPnlU(prev.side, next.legA.entryPrice, cutQty, currentPrice)
+      );
+      next.legA.amountU = round2(Math.max(0, next.legA.amountU - cutU));
+      next.legA.qty = Math.max(0, next.legA.qty - cutQty);
+      next.legA.realizedCutLossU += actualCutLoss;
+      next.legA.tag = 'ANTI_LIQ_HEDGE';
+
+      const hedgeAdded = addWeightedPosition(
+        next.hedge.amountU,
+        next.hedge.qty,
+        next.hedge.avgEntryPrice,
+        hedgeUnitU,
+        currentPrice
+      );
+      next.hedge.amountU = hedgeAdded.amountU;
+      next.hedge.qty = hedgeAdded.qty;
+      next.hedge.avgEntryPrice = hedgeAdded.avgEntryPrice;
+
+      return {
+        action: 'CUT_A_AND_OPEN_HEDGE',
+        nodeTriggered: targetNode,
+        nextState: next,
+        totalLegALossU: calcTotalLegALossU(next.legA) + priorHedgeLossU,
+        orders: {
+          cutLegAU: cutU,
+          cutLegAQty: cutQty,
+          openHedgeU: hedgeUnitU,
+          openHedgeQty: hedgeAdded.addedQty,
+        },
+        reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点${targetNode}：原A砍仓${cutU}U(实亏${actualCutLoss.toFixed(2)}U)并开/加${hedgeUnitU}U反向对冲（已关闭原B）`,
+      };
+    }
+  }
+
+  return {
+    action: 'HOLD',
+    nextState: next,
+    totalLegALossU: combinedDebtU,
+    orders: {},
+    reason: '纯两仓模式：当前价格未触发砍仓/对冲/回调解套/全平条件，保持现状',
   };
 }
 

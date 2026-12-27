@@ -69,6 +69,7 @@ export class MarketSimulator {
     private maxGlobalPnlPercent: number = 0;
     private pendingAutoOpens: Array<{ symbol: string; side: PositionSide; amount: number; extremePrice: number; pullbackPercent: number; mainEntryId: string }> = [];
     private lastReopenTimes: Record<string, number> = {};
+    private autoReopenHandledEntryIds: Set<string> = new Set(); // 防同一笔平仓并发重复触发自动复开
     private initialSyncCompleted: boolean = false;
     private pendingRealOpenProps: Record<string, Partial<Position>> = {};
     private amputatedSymbolsInCycle: Set<string> = new Set();
@@ -2037,6 +2038,7 @@ export class MarketSimulator {
                 return {
                     ...stratCfg,
                     autoReopenEnabled: globalCfg.autoReopenEnabled ?? stratCfg.autoReopenEnabled,
+                    unconditionalReopen: globalCfg.unconditionalReopen ?? stratCfg.unconditionalReopen,
                     reopenBullBearFilter: globalCfg.reopenBullBearFilter ?? stratCfg.reopenBullBearFilter,
                     reopenPullbackLimitPct: globalCfg.reopenPullbackLimitPct ?? stratCfg.reopenPullbackLimitPct,
                     reopenTakeProfitOnly: globalCfg.reopenTakeProfitOnly ?? stratCfg.reopenTakeProfitOnly,
@@ -2087,6 +2089,39 @@ export class MarketSimulator {
 
         if (!closedPos.triggerReason) {
             closedPos.triggerReason = closeReason;
+        }
+
+        // 基础防重入锁：防止同一笔平仓 entryId 并发/重复触发多单复开
+        const closedEntryId = closedPos.entryId ? String(closedPos.entryId) : '';
+        if (closedEntryId && this.autoReopenHandledEntryIds.has(closedEntryId)) {
+            this.addLog('INFO', `ℹ️ [平仓复开防重入] ${closedPos.symbol} (${closedEntryId}) 已触发过自动复开，跳过重复下单。`);
+            return;
+        }
+
+        const markReopenHandled = () => {
+            if (!closedEntryId) return;
+            this.autoReopenHandledEntryIds.add(closedEntryId);
+            if (this.autoReopenHandledEntryIds.size > 500) {
+                const oldest = this.autoReopenHandledEntryIds.values().next().value;
+                if (oldest) this.autoReopenHandledEntryIds.delete(oldest);
+            }
+        };
+
+        // 🚀 无条件复开快速通道：跳过全部 6 项门禁/熔断/止盈与历史归档检查，直接执行复开（仅保留防重入锁）
+        if (actionConfig.unconditionalReopen === true) {
+            markReopenHandled();
+            const bypassResult = checkAutoReopenRules(
+                closedPos,
+                actionConfig,
+                this.settings,
+                realPrice,
+                undefined,
+                0
+            );
+            this.addLog('SUCCESS', `⚡ [平仓后无条件复开放行] ${closedPos.symbol} ${closedPos.side} | 原因: ${bypassResult.reason} | 启动即时复开！`);
+            audioService.speak(`${closedPos.symbol.replace('USDT', '')}平仓后自动复开`, true);
+            this.reopenPosition(closedPos, `平仓后自动复开 [无条件复开 | ${closeReason}]`, { isNormalAutoReopen: true });
+            return;
         }
 
         let consecutiveLosses = 0;
@@ -2171,6 +2206,7 @@ export class MarketSimulator {
         );
 
         if (reopenResult.eligible) {
+            markReopenHandled();
             this.addLog('SUCCESS', `🔄 [平仓后自动复开放行] ${closedPos.symbol} ${closedPos.side} | 原因: ${reopenResult.reason} | 启动即时复开！`);
             audioService.speak(`${closedPos.symbol.replace('USDT', '')}平仓后自动复开`, true);
             this.reopenPosition(closedPos, `平仓后自动复开 [${closeReason}]`, { isNormalAutoReopen: true });
@@ -3793,6 +3829,34 @@ export class MarketSimulator {
                 parentOpenLog.current_amount = liveA.amount;
             }
             this.addTradeEvent(liveA, '补仓加码', execPrice, addQty, reason);
+        } else if (!liveA && !liveB && restoreToAmountU && restoreToAmountU > 0 && execPrice > 0) {
+            // 纯两仓模式节点 7（原 A 归零）回到原开仓价时，平对冲后直接重建满额原 A
+            this.openPosition(
+                symKey,
+                side,
+                restoreToAmountU,
+                execPrice,
+                undefined,
+                undefined,
+                undefined,
+                {
+                    isReopened: true,
+                    isUnshackled: true,
+                    triggerReason: reason,
+                }
+            );
+            const reopenedA = this.positions.find(
+                p => normalizeSymbol(p.symbol) === symKey && p.side === side && p.amount > 0 && !p.isBeingClosed && !p.mainPositionId
+            );
+            if (reopenedA) {
+                reopenedA.isHedged = false;
+                reopenedA.isUnshackled = true;
+                reopenedA.triggerReason = reason;
+                delete reopenedA.hedgeSignalTriggered;
+            }
+            this.syncPositionsToStorage(false);
+            this.emitUpdate(true);
+            return Boolean(reopenedA);
         }
 
         const target = liveA ?? (liveB && !promoteBToA ? liveB : null);
@@ -6300,6 +6364,7 @@ export class MarketSimulator {
                             Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
                         hedgeDrawdownRatioForFullClear:
                             Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                        disableLegB: Boolean(slCfg.staircaseDisableLegB),
                     },
                     amplitudeRange: {
                         minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
@@ -6522,6 +6587,7 @@ export class MarketSimulator {
                                 Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
                             hedgeDrawdownRatioForFullClear:
                                 Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                            disableLegB: Boolean(slCfg.staircaseDisableLegB),
                         },
                         amplitudeRange: {
                             minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,

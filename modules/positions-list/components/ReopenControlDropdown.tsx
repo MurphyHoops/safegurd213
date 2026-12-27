@@ -27,6 +27,7 @@ const DEFAULT_ACTION_CONFIG: ActionConfig = {
         autoRecoverMinutes: 30
     },
     autoReopenEnabled: false,
+    unconditionalReopen: false,
     reopenBullBearFilter: '1h_ema80',
     reopenPullbackLimitPct: 3.0,
     reopenTakeProfitOnly: true,
@@ -68,6 +69,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     // 同步复开配置到所有策略专属的 SCANNER_ACTION_CONFIG_* Key (如 SCANNER_ACTION_CONFIG_LIST1)
                     const reopenFields = {
                         autoReopenEnabled: next.autoReopenEnabled,
+                        unconditionalReopen: next.unconditionalReopen,
                         reopenBullBearFilter: next.reopenBullBearFilter,
                         reopenPullbackLimitPct: next.reopenPullbackLimitPct,
                         reopenTakeProfitOnly: next.reopenTakeProfitOnly,
@@ -125,6 +127,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
     }, []);
 
     const isEnabled = !!config.autoReopenEnabled;
+    const isUnconditional = !!config.unconditionalReopen;
 
     return (
         <div className="w-full max-w-[760px] mx-auto bg-[#0d1017] border border-indigo-500/50 rounded-xl shadow-2xl overflow-hidden flex flex-col font-sans select-none my-1 transition-all">
@@ -149,8 +152,22 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                 </div>
 
                 {/* 总开关与关闭按键 */}
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap justify-end">
                     <button
+                        type="button"
+                        onClick={() => updateConfig(p => ({ ...p, unconditionalReopen: !p.unconditionalReopen }))}
+                        title="开启后将旁路面板内全部 6 项复开限制/熔断/止盈门禁（原数值完整保留，关闭后立即恢复），仅保留基础防重入锁"
+                        className={`px-2.5 py-1 text-[10px] font-bold rounded-md transition-all flex items-center gap-1.5 border ${
+                            isUnconditional
+                                ? 'bg-amber-500 text-slate-950 border-amber-300 font-extrabold shadow-md shadow-amber-500/25'
+                                : 'bg-slate-800/90 text-slate-400 border-slate-700 hover:text-amber-300 hover:border-amber-500/50'
+                        }`}
+                    >
+                        <Zap size={11} className={isUnconditional ? 'text-slate-950 fill-slate-950' : 'text-amber-400/70'} />
+                        {isUnconditional ? '无条件复开：已开启' : '无条件复开（关闭全部限制）'}
+                    </button>
+                    <button
+                        type="button"
                         onClick={() => updateConfig(p => ({ ...p, autoReopenEnabled: !p.autoReopenEnabled }))}
                         className={`px-2.5 py-1 text-[10px] font-bold rounded-md transition-all flex items-center gap-1.5 border ${
                             isEnabled
@@ -175,6 +192,24 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
 
             {/* 2. 参数设置与风控门禁区 */}
             <div className="p-3 space-y-2.5 text-xs text-slate-200 bg-[#0d1017] max-h-[75vh] overflow-y-auto pb-8 custom-scrollbar">
+
+                {isUnconditional && (
+                    <div className="px-2.5 py-1.5 rounded-md bg-amber-950/50 border border-amber-500/60 text-amber-300 text-[10px] font-bold flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5">
+                            <Zap size={12} className="text-amber-400 shrink-0" />
+                            <span>
+                                {isEnabled
+                                    ? '已全部旁路（无条件复开生效中）— 原设置数值已完整保留，关闭后立即恢复'
+                                    : '已全部旁路（待开启右上角「复开策略已开启」后正式生效）— 原设置数值已完整保留'}
+                            </span>
+                        </span>
+                        <span className="text-[9px] font-mono bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 rounded shrink-0">
+                            仅保留防重入锁
+                        </span>
+                    </div>
+                )}
+
+                <div className={`space-y-2.5 transition-all ${isUnconditional ? 'opacity-45 grayscale pointer-events-none select-none' : ''}`} aria-disabled={isUnconditional}>
                 
                 {/* A. 趋势门禁 & 止盈门禁 */}
                 <div className="grid grid-cols-2 gap-2">
@@ -182,12 +217,13 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     <div className="p-2 rounded-md bg-slate-900/80 border border-slate-800 space-y-1">
                         <label className="text-[10px] font-bold text-slate-400 flex items-center justify-between">
                             <span>牛熊趋势门禁</span>
-                            <span className="text-[8px] text-indigo-400 font-mono">EMA 周期</span>
+                            <span className="text-[8px] text-indigo-400 font-mono">{isUnconditional ? '已旁路' : 'EMA 周期'}</span>
                         </label>
                         <select
+                            disabled={isUnconditional}
                             value={config.reopenBullBearFilter ?? '1h_ema80'}
                             onChange={e => updateConfig(p => ({ ...p, reopenBullBearFilter: e.target.value }))}
-                            className="w-full bg-slate-950 border border-slate-700 text-indigo-300 text-[10px] font-mono font-bold rounded px-1.5 py-1 outline-none focus:border-indigo-400"
+                            className="w-full bg-slate-950 border border-slate-700 text-indigo-300 text-[10px] font-mono font-bold rounded px-1.5 py-1 outline-none focus:border-indigo-400 disabled:cursor-not-allowed"
                         >
                             <option value="1h_ema80">1h EMA80 上多/下空</option>
                             <option value="1h_ema200">1h EMA200 强牛熊轴</option>
@@ -204,10 +240,11 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     <div className="p-2 rounded-md bg-slate-900/80 border border-slate-800 space-y-1 flex flex-col justify-between">
                         <label className="text-[10px] font-bold text-slate-400 flex items-center justify-between">
                             <span>平仓触发模式</span>
-                            <span className="text-[8px] text-emerald-400 font-mono">安全门禁</span>
+                            <span className="text-[8px] text-emerald-400 font-mono">{isUnconditional ? '已旁路' : '安全门禁'}</span>
                         </label>
                         <button
                             type="button"
+                            disabled={isUnconditional}
                             onClick={() => updateConfig(p => ({ ...p, reopenTakeProfitOnly: !(p.reopenTakeProfitOnly ?? true) }))}
                             className={`w-full py-1 rounded text-[10px] font-bold border transition-colors flex items-center justify-center gap-1 ${
                                 (config.reopenTakeProfitOnly ?? true)
@@ -229,11 +266,12 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     <div className="p-2 rounded-md bg-slate-900/80 border border-slate-800 space-y-1">
                         <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
                             <span>高点回调熔断 %</span>
-                            <span className="text-amber-300 font-mono font-bold">{config.reopenPullbackLimitPct ?? 3.0}%</span>
+                            <span className="text-amber-300 font-mono font-bold">{isUnconditional ? '已旁路' : `${config.reopenPullbackLimitPct ?? 3.0}%`}</span>
                         </div>
                         <div className="flex items-center gap-1">
                             <input
                                 type="number"
+                                disabled={isUnconditional}
                                 step="0.5"
                                 min="0.5"
                                 max="10"
@@ -246,6 +284,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                     <button
                                         key={v}
                                         type="button"
+                                        disabled={isUnconditional}
                                         onClick={() => updateConfig(p => ({ ...p, reopenPullbackLimitPct: v }))}
                                         className={`flex-1 py-0.5 rounded font-mono text-[8px] border ${
                                             (config.reopenPullbackLimitPct ?? 3.0) === v ? 'bg-amber-500/30 text-amber-300 border-amber-500/50 font-bold' : 'bg-slate-800 text-slate-500 border-slate-700'
@@ -265,13 +304,14 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     <div className="p-2 rounded-md bg-slate-900/80 border border-slate-800 space-y-1">
                         <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
                             <span>单币连亏熔断</span>
-                            <span className="text-red-400 font-mono font-bold">{config.reopenMaxConsecutiveLosses ?? 2} 次</span>
+                            <span className="text-red-400 font-mono font-bold">{isUnconditional ? '已旁路' : `${config.reopenMaxConsecutiveLosses ?? 2} 次`}</span>
                         </div>
                         <div className="flex gap-1 pt-0.5">
                             {[1, 2, 3, 5].map(cnt => (
                                 <button
                                     key={cnt}
                                     type="button"
+                                    disabled={isUnconditional}
                                     onClick={() => updateConfig(p => ({ ...p, reopenMaxConsecutiveLosses: cnt }))}
                                     className={`flex-1 py-1 rounded text-[9px] font-bold font-mono border ${
                                         (config.reopenMaxConsecutiveLosses ?? 2) === cnt 
@@ -297,6 +337,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                             <span className="text-[10px] font-bold text-emerald-400">做多 N天拉升极值限制</span>
                             <button
                                 type="button"
+                                disabled={isUnconditional}
                                 onClick={() => updateConfig(p => ({ ...p, reopenLongLimitEnabled: !(p.reopenLongLimitEnabled ?? true) }))}
                                 className={`px-2 py-0.5 rounded text-[8px] font-bold border transition-colors ${
                                     (config.reopenLongLimitEnabled ?? true)
@@ -304,7 +345,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                         : 'bg-slate-800 border-slate-700 text-slate-500'
                                 }`}
                             >
-                                {(config.reopenLongLimitEnabled ?? true) ? '已开启' : '已关闭'}
+                                {isUnconditional ? '已旁路' : ((config.reopenLongLimitEnabled ?? true) ? '已开启' : '已关闭')}
                             </button>
                         </div>
                         {(config.reopenLongLimitEnabled ?? true) && (
@@ -312,6 +353,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                 <span>做多在</span>
                                 <input
                                     type="number"
+                                    disabled={isUnconditional}
                                     min="1"
                                     max="30"
                                     value={config.reopenLongLimitDays ?? 3}
@@ -321,6 +363,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                 <span>天内已累计上涨达</span>
                                 <input
                                     type="number"
+                                    disabled={isUnconditional}
                                     step="1"
                                     min="1"
                                     max="500"
@@ -339,6 +382,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                             <span className="text-[10px] font-bold text-rose-400">做空 N天下跌极值限制</span>
                             <button
                                 type="button"
+                                disabled={isUnconditional}
                                 onClick={() => updateConfig(p => ({ ...p, reopenShortLimitEnabled: !(p.reopenShortLimitEnabled ?? true) }))}
                                 className={`px-2 py-0.5 rounded text-[8px] font-bold border transition-colors ${
                                     (config.reopenShortLimitEnabled ?? true)
@@ -346,7 +390,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                         : 'bg-slate-800 border-slate-700 text-slate-500'
                                 }`}
                             >
-                                {(config.reopenShortLimitEnabled ?? true) ? '已开启' : '已关闭'}
+                                {isUnconditional ? '已旁路' : ((config.reopenShortLimitEnabled ?? true) ? '已开启' : '已关闭')}
                             </button>
                         </div>
                         {(config.reopenShortLimitEnabled ?? true) && (
@@ -354,6 +398,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                 <span>做空在</span>
                                 <input
                                     type="number"
+                                    disabled={isUnconditional}
                                     min="1"
                                     max="30"
                                     value={config.reopenShortLimitDays ?? 3}
@@ -363,6 +408,7 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                                 <span>天内已累计下跌达</span>
                                 <input
                                     type="number"
+                                    disabled={isUnconditional}
                                     step="1"
                                     min="1"
                                     max="500"
@@ -376,13 +422,19 @@ export const ReopenInlineCard: React.FC<InlineProps> = ({ onClose }) => {
                     </div>
                 </div>
 
+                </div>
+
             </div>
 
             {/* 3. 底栏 */}
             <div className="p-2.5 bg-[#0a0c10] border-t border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
-                <div className="flex items-center gap-1.5 text-indigo-400 font-bold">
+                <div className={`flex items-center gap-1.5 font-bold ${isEnabled && isUnconditional ? 'text-amber-400' : 'text-indigo-400'}`}>
                     <CheckCircle2 size={12} />
-                    <span>自动开仓引擎联动有效 • 即时离场锁保护</span>
+                    <span>
+                        {isEnabled && isUnconditional
+                            ? '无条件复开生效中 • 全部 6 项限制已旁路 • 仅保留防重入锁'
+                            : '自动开仓引擎联动有效 • 即时离场锁保护'}
+                    </span>
                 </div>
                 {onClose && (
                     <button

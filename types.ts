@@ -440,6 +440,7 @@ export interface StopLossSettings {
     staircaseAmpMaxPct?: number; // 12根1H K线平均振幅上限阈值（默认 3.0%）
     staircaseNodeTriggerStartPct?: number; // 自适应档位亏损比后开始补仓/砍仓的起始比例（默认 4%）
     staircaseFourTierConfig?: FourTierVolatilityConfig; // 12根1H平均振幅4档动态参数配置
+    staircaseDisableLegB?: boolean; // 纯两仓模式：关闭原仓位B（默认 false，不影响现有三仓7节点模式）
     amputationEnabled: boolean;
     amputationTriggerProfit: number;
     amputationRatio: number;

@@ -23,6 +23,7 @@ const DEFAULT_CONFIG: ActionConfig = {
         autoRecoverMinutes: 30
     },
     autoReopenEnabled: false,
+    unconditionalReopen: false,
     reopenBullBearFilter: '1h_ema80',
     reopenPullbackLimitPct: 3.0,
     reopenTakeProfitOnly: true,

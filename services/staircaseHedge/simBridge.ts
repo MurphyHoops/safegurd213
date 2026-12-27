@@ -671,12 +671,14 @@ export class StaircaseSimBridge {
           snState.currentNode === 0 &&
           snState.legB.amountU <= 0 &&
           snState.hedge.amountU <= 0;
+        const hasCarriedDebt =
+          (snState.priorHedgeLossU ?? 0) > 0 || snState.legA.realizedCutLossU > 0;
         if (isFreshNode0 && legAPos.entryId) {
           nextTrackedLegAEntryId = legAPos.entryId;
         }
         snState = {
           ...snState,
-          ...(isFreshNode0 ? { originalAEntryPrice: Number(legAPos.entryPrice) } : {}),
+          ...(isFreshNode0 && !hasCarriedDebt ? { originalAEntryPrice: Number(legAPos.entryPrice) } : {}),
           legA: {
             ...snState.legA,
             qty: Number(legAPos.amount),
@@ -871,7 +873,7 @@ export class StaircaseSimBridge {
             reports.push(makeOrderReport(normSym, 'RESTORE_A', 'FAILED', 0, markPrice, 0, now, 'mergeBIntoMainA 失败'));
             break;
           }
-          if (d.orders.promoteBToA) {
+          if (d.orders.promoteBToA || (cfg.disableLegB && !legAPos && d.orders.restoreLegAU && d.orders.restoreLegAU > 0)) {
             const promotedA = params.actions
               .getLivePositions?.()
               .find(
@@ -1235,7 +1237,9 @@ export class StaircaseSimBridge {
           amountU: Math.round(calcPositionAmountU(mainPos, markPrice) * 100) / 100,
           entryPrice: Number(mainPos.entryPrice),
         },
-        originalAEntryPrice: Number(mainPos.entryPrice),
+        ...(((snState.priorHedgeLossU ?? 0) > 0 || snState.legA.realizedCutLossU > 0)
+          ? {}
+          : { originalAEntryPrice: Number(mainPos.entryPrice) }),
       };
     }
 
@@ -1487,6 +1491,9 @@ export class StaircaseSimBridge {
           }
 
           if (closeOk) {
+            if (cfg.disableLegB && !mainPos && d.orders.restoreLegAU && d.orders.restoreLegAU > 0) {
+              nextTrackedLegAEntryId = '';
+            }
             finalSn = d.nextState;
             events.push(`LIVE_NODE_${d.nodeTriggered}:${d.action}`);
             params.onLog?.('SUCCESS', `[阶梯防爆实盘] ${normSym} ${d.reason}`);

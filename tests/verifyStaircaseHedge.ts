@@ -21,6 +21,7 @@ import {
   calcTotalLegALossU,
   createInitialSevenNodeState,
   runStaircaseTick,
+  stepStaircaseCycle,
 } from '../services/staircaseHedge/sevenNodeCycle';
 import {
   DEFAULT_FOUR_TIER_VOLATILITY_CONFIG,
@@ -2060,6 +2061,115 @@ async function runStaircaseHedgeVerification() {
     }
   }
   console.log('✅ 测试 15 通过：实盘平仓 quantity、跳节点 OPEN_B+ADD_B 放行、实盘 tradeLogs 分级与 STR_ 去重全部通过');
+
+  // ------------------------------------------------------------------
+  // 16. 纯两仓阶梯对冲模式（disableLegB: true）全路径验证
+  // ------------------------------------------------------------------
+  console.log('\n[测试 16] 纯两仓模式（关闭原仓位B）：跳过B节点、2A盈利解套、2B/2C回原价记总账、二轮对冲覆盖总账与多空对称验证...');
+  const twoLegCfg = {
+    ...DEFAULT_STAIRCASE_CONFIG,
+    disableLegB: true,
+    baseAmountU: 100,
+    profitBufferRatio: 0.05,
+    hedgeDrawdownRatioForFullClear: 0.05,
+  };
+
+  // 16A: 急跌至 88（跨过节点 1/2/3/4/5），原 B 必须始终为 0，仅执行 1/3/5
+  let tl = createInitialSevenNodeState({ side: 'LONG', baseAmountU: 100, entryPrice: 100 });
+  const tlJump = runStaircaseTick(tl, 88, twoLegCfg);
+  assert.equal(tlJump.nextState.currentNode, 5);
+  assert.equal(tlJump.nextState.legB.amountU, 0, '纯两仓模式严禁开启原仓位B');
+  assert.ok(!tlJump.actions.includes('OPEN_B_SUBLEDGER') && !tlJump.actions.includes('ADD_TO_B_SUBLEDGER'));
+  assert.equal(tlJump.nextState.legA.amountU, 25);
+  assert.equal(tlJump.nextState.hedge.amountU, 75);
+
+  // 16B: 分支 2A（原A量 > 对冲量）-> 盈利 > |对冲亏损|×1.05 解套，不记入 priorHedgeLossU
+  let tl2A = createInitialSevenNodeState({ side: 'LONG', baseAmountU: 100, entryPrice: 100 });
+  tl2A = runStaircaseTick(tl2A, 96, twoLegCfg).nextState; // node 1: A=75U(0.75qty@100), H=25U(~0.2604qty@96)
+  assert.equal(tl2A.currentNode, 1);
+  assert.ok(tl2A.legA.qty > tl2A.hedge.qty, '节点1后原A数量应大于对冲数量');
+  // 价回 101 时：A浮盈=0.75U，H浮亏=0.2604*5=1.30U -> 未达标 HOLD
+  const tl2AHold = stepStaircaseCycle(tl2A, 101, twoLegCfg);
+  assert.equal(tl2AHold.action, 'HOLD');
+  // 价涨至 103 时：A浮盈=2.25U，H浮亏=0.2604*7=1.8229U，required=1.914U -> 2.25 > 1.914 触发 2A！
+  const tl2AUnwind = stepStaircaseCycle(tl2A, 103, twoLegCfg);
+  assert.equal(tl2AUnwind.action, 'UNWIND_HEDGE_AND_RESTORE_NORMAL');
+  assert.equal(tl2AUnwind.nextState.hedge.amountU, 0);
+  assert.equal(tl2AUnwind.nextState.legA.amountU, 100);
+  assert.equal(tl2AUnwind.nextState.legA.tag, 'NORMAL');
+  assert.equal(tl2AUnwind.nextState.priorHedgeLossU || 0, 0, '2A解套不得把本次对冲亏损记入总账');
+  assert.equal(tl2AUnwind.orders.restoreLegAU, 25);
+
+  // 16C: 分支 2B（原A量 < 对冲量）回原A开仓价 -> 平对冲记入 priorHedgeLossU，保留原A砍仓亏损，补足原A
+  let tl2B = createInitialSevenNodeState({ side: 'LONG', baseAmountU: 100, entryPrice: 100 });
+  tl2B = runStaircaseTick(tl2B, 96, twoLegCfg).nextState; // node 1: cut 25U (loss 1.0U), H=25U@96
+  tl2B = runStaircaseTick(tl2B, 92, twoLegCfg).nextState; // node 3: cut 25U (loss 2.0U), H=50U
+  assert.ok(tl2B.legA.qty < tl2B.hedge.qty, '节点3后原A数量应小于对冲数量');
+  const cutLossBefore2B = tl2B.legA.realizedCutLossU;
+  assert.ok(Math.abs(cutLossBefore2B - 3.0) < 1e-6);
+  // 价仅回到 99（未达 100）：应 HOLD
+  assert.equal(stepStaircaseCycle(tl2B, 99, twoLegCfg).action, 'HOLD');
+  // 价回到原A开仓价 100：触发 2B 平对冲并补足原A
+  const tl2BUnwind = stepStaircaseCycle(tl2B, 100, twoLegCfg);
+  assert.equal(tl2BUnwind.action, 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE');
+  assert.equal(tl2BUnwind.nextState.hedge.amountU, 0);
+  assert.equal(tl2BUnwind.nextState.legA.amountU, 100);
+  assert.equal(tl2BUnwind.nextState.legA.tag, 'NORMAL');
+  assert.ok((tl2BUnwind.nextState.priorHedgeLossU || 0) > 2.5, '2B回原价必须将对冲止损记入总账');
+  assert.ok(Math.abs(tl2BUnwind.nextState.legA.realizedCutLossU - cutLossBefore2B) < 1e-6, '2B必须保留上一轮原A已实现砍仓亏损');
+
+  // 16D: 二次启动对冲，必须覆盖 (新一轮原A亏 + 上一轮原A砍仓亏 + 历史对冲止损总账) × 1.05 才允许回调全平，且全平后总账清零
+  const carriedPriorHedge = tl2BUnwind.nextState.priorHedgeLossU || 0;
+  let tlRound2 = runStaircaseTick(tl2BUnwind.nextState, 84, twoLegCfg).nextState; // node 7: A=0, H=100U
+  assert.equal(tlRound2.currentNode, 7);
+  assert.equal(tlRound2.legA.amountU, 0);
+  assert.ok(Math.abs((tlRound2.priorHedgeLossU || 0) - carriedPriorHedge) < 1e-6);
+  const totalDebtRound2 = calcTotalLegALossU(tlRound2.legA) + (tlRound2.priorHedgeLossU || 0);
+  assert.ok(totalDebtRound2 > carriedPriorHedge + cutLossBefore2B);
+  // 冲高盈利但尚未覆盖全部总账（仅刚好 > 原A亏损但不 > 总账）不得提前清仓
+  const justShortPrice = tlRound2.hedge.avgEntryPrice - ((calcTotalLegALossU(tlRound2.legA) * 1.06) / tlRound2.hedge.qty);
+  const r2PeakShort = stepStaircaseCycle(tlRound2, justShortPrice, twoLegCfg);
+  assert.equal(r2PeakShort.action, 'HOLD');
+  const r2PullShort = stepStaircaseCycle(r2PeakShort.nextState, justShortPrice + 1, twoLegCfg);
+  assert.equal(r2PullShort.action, 'HOLD', '对冲盈利未覆盖历史对冲止损总账时严禁全平');
+  // 继续冲高覆盖总账后再回调 >= 5% -> 全平并清零总账
+  const deepWinPrice = tlRound2.hedge.avgEntryPrice - (((totalDebtRound2 * 1.2) / tlRound2.hedge.qty));
+  const r2PeakWin = stepStaircaseCycle(tlRound2, deepWinPrice, twoLegCfg);
+  const deepPullPrice = deepWinPrice + (tlRound2.hedge.avgEntryPrice - deepWinPrice) * 0.08;
+  const r2Clear = stepStaircaseCycle(r2PeakWin.nextState, deepPullPrice, twoLegCfg);
+  assert.equal(r2Clear.action, 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT');
+  assert.equal(r2Clear.nextState.priorHedgeLossU || 0, 0, '全平重建后历史对冲止损总账必须清零');
+  assert.equal(r2Clear.nextState.legA.realizedCutLossU, 0);
+
+  // 16E: 分支 2C（原A量 === 对冲量）归入回原A开仓价平对冲补足
+  const tl2C = createInitialSevenNodeState({ side: 'LONG', baseAmountU: 100, entryPrice: 100 });
+  tl2C.currentNode = 3;
+  tl2C.legA = { amountU: 50, qty: 0.5, entryPrice: 100, realizedCutLossU: 2, unrealizedPnlU: 0, debtAmountU: 0, tag: 'ANTI_LIQ_HEDGE' };
+  tl2C.hedge = { amountU: 50, qty: 0.5, avgEntryPrice: 94, pnlU: 0, peakProfitU: 0 };
+  assert.equal(stepStaircaseCycle(tl2C, 99.5, twoLegCfg).action, 'HOLD');
+  const tl2CUnwind = stepStaircaseCycle(tl2C, 100, twoLegCfg);
+  assert.equal(tl2CUnwind.action, 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE');
+  assert.ok(Math.abs((tl2CUnwind.nextState.priorHedgeLossU || 0) - 3.0) < 1e-6);
+
+  // 16F: 节点 7（原A=0）回到原A开仓价 100 -> 平对冲、补足 100U 原A
+  const tl7Bounce = stepStaircaseCycle(tlRound2, 100, twoLegCfg);
+  assert.equal(tl7Bounce.action, 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE');
+  assert.equal(tl7Bounce.nextState.legA.amountU, 100);
+  assert.equal(tl7Bounce.orders.restoreLegAU, 100);
+
+  // 16G: 做空对称验证（注意做空上涨时 25U 对冲买到币数更少：节点3仍为 原A量>对冲量[2A]，推进到节点5后原A量<对冲量[2B]，回原开仓价 <= 100 触发）
+  let tlShort = createInitialSevenNodeState({ side: 'SHORT', baseAmountU: 100, entryPrice: 100 });
+  tlShort = runStaircaseTick(tlShort, 104, twoLegCfg).nextState;
+  tlShort = runStaircaseTick(tlShort, 108, twoLegCfg).nextState;
+  assert.ok(tlShort.legA.qty > tlShort.hedge.qty, '做空节点3后因币价上涨，25U对冲币数少于原A剩余币数，属于2A区间');
+  tlShort = runStaircaseTick(tlShort, 112, twoLegCfg).nextState; // node 5: A=0.25qty < H≈0.695qty
+  assert.ok(tlShort.legA.qty < tlShort.hedge.qty, '做空节点5后原A数量小于对冲数量，进入2B区间');
+  assert.equal(tlShort.legB.amountU, 0);
+  assert.equal(stepStaircaseCycle(tlShort, 101, twoLegCfg).action, 'HOLD');
+  const tlShortUnwind = stepStaircaseCycle(tlShort, 100, twoLegCfg);
+  assert.equal(tlShortUnwind.action, 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE');
+  assert.ok((tlShortUnwind.nextState.priorHedgeLossU || 0) > 0);
+  console.log('✅ 测试 16 通过：纯两仓模式全部规则（跳过原B、2A/2B/2C、历史对冲止损+砍仓亏损总账、节点7回原价重建、做空对称）验证通过');
 
   console.log('\n🎉 ALL_STAIRCASE_HEDGE_TESTS_PASSED');
 }

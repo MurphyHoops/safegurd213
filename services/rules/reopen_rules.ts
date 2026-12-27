@@ -38,6 +38,15 @@ export function checkAutoReopenRules(
         return { eligible: false, reason: '单币平仓后循环复开未开启' };
     }
 
+    // 1.5 无条件复开总开关：直接旁路以下全部 6 项限制/熔断/止盈门禁
+    if (actionConfig.unconditionalReopen === true) {
+        return {
+            eligible: true,
+            reason: '无条件复开已开启（已旁路全部复开限制/熔断/止盈条件校验）',
+            side: closedPosition.side
+        };
+    }
+
     // 2. 仅限止盈平仓校验
     const takeProfitOnly = actionConfig.reopenTakeProfitOnly ?? true;
     const isPnLPositive = (closedPosition.unrealizedPnL || 0) >= 0 || (closedPosition.unrealizedPnLPercentage || 0) >= 0;

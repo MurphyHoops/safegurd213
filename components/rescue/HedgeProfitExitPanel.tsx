@@ -280,6 +280,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   runtimeStatus,
 }) => {
   const enabled = Boolean(settings.staircaseAntiLiqEnabled);
+  const disableLegB = Boolean(settings.staircaseDisableLegB);
   const polledStatus = useStaircaseLiveStatus(enabled && !runtimeStatus);
   const liveStatus = runtimeStatus ?? polledStatus;
 
@@ -476,6 +477,45 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             >
               {dirBadge.label}
             </span>
+          </div>
+
+          {/* 独立开关：关闭原仓位B（纯两仓模式，默认关闭） */}
+          <div className={`rounded border px-2 py-1.5 space-y-1 transition-colors ${
+            disableLegB
+              ? 'bg-amber-950/35 border-amber-500/50'
+              : 'bg-slate-950/60 border-slate-700/50'
+          }`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={`text-[10px] font-bold ${disableLegB ? 'text-amber-300' : 'text-slate-300'}`}>
+                关闭原仓位B（纯两仓模式）
+              </span>
+              <button
+                type="button"
+                onClick={() => onChange('staircaseDisableLegB', !disableLegB)}
+                className={`w-8 h-4 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                  disableLegB ? 'bg-amber-500' : 'bg-slate-700'
+                }`}
+                title="开启后仅保留原仓位A与防爆对冲仓（不开原仓位B）；默认关闭，保持原有三仓7节点模式不变"
+              >
+                <div
+                  className={`w-3 h-3 bg-white rounded-full shadow transition-transform ${
+                    disableLegB ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+            <div className="text-[9px] leading-relaxed text-slate-400">
+              {disableLegB ? (
+                <div className="space-y-0.5 text-amber-200/90">
+                  <div>• 已开启纯两仓模式：仅执行 4 档砍仓/对冲（跳过原B节点 2/4/6）。</div>
+                  <div>• 2A（原A量&gt;对冲量）：原A盈利 &gt; |对冲亏损|×(1+{profitBufferPct}%) 时平对冲并补足原A（不记对冲止损总账）。</div>
+                  <div>• 2B/2C（原A量≤对冲量）：回到原A开仓价平对冲并补足原A，保留原A砍仓亏损并累加对冲止损总账。</div>
+                  <div>• 对冲盈利覆盖 (原A亏损+历史对冲止损)×(1+{profitBufferPct}%) 且回撤达 {hedgeDrawdownPct}% 时全平清零总账（正常盈利平仓自动清零）。</div>
+                </div>
+              ) : (
+                <span>默认关闭：保持现有三仓 7 节点模式（原仓位A + 对冲仓 + 原仓位B）完全不变。</span>
+              )}
+            </div>
           </div>
 
           {/* 节点 7 清仓阈值 + 最大换仓轮次 */}

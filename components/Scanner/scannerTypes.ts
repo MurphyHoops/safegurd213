@@ -498,6 +498,7 @@ export interface ActionConfig {
 
     // 单币平仓后循环复开配置 (Continuous Auto-Reopen Cycling)
     autoReopenEnabled?: boolean;
+    unconditionalReopen?: boolean; // 无条件复开（关闭全部6项复开限制/熔断/止盈门禁，默认 false）
     reopenBullBearFilter?: string; // e.g. '1h_ema80', '1h_ema200', '4h_ema80', '15m_ema80', 'OFF'
     reopenPullbackLimitPct?: number; // e.g. 3.0 %
     reopenTakeProfitOnly?: boolean; // e.g. true

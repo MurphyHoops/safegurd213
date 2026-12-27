@@ -1,389 +1,55 @@
 {
-  "updatedAt": 1798295198396,
-  "updatedTimeStr": "2026-12-26T14:26:38.396Z",
+  "updatedAt": 1798337421597,
+  "updatedTimeStr": "2026-12-27T02:10:21.597Z",
   "clearedAt": 0,
   "positions": [
     {
-      "symbol": "APT",
-      "side": "SHORT",
-      "amount": 292.0987293705272,
-      "initialAmount": 292.0987293705272,
-      "entryPrice": 0.34235,
-      "markPrice": 0.34365,
-      "liquidationPrice": 0.513525,
-      "unrealizedPnL": -0.3797283481816922,
-      "unrealizedPnLPercentage": -0.37972834818169227,
-      "entryId": "1798280211627_4uyec8f",
-      "entryTime": 1798280211627,
-      "signalCandle": {
-        "open": 0.34235,
-        "close": 0.34235,
-        "high": 0.3457735,
-        "low": 0.33892649999999996,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.3594675,
-        "ema20": 0.376585,
-        "ema40": 0.41081999999999996,
-        "ema80": 0.47928999999999994
-      },
-      "ema10Cross20Price": 0.376585,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·平仓后续开] 24H跌幅 -4.3%（设定 1%~不封顶） ｜ 8AM跌幅 -3.2%（设定 1%~不封顶） ｜ 24H高点跌 -5.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·平仓后续开] 24H跌幅 -4.3%（设定 1%~不封顶） ｜ 8AM跌幅 -3.2%（设定 1%~不封顶） ｜ 24H高点跌 -5.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": true,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 平仓后续开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.34235,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-4.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-3.2%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-5.5%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·平仓后续开] 24H跌幅 -4.3%（设定 1%~不封顶） ｜ 8AM跌幅 -3.2%（设定 1%~不封顶） ｜ 24H高点跌 -5.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.5111727763984151,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "ETC",
-      "side": "SHORT",
-      "amount": 20.53177291859152,
-      "initialAmount": 20.53177291859152,
-      "entryPrice": 4.8705,
-      "markPrice": 4.890499999999999,
-      "liquidationPrice": 7.30575,
-      "unrealizedPnL": -0.4106354583718217,
-      "unrealizedPnLPercentage": -0.41063545837182164,
-      "entryId": "1798280211629_q462w4u",
-      "entryTime": 1798280211629,
-      "signalCandle": {
-        "open": 4.8705,
-        "close": 4.8705,
-        "high": 4.919205,
-        "low": 4.821795,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 5.114025,
-        "ema20": 5.35755,
-        "ema40": 5.8446,
-        "ema80": 6.8187
-      },
-      "ema10Cross20Price": 5.35755,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·平仓后续开] 24H跌幅 -3.9%（设定 1%~不封顶） ｜ 8AM跌幅 -2.6%（设定 1%~不封顶） ｜ 24H高点跌 -5.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·平仓后续开] 24H跌幅 -3.9%（设定 1%~不封顶） ｜ 8AM跌幅 -2.6%（设定 1%~不封顶） ｜ 24H高点跌 -5.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": true,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 平仓后续开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 4.8705,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-3.9%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-2.6%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-5.0%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·平仓后续开] 24H跌幅 -3.9%（设定 1%~不封顶） ｜ 8AM跌幅 -2.6%（设定 1%~不封顶） ｜ 24H高点跌 -5.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.11292475105224549,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "CRV",
-      "side": "SHORT",
-      "amount": 714.5409074669524,
-      "initialAmount": 714.5409074669524,
-      "entryPrice": 0.13995000000000002,
-      "markPrice": 0.14045000000000002,
-      "liquidationPrice": 0.20992500000000003,
-      "unrealizedPnL": -0.3572704537334765,
-      "unrealizedPnLPercentage": -0.3572704537334765,
-      "entryId": "1798280211631_z09i5tv",
-      "entryTime": 1798280211631,
-      "signalCandle": {
-        "open": 0.13995000000000002,
-        "close": 0.13995000000000002,
-        "high": 0.14134950000000002,
-        "low": 0.13855050000000002,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.14694750000000004,
-        "ema20": 0.15394500000000003,
-        "ema40": 0.16794,
-        "ema80": 0.19593000000000002
-      },
-      "ema10Cross20Price": 0.15394500000000003,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·平仓后续开] 24H高点跌 -1.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·平仓后续开] 24H高点跌 -1.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": true,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 平仓后续开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.13995000000000002,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-1.0%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·平仓后续开] 24H高点跌 -1.0%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 1.8220793140407459,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "THETA",
-      "side": "SHORT",
-      "amount": 902.1199819576003,
-      "initialAmount": 902.1199819576003,
-      "entryPrice": 0.11085,
-      "markPrice": 0.11105000000000001,
-      "liquidationPrice": 0.166275,
-      "unrealizedPnL": -0.18042399639152523,
-      "unrealizedPnLPercentage": -0.18042399639152523,
-      "entryId": "1798280211633_zfxi4h9",
-      "entryTime": 1798280211633,
-      "signalCandle": {
-        "open": 0.11085,
-        "close": 0.11085,
-        "high": 0.1119585,
-        "low": 0.1097415,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.11639250000000001,
-        "ema20": 0.12193500000000002,
-        "ema40": 0.13302,
-        "ema80": 0.15519
-      },
-      "ema10Cross20Price": 0.12193500000000002,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·平仓后续开] 24H跌幅 -2.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·平仓后续开] 24H跌幅 -2.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": true,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 平仓后续开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.11085,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-2.6%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.2%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.3%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·平仓后续开] 24H跌幅 -2.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.3157419936851629,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "MELANIA",
+      "symbol": "MOCA",
       "side": "LONG",
-      "amount": 2333.9946318123466,
-      "initialAmount": 2333.9946318123466,
-      "entryPrice": 0.042845,
-      "markPrice": 0.042855000000000004,
-      "liquidationPrice": 0.0214225,
-      "unrealizedPnL": 0.023339946318130612,
-      "unrealizedPnLPercentage": 0.023339946318130616,
-      "entryId": "1798280213191_d8s7a70",
-      "entryTime": 1798280213191,
+      "amount": 5175.983436853002,
+      "initialAmount": 20703.933747412008,
+      "entryPrice": 0.00483,
+      "markPrice": 0.004698,
+      "liquidationPrice": 0.002415,
+      "unrealizedPnL": -0.6832298136645971,
+      "unrealizedPnLPercentage": -2.7329192546583885,
+      "entryId": "1798297958365_88pw2l5",
+      "entryTime": 1798297958365,
       "signalCandle": {
-        "open": 0.042845,
-        "close": 0.042845,
-        "high": 0.043273450000000005,
-        "low": 0.04241655,
+        "open": 0.00483,
+        "close": 0.00483,
+        "high": 0.0048783,
+        "low": 0.0047817,
         "amplitude": 0.02
       },
       "entryEmas": {
-        "ema10": 0.040702749999999996,
-        "ema20": 0.038560500000000004,
-        "ema40": 0.034276,
-        "ema80": 0.025707
+        "ema10": 0.0045885,
+        "ema20": 0.004347,
+        "ema40": 0.0038640000000000002,
+        "ema80": 0.002898
       },
-      "ema10Cross20Price": 0.038560500000000004,
+      "ema10Cross20Price": 0.004347,
       "leverage": 20,
       "strategyId": "strat-1",
       "isManual": false,
-      "reason": "[列表1·平仓后续开] 24H低点涨 +1.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期低点反弹(300天周期)",
-      "triggerReason": "[列表1·平仓后续开] 24H低点涨 +1.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期低点反弹(300天周期)",
-      "isReopened": true,
+      "reason": "[列表1·立即开] 24H涨幅 +5.9%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)",
+      "triggerReason": "[列表1·立即开] 24H涨幅 +5.9%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)",
+      "isReopened": false,
       "signalDetails": {
         "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 平仓后续开",
+        "sourceLabel": "列表1 · 立即开",
         "direction": "LONG",
         "mode": "OR",
-        "triggerPrice": 0.04283,
+        "triggerPrice": 0.00483,
         "conditions": [
           {
             "category": "TREND",
-            "label": "24H低点涨",
-            "actualText": "+1.5%",
+            "label": "24H涨幅",
+            "actualText": "+5.9%",
             "ruleText": "1%~不封顶"
           }
         ],
         "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
           {
             "category": "UPSTREAM",
             "label": "回溯周期低点反弹",
@@ -391,2148 +57,264 @@
             "ruleText": "距极值≤50%"
           }
         ],
-        "reason": "[列表1·平仓后续开] 24H低点涨 +1.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期低点反弹(300天周期)"
+        "reason": "[列表1·立即开] 24H涨幅 +5.9%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)"
       },
       "sourceChannel": "SCANNER_TERMINAL",
       "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.8052281479752552,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "PROVE",
-      "side": "SHORT",
-      "amount": 993.5419771485347,
-      "initialAmount": 993.5419771485347,
-      "entryPrice": 0.10064999999999999,
-      "markPrice": 0.10145000000000001,
-      "liquidationPrice": 0.15097499999999997,
-      "unrealizedPnL": -0.7948335817188505,
-      "unrealizedPnLPercentage": -0.7948335817188505,
-      "entryId": "1798280458706_zw7kzlm",
-      "entryTime": 1798280458706,
-      "signalCandle": {
-        "open": 0.10064999999999999,
-        "close": 0.10064999999999999,
-        "high": 0.1016565,
-        "low": 0.09964349999999998,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.1056825,
-        "ema20": 0.110715,
-        "ema40": 0.12077999999999998,
-        "ema80": 0.14090999999999998
-      },
-      "ema10Cross20Price": 0.110715,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -4.4%（设定 1%~不封顶） ｜ 8AM跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -4.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -4.4%（设定 1%~不封顶） ｜ 8AM跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -4.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.10064999999999999,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-4.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.1%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-4.8%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -4.4%（设定 1%~不封顶） ｜ 8AM跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -4.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.546448087431689,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798294301466
-    },
-    {
-      "symbol": "AVNT",
-      "side": "SHORT",
-      "amount": 1883.4165175628589,
-      "initialAmount": 1883.4165175628589,
-      "entryPrice": 0.053095,
-      "markPrice": 0.053585,
-      "liquidationPrice": 0.0796425,
-      "unrealizedPnL": -0.9228740936057959,
-      "unrealizedPnLPercentage": -0.922874093605796,
-      "entryId": "1798280458711_iwz3p8b",
-      "entryTime": 1798280458711,
-      "signalCandle": {
-        "open": 0.053095,
-        "close": 0.053095,
-        "high": 0.053625950000000006,
-        "low": 0.05256405,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.05574975000000001,
-        "ema20": 0.058404500000000005,
-        "ema40": 0.063714,
-        "ema80": 0.074333
-      },
-      "ema10Cross20Price": 0.058404500000000005,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.7%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.7%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.053095,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-2.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.7%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.7%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.32959789057350325,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "TURBO",
-      "side": "SHORT",
-      "amount": 215912.7712404189,
-      "initialAmount": 215912.7712404189,
-      "entryPrice": 0.00046314999999999995,
-      "markPrice": 0.00046205,
-      "liquidationPrice": 0.000694725,
-      "unrealizedPnL": 0.23750404836445485,
-      "unrealizedPnLPercentage": 0.23750404836445485,
-      "entryId": "1798280458713_vxkz7bx",
-      "entryTime": 1798280458713,
-      "signalCandle": {
-        "open": 0.00046314999999999995,
-        "close": 0.00046314999999999995,
-        "high": 0.00046778149999999997,
-        "low": 0.00045851849999999994,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.00048630749999999996,
-        "ema20": 0.000509465,
-        "ema40": 0.00055578,
-        "ema80": 0.0006484099999999999
-      },
-      "ema10Cross20Price": 0.000509465,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.00046305,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-2.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.5%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -2.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.5%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.6369426751592219,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "XVG",
-      "side": "SHORT",
-      "amount": 67362.74840013472,
-      "initialAmount": 67362.74840013472,
-      "entryPrice": 0.0014845000000000001,
-      "markPrice": 0.0014789999999999998,
-      "liquidationPrice": 0.0022267500000000004,
-      "unrealizedPnL": 0.3704951162007609,
-      "unrealizedPnLPercentage": 0.3704951162007609,
-      "entryId": "1798280458716_kvxoco2",
-      "entryTime": 1798280458716,
-      "signalCandle": {
-        "open": 0.0014845000000000001,
-        "close": 0.0014845000000000001,
-        "high": 0.0014993450000000002,
-        "low": 0.001469655,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.0015587250000000002,
-        "ema20": 0.0016329500000000002,
-        "ema40": 0.0017814,
-        "ema80": 0.0020783
-      },
-      "ema10Cross20Price": 0.0016329500000000002,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -2.3%（设定 1%~不封顶） ｜ 24H高点跌 -6.7%（设定 1%~不封顶） ｜ 8AM高点跌 -6.7%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -2.3%（设定 1%~不封顶） ｜ 24H高点跌 -6.7%（设定 1%~不封顶） ｜ 8AM高点跌 -6.7%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.0014845000000000001,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-2.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-6.7%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-6.7%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -2.3%（设定 1%~不封顶） ｜ 24H高点跌 -6.7%（设定 1%~不封顶） ｜ 8AM高点跌 -6.7%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.9767598518019662,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "CT",
-      "side": "SHORT",
-      "amount": 499.13483295620915,
-      "initialAmount": 665.5131106082789,
-      "entryPrice": 0.15026,
-      "markPrice": 0.155545,
-      "liquidationPrice": 0.22539,
-      "unrealizedPnL": -2.6379275921735577,
-      "unrealizedPnLPercentage": -3.5172367895647443,
-      "entryId": "1798280459846_ndusf62",
-      "entryTime": 1798280459846,
-      "signalCandle": {
-        "open": 0.15026,
-        "close": 0.15026,
-        "high": 0.1517626,
-        "low": 0.1487574,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.15777300000000002,
-        "ema20": 0.16528600000000002,
-        "ema40": 0.180312,
-        "ema80": 0.210364
-      },
-      "ema10Cross20Price": 0.16528600000000002,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H高点跌 -1.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H高点跌 -1.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.15026,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-1.6%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H高点跌 -1.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
+      "_lastKlinePeakCheck": 1798337418423,
       "variableTrailingWasEnabled": false,
       "variableTrailingActivated": false,
       "isOrphanHedge": false,
       "cumulativeAmputationLoss": 0,
       "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 75,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798282909120,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "maxPnLPercent": 0.1796885398642303
-    },
-    {
-      "symbol": "ORDER",
-      "side": "SHORT",
-      "amount": 5155.968032998195,
-      "initialAmount": 5155.968032998195,
-      "entryPrice": 0.019395000000000003,
-      "markPrice": 0.01925,
-      "liquidationPrice": 0.029092500000000004,
-      "unrealizedPnL": 0.7476153647847525,
-      "unrealizedPnLPercentage": 0.7476153647847525,
-      "entryId": "1798280459848_m4bijd9",
-      "entryTime": 1798280459848,
-      "signalCandle": {
-        "open": 0.019395000000000003,
-        "close": 0.019395000000000003,
-        "high": 0.019588950000000004,
-        "low": 0.01920105,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.020364750000000004,
-        "ema20": 0.021334500000000003,
-        "ema40": 0.023274000000000003,
-        "ema80": 0.027153000000000004
-      },
-      "ema10Cross20Price": 0.021334500000000003,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -1.5%（设定 1%~不封顶） ｜ 24H高点跌 -5.6%（设定 1%~不封顶） ｜ 8AM高点跌 -5.6%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -1.5%（设定 1%~不封顶） ｜ 24H高点跌 -5.6%（设定 1%~不封顶） ｜ 8AM高点跌 -5.6%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.019395000000000003,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.5%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-5.6%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-5.6%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -1.5%（设定 1%~不封顶） ｜ 24H高点跌 -5.6%（设定 1%~不封顶） ｜ 8AM高点跌 -5.6%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.902294405774692,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "ANIME",
-      "side": "SHORT",
-      "amount": 24685.262898049863,
-      "initialAmount": 49370.525796099726,
-      "entryPrice": 0.0020255,
-      "markPrice": 0.0020525,
-      "liquidationPrice": 0.00303825,
-      "unrealizedPnL": -0.6665020982473491,
-      "unrealizedPnLPercentage": -1.3330041964946981,
-      "entryId": "1798280459851_5kxjnla",
-      "entryTime": 1798280459851,
-      "signalCandle": {
-        "open": 0.0020255,
-        "close": 0.0020255,
-        "high": 0.002045755,
-        "low": 0.002005245,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.002126775,
-        "ema20": 0.00222805,
-        "ema40": 0.0024305999999999998,
-        "ema80": 0.0028356999999999996
-      },
-      "ema10Cross20Price": 0.00222805,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -1.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -1.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.0020255,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.6%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -1.4%（设定 1%~不封顶） ｜ 24H高点跌 -3.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cost_usdt": 50,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798281846249,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "maxPnLPercent": 0.320908417674648,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "MANTA",
-      "side": "SHORT",
-      "amount": 3233.1070158422244,
-      "initialAmount": 3233.1070158422244,
-      "entryPrice": 0.03093,
-      "markPrice": 0.03067,
-      "liquidationPrice": 0.046395,
-      "unrealizedPnL": 0.8406078241189777,
-      "unrealizedPnLPercentage": 0.8406078241189777,
-      "entryId": "1798280459853_oml587i",
-      "entryTime": 1798280459853,
-      "signalCandle": {
-        "open": 0.03093,
-        "close": 0.03093,
-        "high": 0.0312393,
-        "low": 0.030620699999999997,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.0324765,
-        "ema20": 0.034023000000000005,
-        "ema40": 0.037115999999999996,
-        "ema80": 0.04330199999999999
-      },
-      "ema10Cross20Price": 0.034023000000000005,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.03093,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.2%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.8%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -1.2%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 1.0022631749110824,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "MEGA",
-      "side": "SHORT",
-      "amount": 2728.885250375222,
-      "initialAmount": 2728.885250375222,
-      "entryPrice": 0.036645,
-      "markPrice": 0.036605,
-      "liquidationPrice": 0.054967499999999996,
-      "unrealizedPnL": 0.10915541001500442,
-      "unrealizedPnLPercentage": 0.10915541001500442,
-      "entryId": "1798280459856_ftzifl4",
-      "entryTime": 1798280459856,
-      "signalCandle": {
-        "open": 0.036645,
-        "close": 0.036645,
-        "high": 0.037011449999999994,
-        "low": 0.03627855,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.03847725,
-        "ema20": 0.0403095,
-        "ema40": 0.04397399999999999,
-        "ema80": 0.051302999999999994
-      },
-      "ema10Cross20Price": 0.0403095,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -1.3%（设定 1%~不封顶） ｜ 8AM跌幅 -1.8%（设定 1%~不封顶） ｜ 24H高点跌 -2.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -1.3%（设定 1%~不封顶） ｜ 8AM跌幅 -1.8%（设定 1%~不封顶） ｜ 24H高点跌 -2.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.03665,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.8%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-2.3%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -1.3%（设定 1%~不封顶） ｜ 8AM跌幅 -1.8%（设定 1%~不封顶） ｜ 24H高点跌 -2.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.42297721380814685,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "LQTY",
-      "side": "SHORT",
-      "amount": 850.3401360544218,
-      "initialAmount": 850.3401360544218,
-      "entryPrice": 0.1176,
-      "markPrice": 0.1177,
-      "liquidationPrice": 0.1764,
-      "unrealizedPnL": -0.08503401360544462,
-      "unrealizedPnLPercentage": -0.08503401360544462,
-      "entryId": "1798280461303_bts7fb0",
-      "entryTime": 1798280461303,
-      "signalCandle": {
-        "open": 0.1176,
-        "close": 0.1176,
-        "high": 0.11877599999999999,
-        "low": 0.116424,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.12348,
-        "ema20": 0.12936,
-        "ema40": 0.14112,
-        "ema80": 0.16463999999999998
-      },
-      "ema10Cross20Price": 0.12936,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -1.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -1.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.1176,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.0%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-4.1%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -1.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 1.0204081632653,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288056129
-    },
-    {
-      "symbol": "IRYS",
-      "side": "SHORT",
-      "amount": 5624.29696287964,
-      "initialAmount": 7499.062617172854,
-      "entryPrice": 0.013335,
-      "markPrice": 0.013525,
-      "liquidationPrice": 0.0200025,
-      "unrealizedPnL": -1.0686164229471369,
-      "unrealizedPnLPercentage": -1.4248218972628492,
-      "entryId": "1798280461310_trip0we",
-      "entryTime": 1798280461310,
-      "signalCandle": {
-        "open": 0.013335,
-        "close": 0.013335,
-        "high": 0.01346835,
-        "low": 0.013201649999999999,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.01400175,
-        "ema20": 0.014668500000000001,
-        "ema40": 0.016002,
-        "ema80": 0.018668999999999998
-      },
-      "ema10Cross20Price": 0.014668500000000001,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H高点跌 -1.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H高点跌 -1.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.013335,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-1.3%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H高点跌 -1.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cost_usdt": 75,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798282095695,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "OGN",
-      "side": "SHORT",
-      "amount": 5989.496607752819,
-      "initialAmount": 1472.3203769140164,
-      "entryPrice": 0.016781179436280318,
-      "markPrice": 0.016605,
-      "liquidationPrice": 0.025470000000000003,
-      "unrealizedPnL": 1.0552261359567563,
-      "unrealizedPnLPercentage": 1.0498632527545844,
-      "entryId": "HEDGE_1798281815105_ncham3p",
-      "entryTime": 1798281815105,
-      "isHedged": true,
-      "mainPositionId": "1798280213195_1x8ll6g",
-      "triggerReason": "阶梯防爆7节点节点7对冲: [手动固定（步长1% / B触发1.8%）] 触发节点7：原A归零并记录负债3.68U（只计一次），同时开25U反向对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 2.3557126030624325,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 100
-    },
-    {
-      "symbol": "ANIME",
-      "side": "LONG",
-      "amount": 23920.49402199335,
-      "initialAmount": 12088.974854932301,
-      "entryPrice": 0.002068,
-      "markPrice": 0.0020525,
-      "liquidationPrice": 0.001034,
-      "unrealizedPnL": -0.37076765734089423,
-      "unrealizedPnLPercentage": -0.7495164410057973,
-      "entryId": "HEDGE_1798281846249_t31l4xo",
-      "entryTime": 1798281846249,
-      "isHedged": true,
-      "mainPositionId": "1798280459851_5kxjnla",
-      "triggerReason": "阶梯防爆7节点节点3对冲: [第1档（0~2%均幅）] 触发节点3：原A砍仓25U(实亏1.08U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 3.3849129593810536,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 50
-    },
-    {
-      "symbol": "IRYS",
-      "side": "LONG",
-      "amount": 1837.5597206909226,
-      "initialAmount": 1837.5597206909226,
-      "entryPrice": 0.013604999999999999,
-      "markPrice": 0.013525,
-      "liquidationPrice": 0.0068024999999999995,
-      "unrealizedPnL": -0.147004777655271,
-      "unrealizedPnLPercentage": -0.588019110621084,
-      "entryId": "HEDGE_1798282095695_722zrge",
-      "entryTime": 1798282095695,
-      "isHedged": true,
-      "mainPositionId": "1798280461310_trip0we",
-      "triggerReason": "阶梯防爆7节点节点1对冲: [第1档（0~2%均幅）] 触发节点1：原A砍仓25U(实亏0.51U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "maxPnLPercent": 1.5067989709665588
-    },
-    {
-      "symbol": "SLX",
-      "side": "SHORT",
-      "amount": 3458.6119437399125,
-      "initialAmount": 4611.482591653216,
-      "entryPrice": 0.021685000000000003,
-      "markPrice": 0.022015,
-      "liquidationPrice": 0.0325275,
-      "unrealizedPnL": -1.1413419414341606,
-      "unrealizedPnLPercentage": -1.5217892552455472,
-      "entryId": "1798282103948_3se9j0f",
-      "entryTime": 1798282103948,
-      "signalCandle": {
-        "open": 0.021685000000000003,
-        "close": 0.021685000000000003,
-        "high": 0.021901850000000004,
-        "low": 0.021468150000000002,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.022769250000000005,
-        "ema20": 0.023853500000000007,
-        "ema40": 0.026022000000000003,
-        "ema80": 0.030359
-      },
-      "ema10Cross20Price": 0.023853500000000007,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 24H跌幅 -9.4%（设定 1%~不封顶） ｜ 8AM跌幅 -5.3%（设定 1%~不封顶） ｜ 24H高点跌 -9.9%（设定 1%~不封顶） ｜ 8AM高点跌 -6.0%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 24H跌幅 -9.4%（设定 1%~不封顶） ｜ 8AM跌幅 -5.3%（设定 1%~不封顶） ｜ 24H高点跌 -9.9%（设定 1%~不封顶） ｜ 8AM高点跌 -6.0%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.021685000000000003,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-9.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-5.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-9.9%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-6.0%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 24H跌幅 -9.4%（设定 1%~不封顶） ｜ 8AM跌幅 -5.3%（设定 1%~不封顶） ｜ 24H高点跌 -9.9%（设定 1%~不封顶） ｜ 8AM高点跌 -6.0%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 75,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798292709732,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "maxPnLPercent": 0.06917223887481942
-    },
-    {
-      "symbol": "XAI",
-      "side": "SHORT",
-      "amount": 22698.899103393487,
-      "initialAmount": 22698.899103393487,
-      "entryPrice": 0.0044055,
-      "markPrice": 0.00438,
-      "liquidationPrice": 0.0066082499999999995,
-      "unrealizedPnL": 0.5788219271365221,
-      "unrealizedPnLPercentage": 0.5788219271365221,
-      "entryId": "1798282103952_d6ib1f9",
-      "entryTime": 1798282103952,
-      "signalCandle": {
-        "open": 0.0044055,
-        "close": 0.0044055,
-        "high": 0.004449555,
-        "low": 0.004361444999999999,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.0046257749999999995,
-        "ema20": 0.00484605,
-        "ema40": 0.0052866,
-        "ema80": 0.006167699999999999
-      },
-      "ema10Cross20Price": 0.00484605,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.0044055,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-4.6%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 8AM跌幅 -1.3%（设定 1%~不封顶） ｜ 24H高点跌 -4.6%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "maxPnLPercent": 1.1008966065145827
-    },
-    {
-      "symbol": "RAVE",
-      "side": "SHORT",
-      "amount": 1749.475157452764,
-      "initialAmount": 1749.475157452764,
-      "entryPrice": 0.05716,
-      "markPrice": 0.056755,
-      "liquidationPrice": 0.08574000000000001,
-      "unrealizedPnL": 0.7085374387683739,
-      "unrealizedPnLPercentage": 0.7085374387683739,
-      "entryId": "1798282389851_mdvdugt",
-      "entryTime": 1798282389851,
-      "signalCandle": {
-        "open": 0.05716,
-        "close": 0.05716,
-        "high": 0.0577316,
-        "low": 0.056588400000000004,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.060018,
-        "ema20": 0.062876,
-        "ema40": 0.068592,
-        "ema80": 0.080024
-      },
-      "ema10Cross20Price": 0.062876,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 8AM跌幅 -3.4%（设定 1%~不封顶） ｜ 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 8AM跌幅 -3.4%（设定 1%~不封顶） ｜ 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.05716,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-3.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-7.3%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 8AM跌幅 -3.4%（设定 1%~不封顶） ｜ 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastLookupLog": 1798288025990,
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "maxPnLPercent": 0.8922323303009159,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0
-    },
-    {
-      "symbol": "XRP",
-      "side": "SHORT",
-      "amount": 124.76606363069246,
-      "initialAmount": 124.76606363069246,
-      "entryPrice": 0.8015,
-      "markPrice": 0.80455,
-      "liquidationPrice": 1.20225,
-      "unrealizedPnL": -0.3805364940736116,
-      "unrealizedPnLPercentage": -0.3805364940736117,
-      "entryId": "1798282389860_p4ipksl",
-      "entryTime": 1798282389860,
-      "signalCandle": {
-        "open": 0.8015,
-        "close": 0.8015,
-        "high": 0.809515,
-        "low": 0.793485,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.8415750000000001,
-        "ema20": 0.88165,
-        "ema40": 0.9618,
-        "ema80": 1.1220999999999999
-      },
-      "ema10Cross20Price": 0.88165,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开] 8AM跌幅 -2.1%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开] 8AM跌幅 -2.1%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "isReopened": false,
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.8015,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-2.1%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-3.8%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开] 8AM跌幅 -2.1%（设定 1%~不封顶） ｜ 24H高点跌 -3.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastLookupLog": 1798288025990,
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0
-    },
-    {
-      "symbol": "CT",
-      "side": "LONG",
-      "amount": 162.93544497670024,
-      "initialAmount": 162.93544497670024,
-      "entryPrice": 0.153435,
-      "markPrice": 0.155545,
-      "liquidationPrice": 0.0767175,
-      "unrealizedPnL": 0.3437937889008376,
-      "unrealizedPnLPercentage": 1.3751751556033505,
-      "entryId": "HEDGE_1798282909120_pn2s861",
-      "entryTime": 1798282909120,
-      "isHedged": true,
-      "mainPositionId": "1798280459846_ndusf62",
-      "triggerReason": "阶梯防爆7节点节点1对冲: [第1档（0~2%均幅）] 触发节点1：原A砍仓25U(实亏0.53U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 1.6977873366572322,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
-    },
-    {
-      "symbol": "ANIME",
-      "side": "SHORT",
-      "amount": 11913.271384322134,
-      "initialAmount": 11913.271384322134,
-      "entryPrice": 0.0020985,
-      "markPrice": 0.0020525,
-      "liquidationPrice": 0.0031477500000000004,
-      "unrealizedPnL": 0.5480104836788185,
-      "unrealizedPnLPercentage": 2.192041934715274,
-      "entryId": "SEVEN_B_1798283833565_am01l5",
-      "entryTime": 1798283833565,
       "cost_usdt": 25,
+      "hedgeSignalTriggered": true,
+      "hedgeOrderInFlight": true,
+      "hedgeOrderInFlightTime": 1798329855079,
+      "isHedged": true,
+      "hedgeRetries": 1,
+      "amputationTriggered": false,
+      "maxPnLPercent": 1.9254658385093208
+    },
+    {
+      "symbol": "BABY",
+      "side": "LONG",
+      "amount": 4926.108374384236,
+      "initialAmount": 19704.433497536946,
+      "entryPrice": 0.005075,
+      "markPrice": 0.0048755,
+      "liquidationPrice": 0.0025375,
+      "unrealizedPnL": -0.9827586206896552,
+      "unrealizedPnLPercentage": -3.931034482758621,
+      "entryId": "1798297959509_9e57xtk",
+      "entryTime": 1798297959509,
+      "signalCandle": {
+        "open": 0.005075,
+        "close": 0.005075,
+        "high": 0.00512575,
+        "low": 0.005024249999999999,
+        "amplitude": 0.02
+      },
+      "entryEmas": {
+        "ema10": 0.004821249999999999,
+        "ema20": 0.0045674999999999995,
+        "ema40": 0.00406,
+        "ema80": 0.0030449999999999995
+      },
+      "ema10Cross20Price": 0.0045674999999999995,
       "leverage": 20,
+      "strategyId": "strat-1",
+      "isManual": false,
+      "reason": "[列表1·立即开] 24H涨幅 +2.2%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)",
+      "triggerReason": "[列表1·立即开] 24H涨幅 +2.2%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)",
+      "isReopened": false,
+      "signalDetails": {
+        "type": "LIST1_INSTANT_OPEN",
+        "sourceLabel": "列表1 · 立即开",
+        "direction": "LONG",
+        "mode": "OR",
+        "triggerPrice": 0.005075,
+        "conditions": [
+          {
+            "category": "TREND",
+            "label": "24H涨幅",
+            "actualText": "+2.2%",
+            "ruleText": "1%~不封顶"
+          }
+        ],
+        "upstreamConditions": [
+          {
+            "category": "UPSTREAM",
+            "label": "回溯周期低点反弹",
+            "actualText": "300天周期",
+            "ruleText": "距极值≤50%"
+          }
+        ],
+        "reason": "[列表1·立即开] 24H涨幅 +2.2%（设定 1%~不封顶） ｜ 上游: 回溯周期低点反弹(300天周期)"
+      },
+      "sourceChannel": "SCANNER_TERMINAL",
       "exchange": "BINANCE",
-      "triggerReason": "阶梯防爆7节点节点2[七节点子账本B]: [第1档（0~2%均幅）] 触发节点2：开立25U独立子账本原B，严禁与原A合并",
-      "parentEntryId": "1798280459851_5kxjnla",
-      "_lastKlinePeakCheck": 1798295195414,
-      "maxPnLPercent": 3.597807958065287,
+      "_lastKlinePeakCheck": 1798337418423,
+      "variableTrailingWasEnabled": false,
+      "variableTrailingActivated": false,
       "isOrphanHedge": false,
       "cumulativeAmputationLoss": 0,
       "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990
+      "cost_usdt": 25,
+      "hedgeSignalTriggered": true,
+      "hedgeOrderInFlight": true,
+      "hedgeOrderInFlightTime": 1798302163356,
+      "isHedged": true,
+      "hedgeRetries": 1,
+      "amputationTriggered": false
     },
     {
-      "symbol": "OGN",
+      "symbol": "BABY",
+      "side": "SHORT",
+      "amount": 15085.521121054719,
+      "initialAmount": 4977.600796416127,
+      "entryPrice": 0.0050225,
+      "markPrice": 0.0048755,
+      "liquidationPrice": 0.0075337500000000005,
+      "unrealizedPnL": 2.21757160479505,
+      "unrealizedPnLPercentage": 2.9268292682926913,
+      "entryId": "HEDGE_1798302163356_uj0qpnk",
+      "entryTime": 1798302163356,
+      "isHedged": true,
+      "mainPositionId": "1798297959509_9e57xtk",
+      "triggerReason": "阶梯防爆7节点节点5对冲: [手动固定（步长1% / B触发1.8%）] 触发节点5：原A砍仓25U(实亏0.76U)并开25U反向对冲，原A标为防爆对冲",
+      "leverage": 20,
+      "exchange": "BINANCE",
+      "_lastKlinePeakCheck": 1798337418423,
+      "isOrphanHedge": false,
+      "maxPnLPercent": 3.2155301144848223,
+      "cumulativeAmputationLoss": 0,
+      "cumulativeHedgeLoss": 0,
+      "cost_usdt": 75
+    },
+    {
+      "symbol": "BABY",
       "side": "LONG",
-      "amount": 6018.716493818813,
-      "initialAmount": 1496.55791679138,
-      "entryPrice": 0.016614838080959524,
-      "markPrice": 0.016605,
-      "liquidationPrice": 0.008352499999999999,
-      "unrealizedPnL": -0.05921262013859948,
-      "unrealizedPnLPercentage": -0.059212620138599466,
-      "entryId": "SEVEN_B_1798284046429_wtdu05",
-      "entryTime": 1798284046429,
+      "amount": 20330.783810431436,
+      "initialAmount": 5018.065034122842,
+      "entryPrice": 0.004931367584081766,
+      "markPrice": 0.0048755,
+      "liquidationPrice": 0.002491,
+      "unrealizedPnL": -1.1358317739774995,
+      "unrealizedPnLPercentage": -1.1329024480370264,
+      "entryId": "SEVEN_B_1798304744019_yxkqxy",
+      "entryTime": 1798304744019,
       "cost_usdt": 100,
       "leverage": 20,
       "exchange": "BINANCE",
-      "triggerReason": "阶梯防爆7节点节点6[七节点子账本B]: [手动固定（步长1% / B触发1.8%）] 触发节点6：补入50U并入原B（保持与原A独立，加权均价0.0166）",
-      "parentEntryId": "1798280213195_1x8ll6g",
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "_lastKlinePeakCheck": 1798295195414,
+      "triggerReason": "阶梯防爆7节点节点6[七节点子账本B]: [手动固定（步长1% / B触发1.8%）] 触发节点6：补入50U并入原B（保持与原A独立，加权均价0.0049）",
+      "parentEntryId": "1798297959509_9e57xtk",
+      "_lastKlinePeakCheck": 1798337418423,
       "isOrphanHedge": false,
-      "maxPnLPercent": 0.9940627662796813,
-      "isHedged": true
-    },
-    {
-      "symbol": "TAO",
-      "side": "LONG",
-      "amount": 0.5598301167935316,
-      "initialAmount": 0.14204545454545456,
-      "entryPrice": 176,
-      "markPrice": 178.625,
-      "liquidationPrice": 88,
-      "unrealizedPnL": 1.4695540565830203,
-      "unrealizedPnLPercentage": 1.4914772727272727,
-      "entryId": "HEDGE_1798285973516_xxefdzp",
-      "entryTime": 1798285973516,
-      "isHedged": true,
-      "mainPositionId": "1798282389868_ov73j6e",
-      "triggerReason": "阶梯防爆7节点节点7对冲: [手动固定（步长1% / B触发1.8%）] 触发节点7：原A归零并记录负债3.56U（只计一次），同时开25U反向对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 2.0568181818181843,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 100
-    },
-    {
-      "symbol": "VANA",
-      "side": "SHORT",
-      "amount": 118.1660627067906,
-      "initialAmount": 157.5547502757208,
-      "entryPrice": 0.6347,
-      "markPrice": 0.64365,
-      "liquidationPrice": 0.9520500000000001,
-      "unrealizedPnL": -1.0575862612257774,
-      "unrealizedPnLPercentage": -1.4101150149677033,
-      "entryId": "1798286141125_tokj358",
-      "entryTime": 1798286141125,
-      "signalCandle": {
-        "open": 0.6347,
-        "close": 0.6347,
-        "high": 0.641047,
-        "low": 0.628353,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.6664350000000001,
-        "ema20": 0.6981700000000001,
-        "ema40": 0.76164,
-        "ema80": 0.88858
-      },
-      "ema10Cross20Price": 0.6981700000000001,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H高点跌 -23.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H高点跌 -23.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.6347,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-23.5%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-6.5%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H高点跌 -23.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "cost_usdt": 75,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798294485522,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "maxPnLPercent": 1.3864818024263477
-    },
-    {
-      "symbol": "METIS",
-      "side": "SHORT",
-      "amount": 58.806233460746846,
-      "initialAmount": 58.806233460746846,
-      "entryPrice": 1.7005,
-      "markPrice": 1.7035,
-      "liquidationPrice": 2.55075,
-      "unrealizedPnL": -0.17641870038224722,
-      "unrealizedPnLPercentage": -0.1764187003822472,
-      "entryId": "1798287668668_43x5wva",
-      "entryTime": 1798287668668,
-      "signalCandle": {
-        "open": 1.7005,
-        "close": 1.7005,
-        "high": 1.7175049999999998,
-        "low": 1.683495,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 1.785525,
-        "ema20": 1.87055,
-        "ema40": 2.0406,
-        "ema80": 2.3806999999999996
-      },
-      "ema10Cross20Price": 1.87055,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -1.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -1.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 1.7005,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.1%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-1.8%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H跌幅 -1.1%（设定 1%~不封顶） ｜ 24H高点跌 -1.8%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "_lastLookupLog": 1798288025990,
-      "maxPnLPercent": 0.8526903851808267
-    },
-    {
-      "symbol": "ASTR",
-      "side": "SHORT",
-      "amount": 27438.606118809163,
-      "initialAmount": 27438.606118809163,
-      "entryPrice": 0.0036445,
-      "markPrice": 0.0036715000000000003,
-      "liquidationPrice": 0.00546675,
-      "unrealizedPnL": -0.7408423652078505,
-      "unrealizedPnLPercentage": -0.7408423652078505,
-      "entryId": "1798288693500_59vpnw4",
-      "entryTime": 1798288693500,
-      "signalCandle": {
-        "open": 0.0036445,
-        "close": 0.0036445,
-        "high": 0.003680945,
-        "low": 0.003608055,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.0038267250000000004,
-        "ema20": 0.004008950000000001,
-        "ema40": 0.0043734,
-        "ema80": 0.0051023
-      },
-      "ema10Cross20Price": 0.004008950000000001,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H跌幅 -2.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.9%（设定 1%~不封顶） ｜ 24H高点跌 -6.4%（设定 1%~不封顶） ｜ 8AM高点跌 -6.4%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H跌幅 -2.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.9%（设定 1%~不封顶） ｜ 24H高点跌 -6.4%（设定 1%~不封顶） ｜ 8AM高点跌 -6.4%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.0036455000000000003,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-2.0%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.9%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-6.4%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-6.4%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H跌幅 -2.0%（设定 1%~不封顶） ｜ 8AM跌幅 -1.9%（设定 1%~不封顶） ｜ 24H高点跌 -6.4%（设定 1%~不封顶） ｜ 8AM高点跌 -6.4%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.12347372753464574,
+      "maxPnLPercent": 0.8803055835727696,
       "cumulativeAmputationLoss": 0,
       "cumulativeHedgeLoss": 0
     },
     {
-      "symbol": "SWARMS",
+      "symbol": "MOCA",
       "side": "SHORT",
-      "amount": 17096.939647803043,
-      "initialAmount": 17096.939647803043,
-      "entryPrice": 0.005849,
-      "markPrice": 0.0058595,
-      "liquidationPrice": 0.0087735,
-      "unrealizedPnL": -0.17951786630193353,
-      "unrealizedPnLPercentage": -0.17951786630193353,
-      "entryId": "1798288693509_0ujajoh",
-      "entryTime": 1798288693509,
-      "signalCandle": {
-        "open": 0.005849,
-        "close": 0.005849,
-        "high": 0.0059074900000000005,
-        "low": 0.00579051,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.0061414500000000006,
-        "ema20": 0.0064339,
-        "ema40": 0.0070187999999999995,
-        "ema80": 0.008188599999999999
-      },
-      "ema10Cross20Price": 0.0064339,
+      "amount": 15942.882732196245,
+      "initialAmount": 5303.351718285956,
+      "entryPrice": 0.004714,
+      "markPrice": 0.004698,
+      "liquidationPrice": 0.007071000000000001,
+      "unrealizedPnL": 0.2550861237151461,
+      "unrealizedPnLPercentage": 0.3394145099703095,
+      "entryId": "HEDGE_1798329855079_ysfxe7y",
+      "entryTime": 1798329855079,
+      "isHedged": true,
+      "mainPositionId": "1798297958365_88pw2l5",
+      "triggerReason": "阶梯防爆7节点节点5对冲: [手动固定（步长1% / B触发1.8%）] 触发节点5：原A砍仓25U(实亏0.75U)并开25U反向对冲，原A标为防爆对冲",
       "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H高点跌 -2.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H高点跌 -2.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.005849,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-2.1%",
-            "ruleText": "1%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H高点跌 -2.1%（设定 1%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
       "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
+      "cost_usdt": 75,
+      "_lastKlinePeakCheck": 1798337418423,
       "isOrphanHedge": false,
-      "maxPnLPercent": 0.17951786630193353,
+      "maxPnLPercent": 1.5485787017395023,
       "cumulativeAmputationLoss": 0,
       "cumulativeHedgeLoss": 0
     },
     {
-      "symbol": "2Z",
-      "side": "SHORT",
-      "amount": 7299.2700729927,
-      "initialAmount": 7299.2700729927,
-      "entryPrice": 0.0137,
-      "markPrice": 0.013665,
-      "liquidationPrice": 0.02055,
-      "unrealizedPnL": 0.25547445255474677,
-      "unrealizedPnLPercentage": 0.25547445255474677,
-      "entryId": "1798289249258_wbdg3l9",
-      "entryTime": 1798289249258,
-      "signalCandle": {
-        "open": 0.0137,
-        "close": 0.0137,
-        "high": 0.013837,
-        "low": 0.013563,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.014385,
-        "ema20": 0.015070000000000002,
-        "ema40": 0.01644,
-        "ema80": 0.01918
-      },
-      "ema10Cross20Price": 0.015070000000000002,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 8AM高点跌 -7.3%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 8AM高点跌 -7.3%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.013705,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-7.3%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-7.3%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H高点跌 -7.3%（设定 1%~不封顶） ｜ 8AM高点跌 -7.3%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "maxPnLPercent": 1.9708029197080374
-    },
-    {
-      "symbol": "EDU",
-      "side": "SHORT",
-      "amount": 2200.7042253521126,
-      "initialAmount": 2934.2723004694835,
-      "entryPrice": 0.03408,
-      "markPrice": 0.03431,
-      "liquidationPrice": 0.05112,
-      "unrealizedPnL": -0.5061619718309882,
-      "unrealizedPnLPercentage": -0.6748826291079842,
-      "entryId": "1798289249266_s6gsqsh",
-      "entryTime": 1798289249266,
-      "signalCandle": {
-        "open": 0.03408,
-        "close": 0.03408,
-        "high": 0.0344208,
-        "low": 0.0337392,
-        "amplitude": 0.02
-      },
-      "entryEmas": {
-        "ema10": 0.035784,
-        "ema20": 0.037488,
-        "ema40": 0.040895999999999995,
-        "ema80": 0.047712
-      },
-      "ema10Cross20Price": 0.037488,
-      "leverage": 20,
-      "strategyId": "strat-1",
-      "isManual": false,
-      "reason": "[列表1·立即开·strat-1] 24H跌幅 -1.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.0%（设定 1%~不封顶） ｜ 24H高点跌 -6.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "triggerReason": "[列表1·立即开·strat-1] 24H跌幅 -1.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.0%（设定 1%~不封顶） ｜ 24H高点跌 -6.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)",
-      "customActionConfig": {
-        "enabled": true,
-        "openAmount": 100,
-        "maxOpenSymbols": 60,
-        "maxTotalValue": 100000,
-        "breakoutBuffer": 0.2,
-        "autoExecute": true,
-        "maxExposurePercent": 95,
-        "minHealthPercent": 0,
-        "positionSizeMode": "FIXED",
-        "variablePercentage": 2,
-        "variableMaxLimit": 200,
-        "breakerConfig": {
-          "enabled": false,
-          "triggerMinutes": 15,
-          "minDropPercent": 3,
-          "minCoinsPercent": 50,
-          "autoRecoverMinutes": 30
-        },
-        "autoReopenEnabled": true,
-        "reopenBullBearFilter": "1h_ema80",
-        "reopenPullbackLimitPct": 3,
-        "reopenTakeProfitOnly": true,
-        "reopenMaxConsecutiveLosses": 2,
-        "reopenLongLimitEnabled": false,
-        "reopenLongLimitDays": 3,
-        "reopenLongLimitPct": 20,
-        "reopenShortLimitEnabled": false,
-        "reopenShortLimitDays": 3,
-        "reopenShortLimitPct": 20
-      },
-      "signalDetails": {
-        "type": "LIST1_INSTANT_OPEN",
-        "sourceLabel": "列表1 · 立即开 (strat-1)",
-        "direction": "SHORT",
-        "mode": "OR",
-        "triggerPrice": 0.03408,
-        "conditions": [
-          {
-            "category": "TREND",
-            "label": "24H跌幅",
-            "actualText": "-1.6%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM跌幅",
-            "actualText": "-1.0%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "24H高点跌",
-            "actualText": "-6.5%",
-            "ruleText": "1%~不封顶"
-          },
-          {
-            "category": "TREND",
-            "label": "8AM高点跌",
-            "actualText": "-6.5%",
-            "ruleText": "5%~不封顶"
-          }
-        ],
-        "upstreamConditions": [
-          {
-            "category": "UPSTREAM",
-            "label": "横盘蓄势",
-            "actualText": "7天",
-            "ruleText": "横盘过滤通过"
-          },
-          {
-            "category": "UPSTREAM",
-            "label": "回溯周期高点回落",
-            "actualText": "300天周期",
-            "ruleText": "距极值≤5%"
-          }
-        ],
-        "reason": "[列表1·立即开·strat-1] 24H跌幅 -1.6%（设定 1%~不封顶） ｜ 8AM跌幅 -1.0%（设定 1%~不封顶） ｜ 24H高点跌 -6.5%（设定 1%~不封顶） ｜ 8AM高点跌 -6.5%（设定 5%~不封顶） ｜ 上游: 横盘蓄势(7天) / 回溯周期高点回落(300天周期)"
-      },
-      "sourceChannel": "SCANNER_TERMINAL",
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "variableTrailingWasEnabled": false,
-      "variableTrailingActivated": false,
-      "isOrphanHedge": false,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "cost_usdt": 75,
-      "hedgeSignalTriggered": true,
-      "hedgeOrderInFlight": true,
-      "hedgeOrderInFlightTime": 1798290040376,
-      "isHedged": true,
-      "hedgeRetries": 1,
-      "amputationTriggered": false,
-      "maxPnLPercent": 0.44014084507041473
-    },
-    {
-      "symbol": "BEL",
+      "symbol": "MOCA",
       "side": "LONG",
-      "amount": 1307.8733978550874,
-      "initialAmount": 1307.8733978550874,
-      "entryPrice": 0.07646,
-      "markPrice": 0.076695,
-      "liquidationPrice": 0.03823,
-      "unrealizedPnL": 0.3073502484959444,
-      "unrealizedPnLPercentage": 0.30735024849594444,
-      "entryId": "1798289669976_uzzq7ns",
-      "entryTime": 1798289669976,
+      "amount": 21391.24549682666,
+      "initialAmount": 5303.351718285956,
+      "entryPrice": 0.004714,
+      "markPrice": 0.004698,
+      "liquidationPrice": 0.002357,
+      "unrealizedPnL": -0.3422599279492349,
+      "unrealizedPnLPercentage": -0.3394145099703095,
+      "entryId": "SEVEN_B_1798329855081_p3lux5",
+      "entryTime": 1798329855081,
+      "cost_usdt": 100,
+      "leverage": 20,
+      "exchange": "BINANCE",
+      "triggerReason": "阶梯防爆7节点节点6[七节点子账本B]: [手动固定（步长1% / B触发1.8%）] 触发节点6：补入50U并入原B（保持与原A独立，加权均价0.0047）",
+      "parentEntryId": "1798297958365_88pw2l5",
+      "_lastKlinePeakCheck": 1798337418423,
+      "isOrphanHedge": false,
+      "maxPnLPercent": 1.2866142065066388,
+      "cumulativeAmputationLoss": 0,
+      "cumulativeHedgeLoss": 0
+    },
+    {
+      "symbol": "AUCTION",
+      "side": "LONG",
+      "amount": 50.31446540880503,
+      "initialAmount": 50.31446540880503,
+      "entryPrice": 1.9875,
+      "markPrice": 2.0025,
+      "liquidationPrice": 0.99375,
+      "unrealizedPnL": 0.7547169811320705,
+      "unrealizedPnLPercentage": 0.7547169811320705,
+      "entryId": "1798333849087_1sxuet4",
+      "entryTime": 1798333849087,
+      "signalCandle": {
+        "open": 1.9875,
+        "close": 1.9875,
+        "high": 2.007375,
+        "low": 1.967625,
+        "amplitude": 0.02
+      },
+      "entryEmas": {
+        "ema10": 1.888125,
+        "ema20": 1.78875,
+        "ema40": 1.59,
+        "ema80": 1.1925
+      },
+      "ema10Cross20Price": 1.78875,
+      "leverage": 20,
+      "isReopened": true,
+      "exchange": "BINANCE",
+      "triggerReason": "阶梯防爆7节点全平重建(对冲): 节点7续行：对冲盈利3.15U覆盖原A累计亏损2.62U(含缓冲)且自高点回撤3.05%，全平并重建100U原仓位A",
+      "_lastKlinePeakCheck": 1798337418423,
+      "variableTrailingWasEnabled": false,
+      "variableTrailingActivated": false,
+      "isOrphanHedge": false,
+      "maxPnLPercent": 1.2327044025157214,
+      "cumulativeAmputationLoss": 0,
+      "cumulativeHedgeLoss": 0,
+      "_lastLookupLog": 1798334438582
+    },
+    {
+      "symbol": "GUN",
+      "side": "LONG",
+      "amount": 92464.17013407305,
+      "initialAmount": 92464.17013407305,
+      "entryPrice": 0.0010815,
+      "markPrice": 0.001093,
+      "liquidationPrice": 0.00054075,
+      "unrealizedPnL": 1.0633379565418408,
+      "unrealizedPnLPercentage": 1.0633379565418408,
+      "entryId": "1798335097026_tmm7zkd",
+      "entryTime": 1798335097026,
       "signalTf": "1m",
       "signalCandle": {
-        "open": 0.07646,
-        "close": 0.07646,
-        "high": 0.0772246,
-        "low": 0.0756954,
+        "open": 0.0010815,
+        "close": 0.0010815,
+        "high": 0.001092315,
+        "low": 0.001070685,
         "amplitude": 0.02
       },
       "entryEmas": {
-        "ema10": 0.072637,
-        "ema20": 0.068814,
-        "ema40": 0.061168,
-        "ema80": 0.045876
+        "ema10": 0.001027425,
+        "ema20": 0.00097335,
+        "ema40": 0.0008652,
+        "ema80": 0.0006489
       },
-      "ema10Cross20Price": 0.0665595,
+      "ema10Cross20Price": 0.0009589500000000001,
       "leverage": 20,
       "isReopened": true,
       "reopenCount": 1,
       "refillCount": 0,
       "correlationId": 1,
-      "parentEntryId": "1798280213193_nxz2fhe",
-      "triggerReason": "平仓后自动复开 [常规止盈触发(方案A双门槛): 收益 3.39% (最高 4.55%, 目标门槛 1%, 回调 1.16% >= 1%, 满足硬保底)]",
+      "parentEntryId": "1798311618960_7lkpx3j",
+      "triggerReason": "平仓后自动复开 [无条件复开 | 常规止盈触发(方案A双门槛): 收益 1.50% (最高 2.58%, 目标门槛 1%, 回调 1.08% >= 1%, 满足硬保底)]",
       "cumulativeAmputationLoss": 0,
       "cumulativeHedgeLoss": 0,
       "cumulativeAmputationProfit": 0,
@@ -2542,125 +324,11 @@
       "isHedged": false,
       "isOscillationLocked": false,
       "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
+      "_lastKlinePeakCheck": 1798337418423,
       "variableTrailingWasEnabled": false,
       "variableTrailingActivated": false,
       "isOrphanHedge": false,
-      "maxPnLPercent": 1.3994245357049457
-    },
-    {
-      "symbol": "EDU",
-      "side": "LONG",
-      "amount": 718.1844297615628,
-      "initialAmount": 718.1844297615628,
-      "entryPrice": 0.03481,
-      "markPrice": 0.03431,
-      "liquidationPrice": 0.017405,
-      "unrealizedPnL": -0.3590922148807817,
-      "unrealizedPnLPercentage": -1.4363688595231268,
-      "entryId": "HEDGE_1798290040376_2juvpxj",
-      "entryTime": 1798290040376,
-      "isHedged": true,
-      "mainPositionId": "1798289249266_s6gsqsh",
-      "triggerReason": "阶梯防爆7节点节点1对冲: [第1档（0~2%均幅）] 触发节点1：原A砍仓25U(实亏0.54U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.057454754380922686,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0
-    },
-    {
-      "symbol": "TAO",
-      "side": "SHORT",
-      "amount": 0.5575790156434945,
-      "initialAmount": 0.13987970345502868,
-      "entryPrice": 178.725,
-      "markPrice": 178.625,
-      "liquidationPrice": 268.0875,
-      "unrealizedPnL": 0.055757901564346284,
-      "unrealizedPnLPercentage": 0.05595188138200829,
-      "entryId": "SEVEN_B_1798290912524_n0flfn",
-      "entryTime": 1798290912524,
-      "cost_usdt": 100,
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "triggerReason": "阶梯防爆7节点节点6[七节点子账本B]: [手动固定（步长1% / B触发1.8%）] 触发节点6：补入50U并入原B（保持与原A独立，加权均价179.3468）",
-      "parentEntryId": "1798282389868_ov73j6e",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 1.2360289590678077,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0,
-      "isHedged": true
-    },
-    {
-      "symbol": "SLX",
-      "side": "LONG",
-      "amount": 1129.6882060551288,
-      "initialAmount": 1129.6882060551288,
-      "entryPrice": 0.02213,
-      "markPrice": 0.022015,
-      "liquidationPrice": 0.011065,
-      "unrealizedPnL": -0.1299141436963404,
-      "unrealizedPnLPercentage": -0.5196565747853616,
-      "entryId": "HEDGE_1798292709732_zib26yc",
-      "entryTime": 1798292709732,
-      "isHedged": true,
-      "mainPositionId": "1798282103948_3se9j0f",
-      "triggerReason": "阶梯防爆7节点节点1对冲: [第1档（0~2%均幅）] 触发节点1：原A砍仓25U(实亏0.51U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.04518752824220331,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0
-    },
-    {
-      "symbol": "CT",
-      "side": "SHORT",
-      "amount": 160.56003339648697,
-      "initialAmount": 160.56003339648697,
-      "entryPrice": 0.15570499999999998,
-      "markPrice": 0.155545,
-      "liquidationPrice": 0.23355749999999997,
-      "unrealizedPnL": 0.02568960534343687,
-      "unrealizedPnLPercentage": 0.10275842137374748,
-      "entryId": "SEVEN_B_1798294051866_qxhtc7",
-      "entryTime": 1798294051866,
-      "cost_usdt": 25,
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "triggerReason": "阶梯防爆7节点节点2[七节点子账本B]: [第1档（0~2%均幅）] 触发节点2：开立25U独立子账本原B，严禁与原A合并",
-      "parentEntryId": "1798280459846_ndusf62",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.7032529462766032,
-      "cumulativeAmputationLoss": 0,
-      "cumulativeHedgeLoss": 0
-    },
-    {
-      "symbol": "VANA",
-      "side": "LONG",
-      "amount": 38.853057735643795,
-      "initialAmount": 38.853057735643795,
-      "entryPrice": 0.64345,
-      "markPrice": 0.64365,
-      "liquidationPrice": 0.321725,
-      "unrealizedPnL": 0.0077706115471322165,
-      "unrealizedPnLPercentage": 0.031082446188528866,
-      "entryId": "HEDGE_1798294485522_jvzhkzk",
-      "entryTime": 1798294485522,
-      "isHedged": true,
-      "mainPositionId": "1798286141125_tokj358",
-      "triggerReason": "阶梯防爆7节点节点1对冲: [手动固定（步长1% / B触发1.8%）] 触发节点1：原A砍仓25U(实亏0.34U)并开25U反向对冲，原A标为防爆对冲",
-      "leverage": 20,
-      "exchange": "BINANCE",
-      "_lastKlinePeakCheck": 1798295195414,
-      "isOrphanHedge": false,
-      "maxPnLPercent": 0.35744813116793533
+      "maxPnLPercent": 1.3407304669440567
     }
   ]
 }
