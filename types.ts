@@ -433,14 +433,15 @@ export interface StopLossSettings {
     callbackRate: number;
     callbackStopLoss: number;
     staircaseAntiLiqEnabled?: boolean; // 3. 阶梯防爆换仓循环开关（与 1/2/4 互斥）
-    staircaseMaxRounds?: number; // 3. 阶梯防爆换仓循环最大轮次（默认 2）
-    staircaseProfitBufferPct?: number; // 对冲盈利大于原仓位A亏损值缓冲百分比（默认 5%）
-    staircaseHedgeDrawdownPct?: number; // 节点7对冲盈利自高点回调比例（默认 5%）
+    staircaseMaxRounds?: number; // 3. 阶梯防爆换仓循环最大轮次（默认 3）
+    staircaseProfitBufferPct?: number; // 兼容字段：9.6% 前原仓回撤缓冲百分比（默认 5%）
+    staircaseHedgeProfitTargetPct?: number; // 9.6% 补满后对冲仓位盈利值 %（默认 6%）
+    staircaseHedgeDrawdownPct?: number; // 对冲仓位自盈利高点回调值 %（默认 2%）
     staircaseAmpMinPct?: number; // 12根1H K线平均振幅下限阈值（默认 1.5%）
     staircaseAmpMaxPct?: number; // 12根1H K线平均振幅上限阈值（默认 3.0%）
     staircaseNodeTriggerStartPct?: number; // 自适应档位亏损比后开始补仓/砍仓的起始比例（默认 4%）
     staircaseFourTierConfig?: FourTierVolatilityConfig; // 12根1H平均振幅4档动态参数配置
-    staircaseDisableLegB?: boolean; // 纯两仓模式：关闭原仓位B（默认 false，不影响现有三仓7节点模式）
+    staircaseDisableLegB?: boolean; // 纯两仓模式：关闭原仓位B（默认 false，不影响现有三仓模式）
     amputationEnabled: boolean;
     amputationTriggerProfit: number;
     amputationRatio: number;

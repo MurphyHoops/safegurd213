@@ -393,7 +393,9 @@ function findMatchingLiveSlot(
   lotId?: string;
   manualOpenedSlot?: VirtualPositionSlot;
 } | null {
-  const activeBridgeSlots = liveBridgeState?.activeSlots || [];
+  const activeBridgeSlots = Array.isArray(liveBridgeState?.activeSlots)
+    ? liveBridgeState.activeSlots
+    : [];
   const matchedBridge = activeBridgeSlots.find((s) => {
     if (s.status !== 'ACTIVE') return false;
     const sParent = parseScoutTargetKey(s.parentScoutId || s.scoutId).parentScoutId;
@@ -601,7 +603,7 @@ function resolveCooperationStatus(params: {
   }
 
   // 检查最近过滤拦截日志
-  if (task?.recentFilterLogs && task.recentFilterLogs.length > 0) {
+  if (Array.isArray(task?.recentFilterLogs) && task.recentFilterLogs.length > 0) {
     const recentMatch = task.recentFilterLogs.find(
       (log) =>
         log.symbol === symbol &&
@@ -734,22 +736,21 @@ export function buildScoutRealtimePanoramaSnapshot(
     resolvedGlobalOpenParams.initialPositionPolicy ?? resolvedMainCtrl.initialPositionPolicy;
   const globalIgnoreHistorical = effectiveInitialPolicy !== 'MARKET_CATCHUP';
 
+  const safeTasks = Array.isArray(monitorSnapshot?.tasks) ? monitorSnapshot.tasks : [];
   const taskByScoutId = new Map<string, MonitorTaskStatusData>();
-  if (monitorSnapshot?.tasks) {
-    for (const t of monitorSnapshot.tasks) {
-      taskByScoutId.set(t.scoutId, t);
-    }
+  for (const t of safeTasks) {
+    taskByScoutId.set(t.scoutId, t);
   }
 
   const channelByKey = new Map<string, WsChannelDiagnostic>();
-  for (const ch of wsDiagnostics.channels) {
+  for (const ch of Array.isArray(wsDiagnostics?.channels) ? wsDiagnostics.channels : []) {
     channelByKey.set(ch.channelKey, ch);
   }
 
   // 快速索引 WS 实时仓位（按 scoutId -> 仓位列表）
   const wsPositionsByScoutId = new Map<string, WsLivePositionRecord[]>();
   const mainAccountWsPositions: WsLivePositionRecord[] = [];
-  for (const pos of wsLivePositions) {
+  for (const pos of Array.isArray(wsLivePositions) ? wsLivePositions : []) {
     if (pos.accountRole === 'MAIN_ACCOUNT') {
       mainAccountWsPositions.push(pos);
     } else if (pos.scoutId) {
@@ -760,14 +761,15 @@ export function buildScoutRealtimePanoramaSnapshot(
   }
 
   // 严格拆分为互不相交的「模拟槽位池」与「实盘槽位池」，防止跨池串扰
-  const simStoreSlots = storeSlots.filter(
+  const safeStoreSlots = Array.isArray(storeSlots) ? storeSlots : [];
+  const simStoreSlots = safeStoreSlots.filter(
     (s) => s.status === 'ACTIVE' && (s.runMode ?? 'SIMULATION') === 'SIMULATION'
   );
-  const liveStoreSlots = storeSlots.filter(
+  const liveStoreSlots = safeStoreSlots.filter(
     (s) => s.status === 'ACTIVE' && s.runMode === 'LIVE'
   );
 
-  const workingScouts = scouts.filter((s) => s.enabled);
+  const workingScouts = (Array.isArray(scouts) ? scouts : []).filter((s) => s.enabled);
   const upperItems: ScoutPanoramaPositionItem[] = [];
   const upperTargetStatuses: ScoutPanoramaTargetStatus[] = [];
   const lowerItems: ScoutPanoramaPositionItem[] = [];
@@ -845,7 +847,7 @@ export function buildScoutRealtimePanoramaSnapshot(
 
       const task =
         taskByScoutId.get(taskId) ||
-        monitorSnapshot?.tasks?.find(
+        safeTasks.find(
           (t) =>
             (t.parentScoutId === scout.id || parseScoutTargetKey(t.scoutId).parentScoutId === scout.id) &&
             (target.traderId
@@ -916,9 +918,13 @@ export function buildScoutRealtimePanoramaSnapshot(
       const taskPositions = isTaskPaused
         ? []
         : task
-          ? task.detectedPositions || []
+          ? Array.isArray(task.detectedPositions)
+            ? task.detectedPositions
+            : []
           : activeTargets.length <= 1
-            ? scout.detectedPositions || []
+            ? Array.isArray(scout.detectedPositions)
+              ? scout.detectedPositions
+              : []
             : [];
 
       if (belongsUpper) {
@@ -1549,7 +1555,7 @@ export function buildScoutRealtimePanoramaSnapshot(
 
   // 下框额外接入：主账号实盘跟单槽位（liveBridgeState.activeSlots）与主账号 WS 直推持仓
   const coveredMainKeys = new Set<string>();
-  if (liveBridgeState?.activeSlots) {
+  if (Array.isArray(liveBridgeState?.activeSlots)) {
     for (const slot of liveBridgeState.activeSlots) {
       if (slot.status !== 'ACTIVE') continue;
       const ex: 'BINANCE' | 'OKX' = slot.exchange === 'OKX' ? 'OKX' : 'BINANCE';

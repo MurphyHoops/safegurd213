@@ -171,7 +171,10 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
   const [remarkDraft, setRemarkDraft] = useState<string>('');
   const cancelRemarkEditRef = useRef<boolean>(false);
   const [blacklistDraft, setBlacklistDraft] = useState<string>(() =>
-    storeState.globalConfig.symbolBlacklist.join(', ')
+    (Array.isArray(storeState?.globalConfig?.symbolBlacklist)
+      ? storeState.globalConfig.symbolBlacklist
+      : []
+    ).join(', ')
   );
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [relayConfig, setRelayConfig] = useState<CommercialRelayConfig>(() =>
@@ -311,7 +314,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
   useEffect(() => {
     setApiDrafts((prev) => {
       const next: Record<string, ScoutApiDraft> = {};
-      for (const s of storeState.scouts) {
+      for (const s of Array.isArray(storeState?.scouts) ? storeState.scouts : []) {
         const extra = proExtrasMap[s.id];
         const resolvedEx: 'OKX' | 'BINANCE' =
           extra?.uiExchange || (s.exchange === 'OKX' ? 'OKX' : 'BINANCE');
@@ -770,7 +773,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
-      for (const s of storeState.scouts) {
+      for (const s of Array.isArray(storeState?.scouts) ? storeState.scouts : []) {
         copySignalEngine.stopScoutWatcher(s.id, true);
       }
       const { importedCount } = copySignalStore.importScoutsBackup(parsed);
@@ -1106,11 +1109,11 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700/80 text-xs font-mono text-cyan-300 font-bold">
-              已编制 {storeState.scouts.length}/{Math.min(8, maxSimScouts >= 999 ? 8 : maxSimScouts)} 路
+              已编制 {(Array.isArray(storeState?.scouts) ? storeState.scouts : []).length}/{Math.min(8, maxSimScouts >= 999 ? 8 : maxSimScouts)} 路
             </span>
             <button
               type="button"
-              disabled={storeState.scouts.length >= 8}
+              disabled={(Array.isArray(storeState?.scouts) ? storeState.scouts : []).length >= 8}
               onClick={onAddScout}
               className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-xs font-black text-white flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed transition-colors"
             >
@@ -1120,7 +1123,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
         </div>
 
         <div className="space-y-3">
-          {storeState.scouts.map((scout) => {
+          {(Array.isArray(storeState?.scouts) ? storeState.scouts : []).map((scout) => {
             const extra = {
               ...DEFAULT_EXTRA_CONFIG,
               uiExchange: scout.exchange === 'OKX' ? ('OKX' as const) : ('BINANCE' as const),
@@ -1142,7 +1145,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               apiSecret: scout.apiSecret || '',
               passphrase: scout.passphrase || '',
             };
-            const scoutTasks = (monitorSnapshot?.tasks || []).filter(
+            const scoutTasks = (Array.isArray(monitorSnapshot?.tasks) ? monitorSnapshot.tasks : []).filter(
               (t) =>
                 t.scoutId === scout.id ||
                 t.parentScoutId === scout.id ||
@@ -1324,11 +1327,13 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               (localTest?.status === 'OK' ? localTest.balanceError : '') ||
               chDisplay?.balanceError ||
               (hasSavedKeys && !draft.dirty ? scout.accountBalance?.balanceError || '' : '');
-            const liveProbeTrace =
-              localTest?.okxProbeTrace ||
-              scoutTask?.lastProbeTrace ||
-              scout.okxProbeTrace ||
-              [];
+            const liveProbeTrace = Array.isArray(localTest?.okxProbeTrace)
+              ? localTest.okxProbeTrace
+              : Array.isArray(scoutTask?.lastProbeTrace)
+                ? scoutTask.lastProbeTrace
+                : Array.isArray(scout.okxProbeTrace)
+                  ? scout.okxProbeTrace
+                  : [];
             const liveProbeAt =
               localTest?.lastProbeAt ||
               scoutTask?.lastProbeAt ||
@@ -1557,9 +1562,9 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                     {/* 删除按钮 */}
                     <button
                       type="button"
-                      disabled={storeState.scouts.length <= 1}
+                      disabled={(Array.isArray(storeState?.scouts) ? storeState.scouts : []).length <= 1}
                       onClick={() => {
-                        if (storeState.scouts.length <= 1) {
+                        if ((Array.isArray(storeState?.scouts) ? storeState.scouts : []).length <= 1) {
                           showToast('warn', '至少保留 1 路侦察兵编制');
                           return;
                         }
@@ -1572,7 +1577,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                         }
                       }}
                       title={
-                        storeState.scouts.length <= 1
+                        (Array.isArray(storeState?.scouts) ? storeState.scouts : []).length <= 1
                           ? '至少保留 1 路侦察兵'
                           : scout.enabled || isBound
                             ? '移除侦察兵（需二次确认）'
@@ -1828,7 +1833,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
                               autoLoad={false}
                               persistKey={`infra:${scout.id}:${draft.exchange}`}
                               syncedSnapshot={
-                                scoutTask || scout.detectedPositions || liveProbeTrace.length > 0
+                                scoutTask || Array.isArray(scout.detectedPositions) || liveProbeTrace.length > 0
                                   ? {
                                       isRunning: scoutTask?.status === 'RUNNING',
                                       status: scoutTask?.status,

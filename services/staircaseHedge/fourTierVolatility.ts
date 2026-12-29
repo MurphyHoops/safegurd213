@@ -39,7 +39,7 @@ export interface FixedManualStepConfig {
   fixedCutRatioOfInitial: number;
   /** 固定每次对冲开仓占初始原仓比例 */
   fixedHedgeOpenRatioOfInitial: number;
-  /** 固定原仓位 B 各轮补仓比例数组（对应节点2/4/6） */
+  /** 固定原仓位 B 各轮补仓比例数组（4轮默认 [0.25, 0.25, 0.25, 0.25]） */
   fixedLegBAddRatiosOfInitial: number[];
 }
 
@@ -77,7 +77,7 @@ export interface VolatilityTierConfig {
   hedgeOpenRatio: number;
   /** 每次补入原仓位 B 的默认比例（如 0.25 表示 1/4，兼容旧配置字段） */
   legBAddRatio: number;
-  /** 原仓位 B 各轮补仓占初始原仓比例数组（3轮对应节点 2/4/6，默认 [0.25, 0.25, 0.5]） */
+  /** 原仓位 B 各轮补仓占初始原仓比例数组（4轮默认 [0.25, 0.25, 0.25, 0.25]） */
   legBAddRatios?: number[];
 }
 
@@ -101,7 +101,7 @@ export const DEFAULT_FIXED_MANUAL_STEP_CONFIG: FixedManualStepConfig = {
   fixedLegBTriggerMultiplier: 1.8,
   fixedCutRatioOfInitial: 0.25,
   fixedHedgeOpenRatioOfInitial: 0.25,
-  fixedLegBAddRatiosOfInitial: [0.25, 0.25, 0.5],
+  fixedLegBAddRatiosOfInitial: [0.25, 0.25, 0.25, 0.25],
 };
 
 /**
@@ -133,7 +133,7 @@ export const DEFAULT_FOUR_TIER_VOLATILITY_CONFIG: FourTierVolatilityConfig = {
       cutRatio: 0.25,
       hedgeOpenRatio: 0.25,
       legBAddRatio: 0.25,
-      legBAddRatios: [0.25, 0.25, 0.5],
+      legBAddRatios: [0.25, 0.25, 0.25, 0.25],
     },
     {
       id: 'TIER_2_MILD',
@@ -147,7 +147,7 @@ export const DEFAULT_FOUR_TIER_VOLATILITY_CONFIG: FourTierVolatilityConfig = {
       cutRatio: 0.25,
       hedgeOpenRatio: 0.25,
       legBAddRatio: 0.25,
-      legBAddRatios: [0.25, 0.25, 0.5],
+      legBAddRatios: [0.25, 0.25, 0.25, 0.25],
     },
     {
       id: 'TIER_3_HIGH',
@@ -161,7 +161,7 @@ export const DEFAULT_FOUR_TIER_VOLATILITY_CONFIG: FourTierVolatilityConfig = {
       cutRatio: 0.25,
       hedgeOpenRatio: 0.25,
       legBAddRatio: 0.25,
-      legBAddRatios: [0.25, 0.25, 0.5],
+      legBAddRatios: [0.25, 0.25, 0.25, 0.25],
     },
     {
       id: 'TIER_4_EXTREME',
@@ -175,7 +175,7 @@ export const DEFAULT_FOUR_TIER_VOLATILITY_CONFIG: FourTierVolatilityConfig = {
       cutRatio: 0.25,
       hedgeOpenRatio: 0.25,
       legBAddRatio: 0.25,
-      legBAddRatios: [0.25, 0.25, 0.5],
+      legBAddRatios: [0.25, 0.25, 0.25, 0.25],
     },
   ],
   manualFixed: {
@@ -186,7 +186,7 @@ export const DEFAULT_FOUR_TIER_VOLATILITY_CONFIG: FourTierVolatilityConfig = {
 
 export interface ResolvedTierThresholds {
   tier: VolatilityTierConfig;
-  /** 原仓第 N 次砍仓/对冲对应的累计亏损阈值（如第1次 2%、第2次 4%、第3次 6%） */
+  /** 原仓第 N 次砍仓/对冲对应的累计亏损阈值（如第1次 2%、第2次 4%、第3次 6%、第4次 8%） */
   getCutAndHedgeLossThreshold: (stepIndex: number) => number;
   /** 原仓位 B 触发开仓的亏损阈值（默认 = 砍仓步长 * legBLossMultiplier，如 2% * 1.8 = 3.6%） */
   legBTriggerLossRatio: number;
@@ -198,6 +198,8 @@ export interface SevenNodeTierParams {
   activeTierId: VolatilityTierId;
   activeTierLabel: string;
   stepLossRatio: number;
+  legBLossMultiplier: number;
+  maxCutHedgeSteps: number;
   legBTriggerLossRatio: number;
   cutRatio: number;
   hedgeOpenRatio: number;
@@ -236,19 +238,23 @@ export function normalizeLegBAddRatios(
     Number.isFinite(fallbackSingleRatio) && fallbackSingleRatio > 0 && fallbackSingleRatio <= 1
       ? roundRatio(fallbackSingleRatio)
       : 0.25;
-  const defaultThree = [
-    safeFallback,
-    safeFallback,
-    Math.min(1, roundRatio(safeFallback * 2)),
-  ];
+  const defaultFour = [safeFallback, safeFallback, safeFallback, safeFallback];
   if (!Array.isArray(rawRatios) || rawRatios.length === 0) {
-    return defaultThree;
+    return defaultFour;
   }
-  return [0, 1, 2].map((idx) => {
+  const isLegacyDefaultThree =
+    rawRatios.length === 3 &&
+    Math.abs(rawRatios[0] - 0.25) < 1e-9 &&
+    Math.abs(rawRatios[1] - 0.25) < 1e-9 &&
+    Math.abs(rawRatios[2] - 0.5) < 1e-9;
+  if (isLegacyDefaultThree) {
+    return [0.25, 0.25, 0.25, 0.25];
+  }
+  return [0, 1, 2, 3].map((idx) => {
     const val = rawRatios[idx];
     return Number.isFinite(val) && val > 0 && val <= 1
       ? roundRatio(val)
-      : defaultThree[idx];
+      : defaultFour[idx];
   });
 }
 
@@ -360,11 +366,15 @@ export function normalizeFourTierVolatilityConfig(
       Number.isFinite(found.legBAddRatio) && found.legBAddRatio > 0 && found.legBAddRatio <= 1
         ? found.legBAddRatio
         : def.legBAddRatio;
-    const defRatios = def.legBAddRatios ?? [0.25, 0.25, 0.5];
+    const defRatios = def.legBAddRatios ?? [0.25, 0.25, 0.25, 0.25];
     const isUnchangedDefaultRatios =
       Array.isArray(found.legBAddRatios) &&
-      found.legBAddRatios.length === defRatios.length &&
-      found.legBAddRatios.every((v, idx) => Math.abs(v - defRatios[idx]) < 1e-9);
+      ((found.legBAddRatios.length === defRatios.length &&
+        found.legBAddRatios.every((v, idx) => Math.abs(v - defRatios[idx]) < 1e-9)) ||
+        (found.legBAddRatios.length === 3 &&
+          Math.abs(found.legBAddRatios[0] - 0.25) < 1e-9 &&
+          Math.abs(found.legBAddRatios[1] - 0.25) < 1e-9 &&
+          Math.abs(found.legBAddRatios[2] - 0.5) < 1e-9));
     const safeLegBRatios =
       isUnchangedDefaultRatios && Math.abs(safeLegB - def.legBAddRatio) > 1e-9
         ? normalizeLegBAddRatios(undefined, safeLegB)
@@ -548,11 +558,9 @@ export function resolveActiveVolatilityThresholds(
 }
 
 /**
- * 将匹配的 4 档波动参数或手动固定参数映射为 7 节点阶梯防爆换仓循环的对称阈值与下单比例：
- * - 节点 1/3/5/7（砍 A & 开对冲）：1s / 2s / 3s / 4s（即 getCutAndHedgeLossThreshold(1..4)）
- * - 节点 2（原 B 开仓）：s * multiplier（即 legBTriggerLossRatio，默认 1.8s -> 3.6%/5.4%/7.2%/9.0%）
- * - 节点 4（补原 B）：2s + (multiplier - 1) * s
- * - 节点 6（补原 B）：3s + (multiplier - 1) * s
+ * 将匹配的 4 档波动参数或手动固定参数映射为阶梯防爆换仓循环的对称阈值与下单比例：
+ * - 砍 A & 开对冲（最多 4 轮，取消第 5 次）：1s / 2s / 3s / 4s（默认 2.0% / 4.0% / 6.0% / 8.0%）
+ * - 原 B 补仓（25/25/25/25 共 4 轮）：s*m / s*m+1s / s*m+2s / s*m+3s（默认 3.6% / 5.6% / 7.6% / 9.6%）
  */
 export function buildSevenNodeParamsFromTier(
   resolved: ResolvedTierThresholds
@@ -573,12 +581,15 @@ export function buildSevenNodeParamsFromTier(
     roundRatio(resolved.getCutAndHedgeLossThreshold(3)),
     roundRatio(resolved.getCutAndHedgeLossThreshold(3) + bOffset),
     roundRatio(resolved.getCutAndHedgeLossThreshold(4)),
+    roundRatio(resolved.getCutAndHedgeLossThreshold(4) + bOffset),
   ];
 
   return {
     activeTierId: resolved.tier.id,
     activeTierLabel: resolved.tier.label,
     stepLossRatio: roundRatio(s),
+    legBLossMultiplier: m,
+    maxCutHedgeSteps: 4,
     legBTriggerLossRatio: roundRatio(resolved.legBTriggerLossRatio),
     cutRatio: resolved.tier.cutRatio,
     hedgeOpenRatio: resolved.tier.hedgeOpenRatio,

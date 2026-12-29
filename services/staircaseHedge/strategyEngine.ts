@@ -146,6 +146,10 @@ export interface HedgeCycleState {
   resolvedVolatilityTier?: ResolvedTierThresholds;
   /** 正在守护的原始主仓 entryId（用于识别平仓后再开/复开新仓位并自动清理旧周期状态） */
   trackedLegAEntryId?: string;
+  /** 9.6% 全平重建原A后的短暂保护窗口结束时间戳（ms），防止未及时刷新的旧持仓回写覆写新原A */
+  reopenGraceUntil?: number;
+  /** 标识该状态所属运行链路（true=实盘，false/undefined=模拟盘） */
+  isLiveMode?: boolean;
   lastReconciledAt: number;
   lastError?: string;
   updatedAt: number;
@@ -582,9 +586,13 @@ const STAIRCASE_STORAGE_PREFIX = 'staircase_hedge_';
 /**
  * 清理浏览器端仅属于「3. 阶梯防爆换仓循环」的临时缓存键，绝不触碰任何其他业务数据。
  */
-export function clearStaircaseBrowserCache(): void {
+export function clearStaircaseBrowserCache(storageKey?: string): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
+    if (storageKey) {
+      window.localStorage.removeItem(storageKey);
+      return;
+    }
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i++) {
       const k = window.localStorage.key(i);
@@ -624,7 +632,7 @@ export function createPendingDirectionState(params: {
         ? `尚未获取 1h K 线数据，暂按保守默认档位：${defaultRule.label}`
         : null;
   const totalU = Math.max(0, Number(params.slotTotalAmountU) || 0);
-  const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 2));
+  const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 3));
   return {
     symbol: params.symbol.toUpperCase(),
     enabled: params.enabled ?? true,
@@ -658,7 +666,7 @@ export function createClearedRuntimeState(
   return createPendingDirectionState({
     symbol,
     slotTotalAmountU: 0,
-    maxRounds: 2,
+    maxRounds: 3,
     enabled: false,
     amplitudeStatus: 'DEGRADED_EMPTY',
     amplitudeNotice: null,
@@ -695,7 +703,7 @@ export function createRoundState(params: {
         : null;
   const totalU = Math.max(0, Number(params.slotTotalAmountU) || 0);
   const fourSteps = calcFourStepAmountFromTotal(totalU);
-  const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 2));
+  const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 3));
   const firstStepAmountU = fourSteps[0];
   const entryPrice = Number(params.entryPrice || 0);
   const initialMain: RoundPositionSnapshot | null =

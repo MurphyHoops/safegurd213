@@ -12,6 +12,7 @@ import {
 } from '../src/utils/apiFetch';
 
 type PriceCallback = (prices: Record<string, number>) => void;
+type MarkPriceCallback = (markPrices: Record<string, number>, fundingRates: Record<string, number>) => void;
 type StatusCallback = (status: { isConnected: boolean, lastMessageTime: number }) => void;
 
 function cleanSymbol(s: string): string {
@@ -54,6 +55,26 @@ export class BinanceWebSocket {
     private visibilityListener: (() => void) | null = null;
     private lastBreadcrumbTime = 0;
 
+    // 🧭 [MARK PRICE & FUNDING RATE STREAM]
+    private markWs: WebSocket | null = null;
+    private markUrls = [
+        'wss://fstream.binance.com/ws/!markPrice@arr@1s',
+        'wss://fstream.binance.me/ws/!markPrice@arr@1s',
+    ];
+    private markUrlIndex = 0;
+    private isMarkConnected = false;
+    private markLastMessageTime = 0;
+    private markReconnectTimer: any = null;
+    private markReconnectLock = false;
+    private markFailures = 0;
+    private lastMarkRestFetchTime = 0;
+    private markPrices: Record<string, number> = {};
+    private fundingRates: Record<string, number> = {};
+    private pendingMarkBuffer: Record<string, number> = {};
+    private pendingFundingBuffer: Record<string, number> = {};
+    private markFlushHandle: any = null;
+    private markCallbacks: Set<MarkPriceCallback> = new Set();
+
     private getLocalWsUrl(): string | null {
         if (typeof window === 'undefined') return null;
         try {
@@ -71,6 +92,7 @@ export class BinanceWebSocket {
         }
 
         this.connect();
+        this.connectMarkPriceWs();
         this.setupEventListeners();
         this.startTimers();
     }
@@ -285,6 +307,13 @@ export class BinanceWebSocket {
                     this.fetchRestPrices();
                 }
             }
+
+            if (this.markCallbacks.size > 0 && (!this.isMarkConnected || now - this.markLastMessageTime > 8000)) {
+                if (now - this.lastMarkRestFetchTime > 8000) {
+                    this.lastMarkRestFetchTime = now;
+                    void this.fetchRestMarkPrices();
+                }
+            }
         }, 1000);
     }
 
@@ -366,6 +395,7 @@ export class BinanceWebSocket {
         this.startTimers();
         this.rotateUrl();
         this.connect();
+        this.connectMarkPriceWs();
         this.fetchRestPrices();
     }
 
@@ -378,6 +408,171 @@ export class BinanceWebSocket {
         return () => {
             this.callbacks.delete(callback);
         };
+    }
+
+    public subscribeMarkPrices(callback: MarkPriceCallback) {
+        this.markCallbacks.add(callback);
+        if (Object.keys(this.markPrices).length > 0) {
+            try {
+                callback({ ...this.markPrices }, { ...this.fundingRates });
+            } catch (_) {}
+        }
+        return () => {
+            this.markCallbacks.delete(callback);
+        };
+    }
+
+    public getMarkPrice(symbol: string): number | undefined {
+        const clean = cleanSymbol(symbol);
+        return this.markPrices[clean];
+    }
+
+    public getFundingRate(symbol: string): number | undefined {
+        const clean = cleanSymbol(symbol);
+        return this.fundingRates[clean];
+    }
+
+    private connectMarkPriceWs() {
+        if (typeof window === 'undefined' || this.isIntentionalClose) return;
+        if (this.markWs && (this.markWs.readyState === WebSocket.CONNECTING || this.markWs.readyState === WebSocket.OPEN)) {
+            return;
+        }
+        if (this.markWs) {
+            try {
+                this.markWs.onopen = null;
+                this.markWs.onmessage = null;
+                this.markWs.onerror = null;
+                this.markWs.onclose = null;
+                this.markWs.close();
+            } catch (_) {}
+            this.markWs = null;
+        }
+
+        const url = this.markUrls[this.markUrlIndex % this.markUrls.length];
+        try {
+            const mws = new WebSocket(url);
+            this.markWs = mws;
+            mws.onopen = () => {
+                if (this.markWs !== mws) return;
+                this.isMarkConnected = true;
+                this.markFailures = 0;
+                this.markLastMessageTime = Date.now();
+            };
+            mws.onmessage = (event) => {
+                if (this.markWs !== mws) return;
+                this.isMarkConnected = true;
+                this.markLastMessageTime = Date.now();
+                try {
+                    const parsed = JSON.parse(event.data);
+                    const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.data) ? parsed.data : [parsed?.data || parsed]);
+                    let hasMark = false;
+                    for (let i = 0; i < arr.length; i++) {
+                        const item = arr[i];
+                        if (!item) continue;
+                        const sym = cleanSymbol(item.s || item.symbol);
+                        if (!sym) continue;
+                        const mp = parseFloat(item.p || item.markPrice || '0');
+                        if (Number.isFinite(mp) && mp > 0) {
+                            this.markPrices[sym] = mp;
+                            this.pendingMarkBuffer[sym] = mp;
+                            hasMark = true;
+                        }
+                        if (item.r !== undefined || item.lastFundingRate !== undefined) {
+                            const fr = parseFloat(item.r ?? item.lastFundingRate ?? '0');
+                            if (Number.isFinite(fr)) {
+                                this.fundingRates[sym] = fr;
+                                this.pendingFundingBuffer[sym] = fr;
+                                hasMark = true;
+                            }
+                        }
+                    }
+                    if (hasMark) {
+                        this.scheduleMarkFlush();
+                    }
+                } catch (_) {}
+            };
+            mws.onclose = () => {
+                if (this.markWs !== mws) return;
+                this.isMarkConnected = false;
+                if (!this.isIntentionalClose) {
+                    this.markUrlIndex = (this.markUrlIndex + 1) % this.markUrls.length;
+                    this.scheduleMarkReconnect();
+                }
+            };
+            mws.onerror = () => {
+                if (this.markWs !== mws) return;
+                this.isMarkConnected = false;
+                try { mws.close(); } catch (_) {}
+            };
+        } catch (_) {
+            this.isMarkConnected = false;
+            this.markUrlIndex = (this.markUrlIndex + 1) % this.markUrls.length;
+            this.scheduleMarkReconnect();
+        }
+    }
+
+    private scheduleMarkReconnect() {
+        if (this.markReconnectLock || this.isIntentionalClose) return;
+        this.markReconnectLock = true;
+        this.markFailures++;
+        const delay = Math.min(25000, 1500 * Math.pow(1.6, Math.min(this.markFailures, 6)));
+        if (this.markReconnectTimer) clearTimeout(this.markReconnectTimer);
+        this.markReconnectTimer = setTimeout(() => {
+            this.markReconnectLock = false;
+            this.connectMarkPriceWs();
+        }, delay);
+    }
+
+    private async fetchRestMarkPrices() {
+        const endpoints = [
+            'https://fapi.binance.com/fapi/v1/premiumIndex',
+            'https://fapi.binance.me/fapi/v1/premiumIndex',
+        ];
+        for (const url of endpoints) {
+            try {
+                const res = await fetchWithFallback(url, { timeout: 6000, priority: 'LOW' });
+                if (!res.ok) continue;
+                const data = await res.json();
+                if (!Array.isArray(data)) continue;
+                let hasAny = false;
+                for (let i = 0; i < data.length; i++) {
+                    const item = data[i];
+                    const sym = cleanSymbol(item?.symbol || '');
+                    if (!sym) continue;
+                    const mp = parseFloat(item.markPrice || '0');
+                    const fr = parseFloat(item.lastFundingRate || '0');
+                    if (Number.isFinite(mp) && mp > 0) {
+                        this.markPrices[sym] = mp;
+                        this.pendingMarkBuffer[sym] = mp;
+                        hasAny = true;
+                    }
+                    if (Number.isFinite(fr)) {
+                        this.fundingRates[sym] = fr;
+                        this.pendingFundingBuffer[sym] = fr;
+                    }
+                }
+                if (hasAny) {
+                    this.markLastMessageTime = Date.now();
+                    this.scheduleMarkFlush();
+                    return;
+                }
+            } catch (_) {}
+        }
+    }
+
+    private scheduleMarkFlush() {
+        if (this.markFlushHandle !== null) return;
+        this.markFlushHandle = setTimeout(() => {
+            this.markFlushHandle = null;
+            const marks = this.pendingMarkBuffer;
+            const fundings = this.pendingFundingBuffer;
+            this.pendingMarkBuffer = {};
+            this.pendingFundingBuffer = {};
+            if (Object.keys(marks).length === 0 && Object.keys(fundings).length === 0) return;
+            this.markCallbacks.forEach((cb) => {
+                try { cb(marks, fundings); } catch (_) {}
+            });
+        }, 120);
     }
 
     public enqueuePriceUpdates(prices: Record<string, number>) {
@@ -465,6 +660,14 @@ export class BinanceWebSocket {
             clearInterval(this.keepAliveTimer);
             this.keepAliveTimer = null;
         }
+        if (this.markReconnectTimer) {
+            clearTimeout(this.markReconnectTimer);
+            this.markReconnectTimer = null;
+        }
+        if (this.markFlushHandle !== null) {
+            clearTimeout(this.markFlushHandle);
+            this.markFlushHandle = null;
+        }
         if (this.flushHandle !== null) {
             if (this.flushUsesRaf && typeof cancelAnimationFrame !== 'undefined') {
                 cancelAnimationFrame(this.flushHandle);
@@ -483,6 +686,8 @@ export class BinanceWebSocket {
             this.visibilityListener = null;
         }
         this.pendingPriceBuffer = {};
+        this.pendingMarkBuffer = {};
+        this.pendingFundingBuffer = {};
         this.isFlushScheduled = false;
         
         if (this.ws) {
@@ -495,8 +700,19 @@ export class BinanceWebSocket {
             } catch (_) {}
             this.ws = null;
         }
+        if (this.markWs) {
+            try {
+                this.markWs.onopen = null;
+                this.markWs.onmessage = null;
+                this.markWs.onerror = null;
+                this.markWs.onclose = null;
+                this.markWs.close();
+            } catch (_) {}
+            this.markWs = null;
+        }
         
         this.isConnected = false;
+        this.isMarkConnected = false;
         this.notifyStatus();
     }
 }

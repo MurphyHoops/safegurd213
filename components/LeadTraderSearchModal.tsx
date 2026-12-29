@@ -293,7 +293,11 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
       (syncedSnapshot.isRunning || syncedSnapshot.isRateLimitedCooldown)
   );
   const initialCacheEntry = initialHasLiveSync ? undefined : sessionLastPositionsMap.get(traderCacheKey);
-  const initialCacheUsable = Boolean(initialCacheEntry && initialCacheEntry.positions.length > 0);
+  const initialCacheUsable = Boolean(
+    initialCacheEntry &&
+      Array.isArray(initialCacheEntry.positions) &&
+      initialCacheEntry.positions.length > 0
+  );
   const initialSyncedHasData = Boolean(
     syncedSnapshot &&
       ((Array.isArray(syncedSnapshot.positions) && syncedSnapshot.positions.length > 0) ||
@@ -374,7 +378,9 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
         (syncedSnapshot.isRunning || syncedSnapshot.isRateLimitedCooldown)
     );
     const cachedSnap = liveSyncActive ? undefined : sessionLastPositionsMap.get(traderCacheKey);
-    const cacheUsable = Boolean(cachedSnap && cachedSnap.positions.length > 0);
+    const cacheUsable = Boolean(
+      cachedSnap && Array.isArray(cachedSnap.positions) && cachedSnap.positions.length > 0
+    );
     manualToggleRef.current = false;
     setExpanded(computeInitialExpanded());
     setLoading(false);
@@ -1149,13 +1155,17 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
     fetchPositions,
   ]);
 
+  const safeSyncedRawPositions = Array.isArray(syncedSnapshot?.positions)
+    ? syncedSnapshot.positions
+    : [];
+
   const hasSyncedActive = Boolean(
     canReadPositions &&
       syncedSnapshot &&
       (syncedSnapshot.isRunning ||
         syncedSnapshot.isRateLimitedCooldown ||
         (isHiddenMode &&
-          (syncedSnapshot.positions.length > 0 ||
+          (safeSyncedRawPositions.length > 0 ||
             syncedSnapshot.lastError ||
             syncedSnapshot.channelErrorDetail)))
   );
@@ -1163,10 +1173,10 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
   const usingSyncedSnapshot = Boolean(hasSyncedActive && !manualOverrideSynced);
 
   const syncedPositions: StandardizedLeadPosition[] = useMemo(() => {
-    if (!hasSyncedActive || !syncedSnapshot || syncedSnapshot.positions.length === 0) {
+    if (!hasSyncedActive || !syncedSnapshot || safeSyncedRawPositions.length === 0) {
       return EMPTY_SYNCED_POSITIONS;
     }
-    return syncedSnapshot.positions.map((p) => {
+    return safeSyncedRawPositions.map((p) => {
       const symStr = String(p.symbol || '');
       const isMasked = Boolean(p.isPrivacyMasked || symStr.startsWith('PRIVACY_'));
       const refPrice = p.markPrice > 0 ? p.markPrice : p.entryPrice;
@@ -1245,8 +1255,8 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
       setFromCache((prev) => (prev ? false : prev));
     } else if (!syncedSnapshot.isRateLimitedCooldown && !syncedSnapshot.lastError) {
       sessionLastPositionsMap.delete(traderCacheKey);
-      setPositions((prev) => (prev.length === 0 ? prev : []));
-      setLastPositions((prev) => (prev.length === 0 ? prev : []));
+      setPositions((prev) => (Array.isArray(prev) && prev.length === 0 ? prev : []));
+      setLastPositions((prev) => (Array.isArray(prev) && prev.length === 0 ? prev : []));
       setFromCache((prev) => (prev ? false : prev));
     }
   }, [hasSyncedActive, cleanTraderId, isHiddenMode, traderCacheKey, syncedSnapshot, syncedPositions, manualOverrideSynced]);
@@ -1313,11 +1323,15 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
     ? syncedSnapshot?.channelErrorDetail || null
     : warning;
   const displayHasLoaded = usingSyncedSnapshot ? true : hasLoaded;
+  const safeProbeTrace = Array.isArray(probeTrace) ? probeTrace : [];
+  const safeSyncedProbeTrace = Array.isArray(syncedSnapshot?.okxProbeTrace)
+    ? syncedSnapshot.okxProbeTrace
+    : [];
   const effectiveTrace = usingSyncedSnapshot
-    ? syncedSnapshot?.okxProbeTrace || []
-    : probeTrace.length > 0
-      ? probeTrace
-      : syncedSnapshot?.okxProbeTrace || [];
+    ? safeSyncedProbeTrace
+    : safeProbeTrace.length > 0
+      ? safeProbeTrace
+      : safeSyncedProbeTrace;
   const effectiveProbeAt = usingSyncedSnapshot
     ? syncedSnapshot?.lastProbeAt || syncedSnapshot?.lastSuccessAt || null
     : lastProbeAt ?? syncedSnapshot?.lastProbeAt ?? syncedSnapshot?.lastSuccessAt ?? null;
@@ -1366,7 +1380,7 @@ export const TraderLivePositionsDrawer: React.FC<TraderLivePositionsDrawerProps>
     onExpandedChange?.(next);
     if (next) {
       if (isHiddenMode) {
-        if (!loading && (!hasLoaded || (syncedSnapshot?.positions.length || 0) === 0 || Boolean(errorMsg))) {
+        if (!loading && (!hasLoaded || safeSyncedRawPositions.length === 0 || Boolean(errorMsg))) {
           void fetchPositions(true);
         }
       } else if (!hasLoaded && !hasSyncedActive) {
@@ -2494,12 +2508,13 @@ const getFallbackTradersForExchange = (
     if (matching.length > 0) return matching;
   }
   const exact = clientSearchCache.get(cacheKey);
-  if (exact && exact.traders.length > 0) return exact.traders;
+  if (exact && Array.isArray(exact.traders) && exact.traders.length > 0) return exact.traders;
   const byEx = lastSuccessTradersByExchange.get(ex);
-  if (byEx && byEx.length > 0) return byEx;
+  if (Array.isArray(byEx) && byEx.length > 0) return byEx;
   if (ex !== 'ALL') {
-    const fromAll = lastSuccessTradersByExchange.get('ALL')?.filter((t) => t.exchange === ex);
-    if (fromAll && fromAll.length > 0) return fromAll;
+    const allList = lastSuccessTradersByExchange.get('ALL');
+    const fromAll = Array.isArray(allList) ? allList.filter((t) => t.exchange === ex) : [];
+    if (fromAll.length > 0) return fromAll;
   }
   return [];
 };

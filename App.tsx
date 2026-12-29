@@ -1598,6 +1598,12 @@ const AppContent: React.FC = () => {
             }
         });
 
+        const unsubscribeMarkPrices = binanceWs.subscribeMarkPrices((marks, fundingRates) => {
+            if (simulatorRef.current) {
+                simulatorRef.current.updateMarkPrices(marks, fundingRates);
+            }
+        });
+
         // Instant refresh when returning from background tab
         const handleVisibilityChange = () => {
             if (typeof document !== 'undefined' && !document.hidden && (Date.now() - lastUiUpdateRef.current > 350)) {
@@ -1658,6 +1664,7 @@ const AppContent: React.FC = () => {
             }
             if (networkHealthDebounceTimer) clearTimeout(networkHealthDebounceTimer);
             unsubscribePrices();
+            unsubscribeMarkPrices();
             unsubscribeStatus();
         };
     }, []);
@@ -1883,6 +1890,7 @@ const AppContent: React.FC = () => {
     const recentlyClosedPositionsRef = useRef<Map<string, number>>(new Map());
     const recentlyOpenedPositionsRef = useRef<Map<string, number>>(new Map());
     const pendingOpenPositionsRef = useRef<Set<string>>(new Set());
+    const hasHydratedStaircaseServerRef = useRef<boolean>(false);
     const lastHedgeAttemptRef = useRef<Map<string, number>>(new Map());
     const lastAutoTransferTimeRef = useRef<number>(0);
     // 🔒 [第二层：前端自动补仓10秒防抖硬锁]
@@ -2222,8 +2230,9 @@ const AppContent: React.FC = () => {
         };
         sim.onRealClose = async (pos, reason, customAmount, ratio) => {
             if (onRealCloseRef.current) {
-                await onRealCloseRef.current(pos, reason, customAmount, ratio);
+                return await onRealCloseRef.current(pos, reason, customAmount, ratio);
             }
+            return true;
         };
         sim.onRealOpen = async (pos, quantity, reason) => {
             if (onRealOpenRef.current) {
@@ -2271,6 +2280,43 @@ const AppContent: React.FC = () => {
             simulatorRef.current.updateSettings(settings);
         }
     }, [settings]);
+
+    // 实盘模式下从服务端恢复 7/8 节点阶梯状态快照（防止清缓存/多端刷新导致状态丢失）
+    useEffect(() => {
+        if (!settings.system.realTrading) {
+            hasHydratedStaircaseServerRef.current = false;
+            return;
+        }
+        let cancelled = false;
+        const controller = new AbortController();
+        void (async () => {
+            try {
+                const resp = await fetch('/api/staircase/status', {
+                    cache: 'no-store',
+                    signal: controller.signal,
+                });
+                if (!resp.ok || cancelled) return;
+                const data = await resp.json().catch(() => null);
+                if (cancelled || !data?.success || !data?.states || !simulatorRef.current) return;
+                const activeSyms = new Set(
+                    simulatorRef.current
+                        .getPositions()
+                        .map((p) => normalizeSymbol(p.symbol))
+                        .filter(Boolean)
+                );
+                simulatorRef.current.staircaseSimBridge.hydrateLiveStatesFromServer(
+                    data.states,
+                    activeSyms.size > 0 ? activeSyms : undefined
+                );
+            } catch {
+                // 忽略启动水合瞬断
+            }
+        })();
+        return () => {
+            cancelled = true;
+            controller.abort();
+        };
+    }, [settings.system.realTrading]);
 
     // --- ⚡ REAL-TIME DUAL-EXCHANGE USER DATA STREAM (Binance + OKX Backend Proxy WS + SSE Wakeup) ---
     useEffect(() => {
@@ -2850,6 +2896,25 @@ const AppContent: React.FC = () => {
                                 p => p && p.exchange === 'OKX' && !p.isBeingClosed && !p.isAmputatedToZero && (p.amount || 0) > 0.0001
                             );
                             simulatorRef.current.setPositions([...taggedBinancePositions, ...preservedOkxPositions]);
+                            if (!hasHydratedStaircaseServerRef.current) {
+                                hasHydratedStaircaseServerRef.current = true;
+                                const activeHydrateSyms = new Set(
+                                    [...taggedBinancePositions, ...preservedOkxPositions]
+                                        .map((p: Position) => normalizeSymbol(p.symbol))
+                                        .filter(Boolean)
+                                );
+                                void fetch('/api/staircase/status', { cache: 'no-store' })
+                                    .then((r) => (r.ok ? r.json() : null))
+                                    .then((stData) => {
+                                        if (stData?.success && stData?.states && simulatorRef.current) {
+                                            simulatorRef.current.staircaseSimBridge.hydrateLiveStatesFromServer(
+                                                stData.states,
+                                                activeHydrateSyms.size > 0 ? activeHydrateSyms : undefined
+                                            );
+                                        }
+                                    })
+                                    .catch(() => {});
+                            }
                             const enrichedPositions = simulatorRef.current.getPositions();
                             setBinanceRealPositions(enrichedPositions);
                             setPositions(enrichedPositions);
@@ -4719,7 +4784,7 @@ const AppContent: React.FC = () => {
         }
     }, []);
 
-    const handleAutoClose = useCallback(async (position: Position, reason: string, customQty?: number, ratio?: number, isManual = false) => {
+    const handleAutoClose = useCallback(async (position: Position, reason: string, customQty?: number, ratio?: number, isManual = false): Promise<boolean> => {
         const cleanSymbol = normalizeSymbol(position.symbol);
         const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
         const isOkxSimulated = !!settingsRef.current.system.okxSimulated;
@@ -4728,7 +4793,7 @@ const AppContent: React.FC = () => {
         const okxPassphrase = settingsRef.current.system.okxPassphrase;
         if (!apiKey || !apiSecret || (posExchange === 'OKX' && !okxPassphrase)) {
             console.error(`[Auto Close] ${posExchange} API keys not configured`);
-            return;
+            return false;
         }
 
         const lockKey = `${cleanSymbol}_${position.side}`;
@@ -4737,7 +4802,7 @@ const AppContent: React.FC = () => {
             if (simulatorRef.current) {
                 simulatorRef.current.addLog("INFO", `⚡ [自动平仓拦截] ${cleanSymbol} 平仓/砍仓正在处理中，拒绝重复提交。`);
             }
-            return;
+            return false;
         }
 
         const isManualOp = isManual || reason.includes('手动');
@@ -4752,7 +4817,7 @@ const AppContent: React.FC = () => {
                 if (simulatorRef.current) {
                     simulatorRef.current.addLog("WARNING", `🛡️ [震荡磨损保护熔断] ${cleanSymbol} 砍仓次数已达上限(${maxAmpCount}次)，停止继续砍仓！`);
                 }
-                return;
+                return false;
             }
         }
 
@@ -4762,7 +4827,7 @@ const AppContent: React.FC = () => {
             if (simulatorRef.current) {
                 simulatorRef.current.addLog("INFO", `⚡ [自动平仓拦截] ${cleanSymbol} 5秒内已平仓/砍仓过，锁定冷却中。`);
             }
-            return;
+            return false;
         }
 
         pendingClosesRef.current.add(lockKey);
@@ -5360,6 +5425,7 @@ const AppContent: React.FC = () => {
                 simulatorRef.current.clearInFlightAmputation(cleanSymbol, position.side);
             }
         }
+        return isSuccess;
     }, []);
 
     const handleAutoOpenRefill = useCallback(async (position: Position, qty: number, reason: string, isManual = false) => {
@@ -5793,8 +5859,26 @@ const AppContent: React.FC = () => {
 
             const resData = await resp.json().catch(() => ({}));
             if (resp.ok && resData?.success) {
-                const filledQty = Number(resData.qty || req.quantity || 0);
-                const avgPrice = Number(resData.price || refPrice || 0);
+                const rawExecQty = Number(resData.executedQty ?? resData.qty ?? 0);
+                const rawFilledConfirmed = resData.filledConfirmed !== undefined
+                    ? Boolean(resData.filledConfirmed)
+                    : rawExecQty > 0;
+                if (!rawFilledConfirmed || !(rawExecQty > 0)) {
+                    const fallbackPrice = Number(resData.avgPrice || resData.price || refPrice || 0);
+                    return {
+                        success: false,
+                        filledQty: 0,
+                        avgPrice: fallbackPrice,
+                        filledAmountU: 0,
+                        orderId: resData.orderId ? String(resData.orderId) : undefined,
+                        filledConfirmed: false,
+                        unconfirmedFill: Boolean(resData.unconfirmedFill ?? true),
+                        error: String(resData?.error || '交易所尚未确认实际成交数量，拒绝记入满额账本'),
+                    };
+                }
+
+                const filledQty = rawExecQty;
+                const avgPrice = Number(resData.avgPrice || resData.price || refPrice || 0);
                 const filledAmountU =
                     Number(resData.cumQuote) > 0
                         ? Number(resData.cumQuote)
@@ -5818,6 +5902,10 @@ const AppContent: React.FC = () => {
                     avgPrice,
                     filledAmountU: Math.round(filledAmountU * 100) / 100,
                     orderId: orderIdStr,
+                    filledConfirmed: true,
+                    isPartialFill: Boolean(resData.isPartialFill),
+                    adjustedByMinNotional: Boolean(resData.adjustedByMinNotional),
+                    minNotional: typeof resData.minNotional === 'number' ? resData.minNotional : undefined,
                 };
             }
             return {
@@ -8170,7 +8258,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             account={account}
                             positions={combinedPositions}
                             tradeLogs={tradeLogs}
-                            staircaseStates={simulatorRef.current?.staircaseSimBridge.getAllStates()}
+                            staircaseStates={simulatorRef.current?.staircaseSimBridge.getAllStates(settings.system.realTrading)}
                             realPrices={realPrices}
                             networkStatus={networkStatus}
                             isOnline={isOnline}

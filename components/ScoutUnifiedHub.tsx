@@ -1236,7 +1236,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   // 自动确保至少有 1 路侦察兵（默认自带 侦察兵1 · 公开免 API 直连）
   useEffect(() => {
     if (!isVisible) return;
-    if (storeState.scouts.length === 0) {
+    if ((Array.isArray(storeState?.scouts) ? storeState.scouts : []).length === 0) {
       const defaultId = `SCOUT_${Date.now().toString(36)}`;
       const initDefaults = loadGlobalOpenParams();
       const firstScout: ScoutAccountConfig = {
@@ -1287,16 +1287,18 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       }));
       copySignalStore.addScout(firstScout);
       setSelectedScoutId(defaultId);
-    } else if (!storeState.scouts.some((s) => s.id === selectedScoutId)) {
-      setSelectedScoutId(storeState.scouts[0].id);
+    } else if (!(Array.isArray(storeState?.scouts) ? storeState.scouts : []).some((s) => s.id === selectedScoutId)) {
+      const firstScout = (Array.isArray(storeState?.scouts) ? storeState.scouts : [])[0];
+      if (firstScout) setSelectedScoutId(firstScout.id);
     }
   }, [isVisible, storeState.scouts, selectedScoutId, setSelectedScoutId]);
 
+  const safeScoutsList = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
   const activeScoutIndex = Math.max(
     0,
-    storeState.scouts.findIndex((s) => s.id === selectedScoutId)
+    safeScoutsList.findIndex((s) => s.id === selectedScoutId)
   );
-  const activeScout = storeState.scouts[activeScoutIndex] || null;
+  const activeScout = safeScoutsList[activeScoutIndex] || null;
 
   const activeExtra: ScoutProExtraConfig = useMemo(() => {
     if (!activeScout) return DEFAULT_EXTRA_CONFIG;
@@ -1357,7 +1359,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   }, []);
 
   const hiddenApiScoutCount = useMemo(() => {
-    return storeState.scouts.filter((s) => {
+    return (Array.isArray(storeState?.scouts) ? storeState.scouts : []).filter((s) => {
       const ex = proExtrasMap[s.id];
       if (ex) return ex.connectionMode === 'HIDDEN_API';
       return Boolean(s.apiKey);
@@ -1374,11 +1376,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     : Boolean(licenseStatus?.antiLiqEnabled);
 
   const handleAddScout = useCallback(() => {
-    if (storeState.scouts.length >= 8) {
+    const currentScouts = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
+    if (currentScouts.length >= 8) {
       showToast('warn', '侦察兵编制最多支持 8 路（侦察兵1 ~ 侦察兵8）');
       return;
     }
-    if (ENABLE_COMMERCIAL_LIMIT && storeState.scouts.length >= maxSimScouts) {
+    if (ENABLE_COMMERCIAL_LIMIT && currentScouts.length >= maxSimScouts) {
       showToast(
         'warn',
         `当前【${licenseStatus?.tierName || '免费试用版'}】最多支持 ${maxSimScouts} 路侦察兵槽位，请升级版本解锁更多槽位`
@@ -1390,7 +1393,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
     const initDefaults = loadGlobalOpenParams();
     const newScout: ScoutAccountConfig = {
       id: newId,
-      name: getNextDefaultScoutName(storeState.scouts),
+      name: getNextDefaultScoutName(currentScouts),
       exchange: 'BINANCE_LEAD',
       targetExchange: 'ACTIVE',
       apiKey: '',
@@ -1448,11 +1451,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const handleRemoveScout = useCallback(
     (scoutId: string) => {
-      if (storeState.scouts.length <= 1) {
+      const currentScouts = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
+      if (currentScouts.length <= 1) {
         showToast('warn', '至少保留 1 路侦察兵编制');
         return;
       }
-      const target = storeState.scouts.find((s) => s.id === scoutId);
+      const target = currentScouts.find((s) => s.id === scoutId);
       copySignalEngine.stopScoutWatcher(scoutId, true);
       copySignalStore.removeScout(scoutId);
       pendingExtrasSaveRef.current = true;
@@ -1545,7 +1549,8 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   const getOpenPositionsCountForTarget = useCallback(
     (scoutId: string, traderId?: string): number => {
       let count = 0;
-      const storeSlots = copySignalStore.getState().slots;
+      const rawSlots = copySignalStore.getState()?.slots;
+      const storeSlots = Array.isArray(rawSlots) ? rawSlots : [];
       const matchedSlotIds = new Set<string>();
       for (const slot of storeSlots) {
         if (slot.status !== 'ACTIVE') continue;
@@ -1559,8 +1564,8 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       const simRep = simEngineReport?.reportsByScout?.[scoutId];
       if (simRep) {
         const simPos = [
-          ...(simRep.openPositions?.protected || []),
-          ...(simRep.openPositions?.baseline || []),
+          ...(Array.isArray(simRep.openPositions?.protected) ? simRep.openPositions.protected : []),
+          ...(Array.isArray(simRep.openPositions?.baseline) ? simRep.openPositions.baseline : []),
         ];
         for (const p of simPos) {
           if (traderId && p.traderId && p.traderId !== traderId) continue;
@@ -1572,7 +1577,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         }
       }
 
-      if (liveBridgeState?.activeSlots) {
+      if (Array.isArray(liveBridgeState?.activeSlots)) {
         for (const ls of liveBridgeState.activeSlots) {
           if (ls.status !== 'ACTIVE') continue;
           const parent = parseScoutTargetKey(ls.parentScoutId || ls.scoutId).parentScoutId;
@@ -1586,7 +1591,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         }
       }
 
-      if (count === 0 && monitorSnapshot?.tasks) {
+      if (count === 0 && Array.isArray(monitorSnapshot?.tasks)) {
         for (const t of monitorSnapshot.tasks) {
           if (t.status === 'PAUSED') continue;
           const parsed = parseScoutTargetKey(t.scoutId);
@@ -2178,11 +2183,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const handleCreatePlatformExclusiveScout = useCallback(
     (trader: StandardizedLeadTrader) => {
-      if (storeState.scouts.length >= 8) {
+      const currentScouts = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
+      if (currentScouts.length >= 8) {
         showToast('warn', '侦察兵编制已满 8 路，请先在现有槽位中选择「清空当前平台带单并切换」');
         return;
       }
-      if (ENABLE_COMMERCIAL_LIMIT && storeState.scouts.length >= maxSimScouts) {
+      if (ENABLE_COMMERCIAL_LIMIT && currentScouts.length >= maxSimScouts) {
         showToast(
           'warn',
           `当前【${licenseStatus?.tierName || '免费试用版'}】最多支持 ${maxSimScouts} 路侦察兵槽位，请先清理空余槽位或升级版本`
@@ -2861,7 +2867,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const handleSelectPoolAccountById = useCallback(
     (accountId: string) => {
-      const target = readOnlyPool.find((p) => p.id === accountId);
+      const target = (Array.isArray(readOnlyPool) ? readOnlyPool : []).find((p) => p.id === accountId);
       if (target) handleAssignPoolAccountToActive(target);
     },
     [readOnlyPool, handleAssignPoolAccountToActive]
@@ -2876,7 +2882,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   }, [activeScout, simEngineReport]);
 
   const activeMonitorTask: MonitorTaskStatusData | null = useMemo(() => {
-    if (!activeScout || !monitorSnapshot) return null;
+    if (!activeScout || !Array.isArray(monitorSnapshot?.tasks)) return null;
     const matched = monitorSnapshot.tasks.filter(
       (t) =>
         t.scoutId === activeScout.id ||
@@ -2891,7 +2897,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   }, [activeScout, monitorSnapshot]);
 
   const activeRejectedReason = useMemo(() => {
-    if (!activeScout || !monitorSnapshot) return null;
+    if (!activeScout || !Array.isArray(monitorSnapshot?.rejectedTasks)) {
+      return activeMonitorTask?.lastError || null;
+    }
     return (
       monitorSnapshot.rejectedTasks.find(
         (r) =>
@@ -3967,7 +3975,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
 
   const radarScoutSlots = useMemo<RadarScoutSlotOption[]>(
     () =>
-      storeState.scouts.map((s) => {
+      (Array.isArray(storeState?.scouts) ? storeState.scouts : []).map((s) => {
         const ex = proExtrasMap[s.id];
         const mode: 'PUBLIC_DIRECT' | 'HIDDEN_API' = ex
           ? ex.connectionMode
@@ -4027,8 +4035,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
   }
 
   // 顶部 4 步主导航实时徽章统计
-  const totalScoutsCount = storeState.scouts.length;
-  const boundScoutsCount = storeState.scouts.filter((s) => {
+  const safeHubScouts = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
+  const totalScoutsCount = safeHubScouts.length;
+  const boundScoutsCount = safeHubScouts.filter((s) => {
     const ex = proExtrasMap[s.id];
     const targets = normalizeFollowTargets(
       {
@@ -4046,18 +4055,18 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
         ex?.boundTrader ||
         leadTraderId ||
         leadTraderName ||
-        (ex?.connectionMode === 'HIDDEN_API' && s.apiKey.trim())
+        (ex?.connectionMode === 'HIDDEN_API' && (s.apiKey || '').trim())
     );
   }).length;
-  const enabledScoutsCount = storeState.scouts.filter((s) => s.enabled).length;
-  const simRunningCount = storeState.scouts.filter((s) => {
+  const enabledScoutsCount = safeHubScouts.filter((s) => s.enabled).length;
+  const simRunningCount = safeHubScouts.filter((s) => {
     const ex = proExtrasMap[s.id];
     const rm = ex?.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
     return s.enabled && rm === 'SIMULATION';
   }).length;
   const liveRunningCount =
     liveBridgeState?.usedLiveSlots ??
-    storeState.scouts.filter((s) => {
+    safeHubScouts.filter((s) => {
       const ex = proExtrasMap[s.id];
       const rm = ex?.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION';
       return s.enabled && rm === 'LIVE';
@@ -4561,7 +4570,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onPauseAll={handlePauseAll}
             onApplyPreset={handleApplyPreset}
             updateActiveExtra={updateActiveExtra}
-            activeLiveSlotsCount={liveBridgeState?.activeSlots.length ?? 0}
+            activeLiveSlotsCount={
+              Array.isArray(liveBridgeState?.activeSlots) ? liveBridgeState.activeSlots.length : 0
+            }
             onEmergencyCloseAllLive={handleEmergencyCloseAllLive}
           />
         )}
@@ -4596,7 +4607,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             onOpenTierModal={openTierModal}
             onGoToInfraZone={() => setActiveZone('infra')}
             onGoToSelectionZone={() => setActiveZone('selection')}
-            activeLiveSlotsCount={liveBridgeState?.activeSlots.length ?? 0}
+            activeLiveSlotsCount={
+              Array.isArray(liveBridgeState?.activeSlots) ? liveBridgeState.activeSlots.length : 0
+            }
             onEmergencyCloseAllLive={handleEmergencyCloseAllLive}
             liveBridgeState={liveBridgeState}
             simEngineReport={simEngineReport}
@@ -4629,11 +4642,12 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
             mainSimAllowedScoutIds={mainControl.mainSimAllowedScoutIds ?? []}
             mainLiveAllowedScoutIds={mainControl.mainLiveAllowedScoutIds ?? []}
             onChangeMainAllowedScoutIds={(mode, scoutIds) => {
+              const safeScoutIds = Array.isArray(scoutIds) ? scoutIds : [];
               const key = mode === 'LIVE' ? 'mainLiveAllowedScoutIds' : 'mainSimAllowedScoutIds';
               const saved = saveMainAccountControl(
                 {
                   ...mainControl,
-                  [key]: scoutIds,
+                  [key]: safeScoutIds,
                 },
                 instanceId
               );
@@ -4641,9 +4655,9 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               const modeLabel = mode === 'LIVE' ? '主账号实盘' : '主账号模拟';
               showToast(
                 'success',
-                scoutIds.length === 0
+                safeScoutIds.length === 0
                   ? `${modeLabel}已恢复为【默认跟随全部侦察兵】（未暂停任何侦察兵）`
-                  : `${modeLabel}已指定仅跟随勾选的 ${scoutIds.length} 个侦察兵（其他侦察兵继续正常运行，不暂停）`
+                  : `${modeLabel}已指定仅跟随勾选的 ${safeScoutIds.length} 个侦察兵（其他侦察兵继续正常运行，不暂停）`
               );
             }}
             mainSimScoutTypeMode={mainControl.mainSimScoutTypeMode ?? 'SINGLE'}

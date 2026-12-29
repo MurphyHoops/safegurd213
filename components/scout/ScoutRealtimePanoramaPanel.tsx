@@ -721,7 +721,7 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
       }
     });
     const unsubStore = copySignalStore.subscribe((next) => {
-      setStoreSlotsSnapshot(next.slots);
+      setStoreSlotsSnapshot(Array.isArray(next?.slots) ? next.slots : []);
     });
     return () => {
       unsubDiag();
@@ -737,7 +737,12 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
     return buildScoutRealtimePanoramaSnapshot({
       scouts,
       proExtrasMap,
-      storeSlots: storeSlotsSnapshot.length > 0 ? storeSlotsSnapshot : storeState.slots,
+      storeSlots:
+        Array.isArray(storeSlotsSnapshot) && storeSlotsSnapshot.length > 0
+          ? storeSlotsSnapshot
+          : Array.isArray(storeState?.slots)
+            ? storeState.slots
+            : [],
       monitorSnapshot,
       liveBridgeState,
       simEngineReport,
@@ -761,12 +766,19 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
     getMarkPrice,
   ]);
 
+  const safeHiddenScoutIds = Array.isArray(histVisPrefs?.hiddenScoutIds)
+    ? histVisPrefs.hiddenScoutIds
+    : [];
+  const safeHiddenItemKeys = Array.isArray(histVisPrefs?.hiddenItemKeys)
+    ? histVisPrefs.hiddenItemKeys
+    : [];
+
   const isHistoricalItemHidden = (item: ScoutPanoramaPositionItem): boolean => {
     if (!item.isHistorical) return false;
-    if (histVisPrefs.hideAllHistorical) return true;
-    if (histVisPrefs.hiddenScoutIds.includes(item.parentScoutId)) return true;
+    if (histVisPrefs?.hideAllHistorical) return true;
+    if (safeHiddenScoutIds.includes(item.parentScoutId)) return true;
     const stableKey = getStableHistoricalItemKey(item);
-    return histVisPrefs.hiddenItemKeys.includes(stableKey);
+    return safeHiddenItemKeys.includes(stableKey);
   };
 
   const filterStatus = (trg: ScoutPanoramaTargetStatus): boolean => {
@@ -851,28 +863,33 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
   }, [lowerItems]);
 
   const activeWsChannelsCount = useMemo(
-    () => wsDiagnostics.channels.filter((c) => c.status === 'CONNECTED').length,
-    [wsDiagnostics.channels]
+    () =>
+      (Array.isArray(wsDiagnostics?.channels) ? wsDiagnostics.channels : []).filter(
+        (c) => c?.status === 'CONNECTED'
+      ).length,
+    [wsDiagnostics?.channels]
   );
 
   const handleHideHistoricalItem = (item: ScoutPanoramaPositionItem) => {
     const key = getStableHistoricalItemKey(item);
-    updateHistVisPrefs((prev) => ({
-      ...prev,
-      hiddenItemKeys: prev.hiddenItemKeys.includes(key)
-        ? prev.hiddenItemKeys
-        : [...prev.hiddenItemKeys, key],
-    }));
+    updateHistVisPrefs((prev) => {
+      const prevKeys = Array.isArray(prev?.hiddenItemKeys) ? prev.hiddenItemKeys : [];
+      return {
+        ...prev,
+        hiddenItemKeys: prevKeys.includes(key) ? prevKeys : [...prevKeys, key],
+      };
+    });
   };
 
   const handleToggleScoutHistorical = (scoutId: string) => {
     updateHistVisPrefs((prev) => {
-      const exists = prev.hiddenScoutIds.includes(scoutId);
+      const prevIds = Array.isArray(prev?.hiddenScoutIds) ? prev.hiddenScoutIds : [];
+      const exists = prevIds.includes(scoutId);
       return {
         ...prev,
         hiddenScoutIds: exists
-          ? prev.hiddenScoutIds.filter((id) => id !== scoutId)
-          : [...prev.hiddenScoutIds, scoutId],
+          ? prevIds.filter((id) => id !== scoutId)
+          : [...prevIds, scoutId],
       };
     });
   };
@@ -941,7 +958,8 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
         return;
       }
 
-      setStoreSlotsSnapshot(copySignalStore.getState().slots);
+      const nextSlots = copySignalStore.getState()?.slots;
+      setStoreSlotsSnapshot(Array.isArray(nextSlots) ? nextSlots : []);
       setPanelFeedback({ type: 'success', text: res.message });
       onShowToast?.('success', res.message);
       setManualOpenTarget(null);
@@ -1076,7 +1094,7 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
 
             {panorama.scoutFilterOptions.map((opt) => {
               const isHiddenForScout =
-                histVisPrefs.hideAllHistorical || histVisPrefs.hiddenScoutIds.includes(opt.id);
+                histVisPrefs?.hideAllHistorical || safeHiddenScoutIds.includes(opt.id);
               return (
                 <button
                   key={`hist-toggle-${opt.id}`}
@@ -1100,9 +1118,9 @@ export const ScoutRealtimePanoramaPanel: React.FC<ScoutRealtimePanoramaPanelProp
           </div>
 
           {(hiddenHistoricalCount > 0 ||
-            histVisPrefs.hideAllHistorical ||
-            histVisPrefs.hiddenScoutIds.length > 0 ||
-            histVisPrefs.hiddenItemKeys.length > 0) && (
+            histVisPrefs?.hideAllHistorical ||
+            safeHiddenScoutIds.length > 0 ||
+            safeHiddenItemKeys.length > 0) && (
             <button
               type="button"
               onClick={handleRestoreAllHistorical}

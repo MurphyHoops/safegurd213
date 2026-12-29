@@ -2327,11 +2327,14 @@ async function startServer() {
                         for (const s of data.symbols) {
                             const lotFilter = s.filters?.find((f: any) => f.filterType === "LOT_SIZE");
                             const notionalFilter = s.filters?.find((f: any) => f.filterType === "MIN_NOTIONAL" || f.filterType === "NOTIONAL");
+                            const parsedMinNotional = notionalFilter
+                                ? parseFloat(notionalFilter.notional || notionalFilter.minNotional || "5")
+                                : 5.0;
                             symbolFilterCache.set(s.symbol, {
                                 stepSize: lotFilter ? parseFloat(lotFilter.stepSize || "0.0001") : 0.0001,
                                 minQty: lotFilter ? parseFloat(lotFilter.minQty || "0.0001") : 0.0001,
                                 qtyPrecision: parseInt(s.quantityPrecision || "4"),
-                                minNotional: notionalFilter ? parseFloat(notionalFilter.notional || notionalFilter.minNotional || "20") : 20.0
+                                minNotional: Number.isFinite(parsedMinNotional) && parsedMinNotional > 0 ? parsedMinNotional : 5.0
                             });
                             if (s.contractType === "PERPETUAL" && s.quoteAsset === "USDT" && s.status === "TRADING") {
                                 perpList.push(String(s.symbol));
@@ -3026,20 +3029,16 @@ async function startServer() {
             }
 
             // 2. Adjust quantity according to symbol filter (LOT_SIZE stepSize, precision and MIN_NOTIONAL)
-            let minNotional = 20.0;
+            let minNotional = 5.0;
             let stepSize = 0.0001;
             let qtyPrecision = 4;
             let minQty = 0.0001;
 
-            const symCachedFilter = symbolFilterCache.get(formattedSymbol);
-            if (symCachedFilter) {
-                stepSize = symCachedFilter.stepSize;
-                minQty = symCachedFilter.minQty;
-                qtyPrecision = symCachedFilter.qtyPrecision;
-                minNotional = symCachedFilter.minNotional;
-            } else {
+            let symCachedFilter = symbolFilterCache.get(formattedSymbol);
+            if (!symCachedFilter) {
                 const exchangeInfo = await getExchangeInfo();
-                if (exchangeInfo && exchangeInfo.symbols) {
+                symCachedFilter = symbolFilterCache.get(formattedSymbol);
+                if (!symCachedFilter && exchangeInfo && Array.isArray(exchangeInfo.symbols)) {
                     const symInfo = exchangeInfo.symbols.find((s: any) => s.symbol === formattedSymbol);
                     if (symInfo) {
                         qtyPrecision = parseInt(symInfo.quantityPrecision || "4");
@@ -3050,13 +3049,20 @@ async function startServer() {
                         }
                         const notionalFilter = symInfo.filters?.find((f: any) => f.filterType === "MIN_NOTIONAL" || f.filterType === "NOTIONAL");
                         if (notionalFilter) {
-                            const parsedNotional = parseFloat(notionalFilter.notional || notionalFilter.minNotional || "20");
+                            const parsedNotional = parseFloat(notionalFilter.notional || notionalFilter.minNotional || "5");
                             if (!isNaN(parsedNotional) && parsedNotional > 0) {
                                 minNotional = parsedNotional;
                             }
                         }
+                        symbolFilterCache.set(formattedSymbol, { stepSize, minQty, qtyPrecision, minNotional });
                     }
                 }
+            }
+            if (symCachedFilter) {
+                stepSize = symCachedFilter.stepSize;
+                minQty = symCachedFilter.minQty;
+                qtyPrecision = symCachedFilter.qtyPrecision;
+                minNotional = symCachedFilter.minNotional;
             }
 
             // 🛡️ [高精度步进量化对齐]: 计算 stepSize 实际小数位数，与 qtyPrecision 取最小值作为物理封顶，彻底杜绝 -1111 精度超限报错
@@ -3089,20 +3095,22 @@ async function startServer() {
             let formattedQtyStr = roundedQty.toFixed(effectiveQtyPrecision);
             finalQty = parseFloat(formattedQtyStr);
 
+            let minNotionalAdjusted = false;
+            const requestedQtyBeforeMinNotional = finalQty;
+
             // Ensure notional requirement (MIN_NOTIONAL) for OPEN orders
             if (action === "OPEN" && currentPrice > 0) {
                 const notionalValue = finalQty * currentPrice;
                 if (notionalValue < minNotional) {
-                    // Check if rounding or input was slightly under minNotional (e.g. 19.8 USDT instead of 20 USDT)
                     const minNeededQty = Math.ceil((minNotional / currentPrice) / stepSize) * stepSize;
                     const adjustedQty = parseFloat(minNeededQty.toFixed(effectiveQtyPrecision));
                     
-                    // If user passed an amount or requested opening/refill/hedge and it's close to minNotional, auto-align upward to satisfy minNotional
-                    const isRefillReq = req.body.isRefill === true || req.body.allowExisting === true || req.body.isHedge === true;
+                    const isRefillReq = req.body.isRefill === true || req.body.allowExisting === true || req.body.isHedge === true || req.body.isStaircaseOrder === true;
                     if (isRefillReq || (amountUsdt && amountUsdt >= minNotional * 0.5) || notionalValue >= minNotional * 0.5) {
                         console.log(`[Binance Order] Auto-adjusting quantity for ${formattedSymbol} from ${finalQty} to ${adjustedQty} (${(adjustedQty * currentPrice).toFixed(2)} USDT) to satisfy Binance MIN_NOTIONAL (${minNotional} USDT) (Refill: ${isRefillReq})`);
                         finalQty = adjustedQty;
                         formattedQtyStr = finalQty.toFixed(effectiveQtyPrecision);
+                        minNotionalAdjusted = true;
                     } else if (finalQty * currentPrice < minNotional) {
                         return res.status(400).json({ 
                             success: false, 
@@ -3490,11 +3498,49 @@ async function startServer() {
                 if (action === "OPEN" && !isRefillOrHedge) {
                     serverRecentOpenedPositions.set(openSymbolLockKey, Date.now());
                 }
-                const rawAvgPrice = parseFloat(orderData.avgPrice || "0");
-                const rawExecQty = parseFloat(orderData.executedQty || "0");
-                const rawCumQuote = parseFloat(orderData.cumQuote || "0");
+                let rawAvgPrice = parseFloat(orderData.avgPrice || "0");
+                let rawExecQty = parseFloat(orderData.executedQty || "0");
+                let rawCumQuote = parseFloat(orderData.cumQuote || "0");
+
+                // 🛡️ 若市价单首帧回报状态为 NEW 或 executedQty === 0，短延迟探针查询真实成交均价与数量，杜绝未成交/部分成交误记满额
+                if (
+                    (orderData.status === "NEW" || rawExecQty <= 0) &&
+                    orderData.orderId &&
+                    binanceBannedUntilTimestamp <= Date.now() &&
+                    !binanceRateLimiter.getStatus().isHighWeight
+                ) {
+                    for (let probeIdx = 0; probeIdx < 2; probeIdx++) {
+                        await new Promise(r => setTimeout(r, 180));
+                        try {
+                            const probeOffset = await syncBinanceServerTime();
+                            const probeTs = Date.now() + probeOffset;
+                            const probeQs = `symbol=${formattedSymbol}&orderId=${orderData.orderId}&timestamp=${probeTs}&recvWindow=10000`;
+                            const probeSig = crypto.createHmac("sha256", apiSecret).update(probeQs).digest("hex");
+                            const probeRes = await fetchWithFallback(`https://fapi.binance.com/fapi/v1/order?${probeQs}&signature=${probeSig}`, {
+                                headers: { "X-MBX-APIKEY": apiKey }
+                            }, 3000);
+                            if (probeRes.ok) {
+                                const probed = await probeRes.json();
+                                if (probed && probed.orderId) {
+                                    orderData = { ...orderData, ...probed };
+                                    rawAvgPrice = parseFloat(orderData.avgPrice || "0");
+                                    rawExecQty = parseFloat(orderData.executedQty || "0");
+                                    rawCumQuote = parseFloat(orderData.cumQuote || "0");
+                                    if (rawExecQty > 0 && orderData.status === "FILLED") {
+                                        break;
+                                    }
+                                }
+                            }
+                        } catch {
+                            // 探针失败时保留显式未确认状态
+                        }
+                    }
+                }
+
+                const filledConfirmed = rawExecQty > 0;
+                const isPartialFill = filledConfirmed && finalQty > 0 && rawExecQty < finalQty * 0.999;
                 const avgPrice = rawAvgPrice > 0 ? rawAvgPrice : (rawExecQty > 0 && rawCumQuote > 0 ? (rawCumQuote / rawExecQty) : currentPrice);
-                const executedQty = rawExecQty > 0 ? rawExecQty : finalQty;
+                const executedQty = filledConfirmed ? rawExecQty : 0;
                 const executedQuote = rawCumQuote > 0 ? rawCumQuote : (executedQty * avgPrice);
 
                 // Invalidate account cache immediately so UI sync receives new position state instantly
@@ -3518,7 +3564,7 @@ async function startServer() {
                 // Auto ensure User Data Stream is alive for this API Key
                 ensureUserDataStream(apiKey);
 
-                // ⚡ 1. Immediately push instant execution update to browser WebSocket (0ms delay)
+                // ⚡ 1. Immediately push instant execution update to browser WebSocket (仅在确认已有成交量时广播 FILLED，避免未确认 0 成交误播满额)
                 broadcastToGeneralSubscribers({
                     type: "BINANCE_ORDER_TRADE_UPDATE",
                     data: {
@@ -3526,11 +3572,11 @@ async function startServer() {
                         clientOrderId: orderData.clientOrderId,
                         side: binanceSide,
                         orderType: "MARKET",
-                        origQty: executedQty,
+                        origQty: finalQty,
                         price: avgPrice,
                         avgPrice: avgPrice,
-                        executionType: "TRADE",
-                        orderStatus: orderData.status || "FILLED",
+                        executionType: filledConfirmed ? "TRADE" : "NEW",
+                        orderStatus: filledConfirmed ? (orderData.status || "FILLED") : (orderData.status || "NEW"),
                         orderId: String(orderData.orderId),
                         lastFilledQty: executedQty,
                         cumFilledQty: executedQty,
@@ -3627,7 +3673,15 @@ async function startServer() {
                     side: binanceSide,
                     positionSide: binancePositionSide,
                     qty: executedQty,
+                    executedQty,
+                    requestedQty: requestedQtyBeforeMinNotional,
+                    filledConfirmed,
+                    isPartialFill,
+                    unconfirmedFill: !filledConfirmed,
+                    minNotional,
+                    adjustedByMinNotional: minNotionalAdjusted,
                     price: avgPrice,
+                    avgPrice,
                     cumQuote: executedQuote,
                     realizedPnl: 0,
                     status: orderData.status,
@@ -3635,7 +3689,9 @@ async function startServer() {
                     leverage: appliedLeverage,
                     trades: [],
                     latestTrade: null,
-                    message: `成功在币安下单: ${action === "OPEN" ? "开仓" : "平仓"} ${side} ${formattedSymbol} ${executedQty} 手（杠杆: ${appliedLeverage}x）！`
+                    message: filledConfirmed
+                        ? `成功在币安下单: ${action === "OPEN" ? "开仓" : "平仓"} ${side} ${formattedSymbol} ${executedQty} 手（杠杆: ${appliedLeverage}x）！`
+                        : `币安已受理委托 ${orderData.orderId} (${orderData.status || "NEW"})，待进一步确认成交回报`
                 });
             } else {
                 const errorCode = orderData.code;
@@ -7874,10 +7930,25 @@ async function startServer() {
                 },
               }
             : undefined,
+        trackedLegAEntryId: typeof st.trackedLegAEntryId === 'string' ? st.trackedLegAEntryId.slice(0, 128) : undefined,
+        reopenGraceUntil: Number.isFinite(Number(st.reopenGraceUntil)) ? Number(st.reopenGraceUntil) : undefined,
         sevenNodeState: rawSn
           ? {
               side: rawSn.side === 'SHORT' ? 'SHORT' : 'LONG',
-              currentNode: Math.max(0, Math.min(7, Math.floor(Number(rawSn.currentNode ?? 0) || 0))),
+              currentNode: Math.max(0, Math.min(8, Math.floor(Number(rawSn.currentNode ?? 0) || 0))),
+              phase: typeof rawSn.phase === 'string' ? rawSn.phase.slice(0, 32) : undefined,
+              cutHedgeStepCount: Number.isFinite(Number(rawSn.cutHedgeStepCount)) ? Math.max(0, Math.floor(Number(rawSn.cutHedgeStepCount))) : undefined,
+              legBFilledCount: Number.isFinite(Number(rawSn.legBFilledCount)) ? Math.max(0, Math.floor(Number(rawSn.legBFilledCount))) : undefined,
+              hedgeReachedProfitTarget: Boolean(rawSn.hedgeReachedProfitTarget),
+              reachedOriginalAEntryPrice: Boolean(rawSn.reachedOriginalAEntryPrice),
+              isPullingBack: Boolean(rawSn.isPullingBack),
+              pendingClearHedgeOnly: Boolean(rawSn.pendingClearHedgeOnly),
+              pendingRestoreLegAU: Number.isFinite(Number(rawSn.pendingRestoreLegAU)) ? Math.max(0, Number(rawSn.pendingRestoreLegAU)) : undefined,
+              adverseExtremePrice: Number(rawSn.adverseExtremePrice ?? 0) || 0,
+              originalAEntryPrice: Number(rawSn.originalAEntryPrice ?? 0) || 0,
+              priorHedgeLossU: Number(rawSn.priorHedgeLossU ?? 0) || 0,
+              promotedAt: Number.isFinite(Number(rawSn.promotedAt)) ? Number(rawSn.promotedAt) : undefined,
+              promotedCooldownUntil: Number.isFinite(Number(rawSn.promotedCooldownUntil)) ? Number(rawSn.promotedCooldownUntil) : undefined,
               legA: {
                 amountU: Number(rawSn.legA?.amountU ?? 0) || 0,
                 qty: Number(rawSn.legA?.qty ?? 0) || 0,

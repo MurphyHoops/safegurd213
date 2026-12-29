@@ -38,6 +38,8 @@ export class MarketSimulator {
     private systemEvents: SystemEvent[];
     private logs: LogEntry[];
     public realPrices: Record<string, number> = {};
+    public realMarkPrices: Record<string, number> = {};
+    public realFundingRates: Record<string, number> = {};
     private symbolsWithFreshPrice: Set<string> = new Set();
     private bootTime: number = Date.now();
     private WARMUP_PERIOD = 2000; // 2s lock after boot to prevent stale data spikes
@@ -45,7 +47,7 @@ export class MarketSimulator {
     
     // Real trading automated execution callbacks
     public onRealHedge?: (position: Position, side: PositionSide, amountUsdt: number, reason: string, exactQty?: number) => Promise<void>;
-    public onRealClose?: (position: Position, reason: string, customAmount?: number, ratio?: number) => Promise<void>;
+    public onRealClose?: (position: Position, reason: string, customAmount?: number, ratio?: number) => Promise<boolean | void>;
     public onRealOpen?: (position: Position, quantity: number, reason: string) => Promise<void>;
     public onRealReopen?: (symbol: string, side: PositionSide, amountUsdt: number, reason: string, extraProps?: Partial<Position>) => Promise<void>;
     public onRealStaircaseOrder?: (req: StaircaseLiveOrderRequest) => Promise<StaircaseLiveOrderResult>;
@@ -771,6 +773,7 @@ export class MarketSimulator {
                     entryTime: primaryOldPos.entryTime || newPos.entryTime,
                     amount: newPos.amount, // 保持实盘或最新来源的真实完整仓位，严禁碎片化
                     entryPrice: resolvedDcaEntryPrice || newPos.entryPrice,
+                    cost_usdt: newPos.cost_usdt || primaryOldPos.cost_usdt,
                     markPrice: (realWsPrice && realWsPrice > 0)
                         ? realWsPrice
                         : (primaryOldPos.markPrice > 0 ? primaryOldPos.markPrice : newPos.markPrice),
@@ -1231,6 +1234,14 @@ export class MarketSimulator {
         const hadPositions = oldPositions.length > 0;
         const countChanged = oldPositions.length !== finalPositions.length;
         this.positions = finalPositions;
+        const activeStaircaseSyms = new Set<string>(
+            finalPositions
+                .filter(p => p && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero)
+                .map(p => normalizeSymbol(p.symbol))
+        );
+        if (!this.settings.system?.realTrading || this.initialSyncCompleted) {
+            this.staircaseSimBridge.reconcileActiveSymbols(activeStaircaseSyms, Boolean(this.settings.system?.realTrading));
+        }
         if (countChanged || shouldForcePersistAmputationLock) {
             this.syncPositionsToStorage(hadPositions && finalPositions.length === 0);
         }
@@ -1325,6 +1336,12 @@ export class MarketSimulator {
         });
         this.positions = this.positions.filter(p => !(normalizeSymbol(p.symbol) === cleanSymbol && (!side || p.side === side)));
         this.cleanAmputatedPositionsForSymbol(symbol);
+        const hasRemainingForSym = this.positions.some(
+            p => normalizeSymbol(p.symbol) === cleanSymbol && (p.amount || 0) > 0.0001 && !p.isAmputatedToZero
+        );
+        if (!hasRemainingForSym && !this.staircaseSimBridge.isSymbolLiveInFlight(cleanSymbol)) {
+            this.staircaseSimBridge.resetSymbol(cleanSymbol, Boolean(this.settings.system?.realTrading));
+        }
         this.syncPositionsToStorage(this.positions.length === 0);
         this.emitUpdate(true);
     }
@@ -1346,6 +1363,28 @@ export class MarketSimulator {
                     this.addLog('WARNING', '⚠️ 检测到网络延迟或断开，已自动暂停所有开新仓策略（平仓不受影响）');
                 } else {
                     this.addLog('SUCCESS', '✅ 网络连接恢复正常，开仓策略已重新激活');
+                }
+            }
+        }
+    }
+
+    public updateMarkPrices(markPrices: Record<string, number>, fundingRates?: Record<string, number>) {
+        if (markPrices) {
+            for (const symbol in markPrices) {
+                const mp = Number(markPrices[symbol]);
+                if (Number.isFinite(mp) && mp > 0) {
+                    const normalized = normalizeSymbol(symbol);
+                    this.realMarkPrices[normalized] = mp;
+                    this.symbolsWithFreshPrice.add(normalized);
+                }
+            }
+        }
+        if (fundingRates) {
+            for (const symbol in fundingRates) {
+                const fr = Number(fundingRates[symbol]);
+                if (Number.isFinite(fr)) {
+                    const normalized = normalizeSymbol(symbol);
+                    this.realFundingRates[normalized] = fr;
                 }
             }
         }
@@ -1426,7 +1465,7 @@ export class MarketSimulator {
         }
 
         if (oldStaircaseEnabled && !newStaircaseEnabled) {
-            this.staircaseSimBridge.resetAll();
+            this.staircaseSimBridge.resetAll(Boolean(newRealTrading));
         }
         
         if (oldRealTrading !== newRealTrading) {
@@ -1956,27 +1995,34 @@ export class MarketSimulator {
             this.saveRecentlyClosedKeys();
 
             if (this.shouldDispatchExchangeOrder(pos) && this.onRealClose) {
-                this.onRealClose(pos, reason);
+                const closePromise = Promise.resolve(this.onRealClose(pos, reason));
                 this.recordTradeLog(pos, reason);
                 // Filter out immediately locally to avoid double-triggering before sync
                 this.positions = this.positions.filter(p => p.entryId !== pos.entryId);
                 this.cleanAmputatedPositionsForSymbol(pos.symbol);
-
-                // 🔒 [盈利清仓即时封存] 若为盈利平仓且该币种持仓已完全清空，立即执行单币周期物理封存
-                const remainingSameSymbolReal = this.positions.filter(p => normalizeSymbol(p.symbol) === cleanTarget && (p.amount || 0) > 0.0001);
-                if (remainingSameSymbolReal.length === 0) {
-                    if (!reason.includes('阶梯防爆7节点全平重建')) {
-                        this.staircaseSimBridge.resetSymbol(pos.symbol);
-                    }
-                    if ((pos.unrealizedPnL || 0) >= 0) {
-                        this.sealSymbolCycle(pos.symbol);
-                    }
-                }
-
-                this.checkAndTriggerAutoReopen(pos, reason);
                 this.syncPositionsToStorage(this.positions.length === 0);
-
                 this.emitUpdate(true);
+
+                void closePromise.then((closedOk) => {
+                    if (closedOk === false) {
+                        return;
+                    }
+                    // 🔒 [盈利清仓即时封存] 仅在实盘确认平仓成交后清理周期并评估自动复开，防竞态抢跑
+                    const remainingSameSymbolReal = this.positions.filter(
+                        p => normalizeSymbol(p.symbol) === cleanTarget && (p.amount || 0) > 0.0001
+                    );
+                    if (remainingSameSymbolReal.length === 0 && !this.staircaseSimBridge.isSymbolLiveInFlight(cleanTarget)) {
+                        if (!reason.includes('阶梯防爆7节点全平重建')) {
+                            this.staircaseSimBridge.resetSymbol(pos.symbol, true);
+                        }
+                        if ((pos.unrealizedPnL || 0) >= 0) {
+                            this.sealSymbolCycle(pos.symbol);
+                        }
+                    }
+                    this.checkAndTriggerAutoReopen(pos, reason);
+                    this.syncPositionsToStorage(this.positions.length === 0);
+                    this.emitUpdate(true);
+                }).catch(() => {});
                 return;
             }
 
@@ -1989,7 +2035,7 @@ export class MarketSimulator {
             const remainingSameSymbolSim = this.positions.filter(p => normalizeSymbol(p.symbol) === cleanTarget && (p.amount || 0) > 0.0001);
             if (remainingSameSymbolSim.length === 0) {
                 if (!reason.includes('阶梯防爆7节点全平重建')) {
-                    this.staircaseSimBridge.resetSymbol(pos.symbol);
+                    this.staircaseSimBridge.resetSymbol(pos.symbol, false);
                 }
                 if ((pos.unrealizedPnL || 0) >= 0) {
                     this.sealSymbolCycle(pos.symbol);
@@ -2287,7 +2333,7 @@ export class MarketSimulator {
 
             // 🔒 [核心封存] 对冲盈利解套清仓或断臂清仓成功，将该币种前序所有止损/砍仓数据彻底封存隔离！
             if (!reason.includes('阶梯防爆7节点全平重建') && !this.positions.some(p => normalizeSymbol(p.symbol) === cleanMainSym && (p.amount || 0) > 0.0001)) {
-                this.staircaseSimBridge.resetSymbol(main.symbol);
+                this.staircaseSimBridge.resetSymbol(main.symbol, Boolean(this.settings.system?.realTrading));
             }
             this.sealSymbolCycle(main.symbol);
 
@@ -3728,8 +3774,8 @@ export class MarketSimulator {
         execPrice: number,
         reason: string
     ): boolean {
-        const liveA = mainPos ? this.positions.find(p => p.entryId === mainPos.entryId && p.amount > 0) ?? null : null;
-        const liveB = legBPos ? this.positions.find(p => p.entryId === legBPos.entryId && p.amount > 0) ?? null : null;
+        let liveA = mainPos ? this.positions.find(p => p.entryId === mainPos.entryId && p.amount > 0) ?? null : null;
+        let liveB = legBPos ? this.positions.find(p => p.entryId === legBPos.entryId && p.amount > 0) ?? null : null;
 
         if (promoteBToA && liveB) {
             const now = Date.now();
@@ -3768,9 +3814,15 @@ export class MarketSimulator {
                 }]
             });
 
-            this.syncPositionsToStorage(false);
-            this.emitUpdate(true);
-            return true;
+            if (restoreToAmountU && restoreToAmountU > 0 && execPrice > 0) {
+                // 节点 7 晋升且尚有缺口时，转为 liveA 继续走下方补仓链路，同时清空 liveB 防止重复合并
+                liveA = liveB;
+                liveB = null;
+            } else {
+                this.syncPositionsToStorage(false);
+                this.emitUpdate(true);
+                return true;
+            }
         }
 
         if (liveA && liveB) {
@@ -5187,9 +5239,38 @@ export class MarketSimulator {
                         positionsChanged = true;
                         for (const removed of matchedToRemove) {
                             const rKey = `${normSym}_${removed.side}`;
+                            const prevClosedTs = this.recentlyClosedKeys.get(rKey) || 0;
                             this.recentlyClosedKeys.set(rKey, closeTs);
                             this.inFlightClosingPool.delete(rKey);
                             this.inFlightRefillPool.delete(rKey);
+
+                            const isSubLegB =
+                                String(removed.entryId || '').startsWith(SEVEN_NODE_LEG_B_PREFIX) ||
+                                String(removed.triggerReason || '').includes(SEVEN_NODE_LEG_B_TAG);
+                            const isStaircaseOwned = Boolean(
+                                this.settings.stopLoss?.staircaseAntiLiqEnabled &&
+                                this.staircaseSimBridge.getSymbolState(normSym, true)
+                            );
+                            const alreadyClosedLocally = prevClosedTs > 0 && closeTs - prevClosedTs < 8000;
+                            if (
+                                accData.m !== 'FUNDING_FEE' &&
+                                !removed.isHedge &&
+                                !removed.mainPositionId &&
+                                !isSubLegB &&
+                                !isStaircaseOwned &&
+                                !alreadyClosedLocally
+                            ) {
+                                const resolvedPx =
+                                    resolvePrice(normSym, this.realMarkPrices) ||
+                                    resolvePrice(normSym, this.realPrices) ||
+                                    removed.markPrice ||
+                                    removed.entryPrice;
+                                const posForReopen: Position = {
+                                    ...removed,
+                                    markPrice: resolvedPx,
+                                };
+                                this.checkAndTriggerAutoReopen(posForReopen, '交易所实盘止盈/止损/外部全平');
+                            }
                         }
                         if (!inferredSide) {
                             this.inFlightClosingPool.delete(normSym);
@@ -6310,6 +6391,14 @@ export class MarketSimulator {
 
         // 4. Check Rescue Rules
         if (this.settings.stopLoss?.staircaseAntiLiqEnabled) {
+            if (!(this.settings.system?.realTrading && !this.initialSyncCompleted)) {
+                const activeStaircaseSyms = new Set<string>(
+                    this.positions
+                        .filter(p => p && p.symbol && Number(p.amount) > 0.0001 && !p.isAmputatedToZero)
+                        .map(p => normalizeSymbol(p.symbol))
+                );
+                this.staircaseSimBridge.reconcileActiveSymbols(activeStaircaseSyms, Boolean(this.settings.system?.realTrading));
+            }
             const simSymbols = new Map<string, Position[]>();
             const liveSymbols = new Map<string, Position[]>();
             for (const pos of this.positions) {
@@ -6329,9 +6418,9 @@ export class MarketSimulator {
             }
 
             const nowMs = Date.now();
-            const maxRounds = Math.max(1, Math.floor(Number(this.settings.stopLoss.staircaseMaxRounds ?? 2) || 2));
+            const maxRounds = Math.max(1, Math.floor(Number(this.settings.stopLoss.staircaseMaxRounds ?? 3) || 3));
 
-            // A) 模拟盘 7 节点同步闭环
+            // A) 模拟盘阶梯闭环
             for (const [symKey, sameSymPositions] of simSymbols.entries()) {
                 // 若同币种中混有实盘分发仓位则跳过，防止误操作
                 if (liveSymbols.has(symKey) || sameSymPositions.some(p => this.shouldDispatchExchangeOrder(p))) {
@@ -6350,14 +6439,11 @@ export class MarketSimulator {
 
                 const slCfg = this.settings.stopLoss;
                 const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const hedgeProfitTargetPct = Number(slCfg.staircaseHedgeProfitTargetPct);
                 const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
-                const nodeStartPct = Number(slCfg.staircaseNodeTriggerStartPct);
                 const ampMinPct = Number(slCfg.staircaseAmpMinPct);
                 const ampMaxPct = Number(slCfg.staircaseAmpMaxPct);
                 const fourTierCfg = normalizeFourTierVolatilityConfig(slCfg.staircaseFourTierConfig);
-                const thresholds = buildNodeThresholdsFromStartPct(
-                    Number.isFinite(nodeStartPct) && nodeStartPct > 0 ? nodeStartPct : 4
-                );
 
                 const res = this.staircaseSimBridge.stepSymbol({
                     symbol: symKey,
@@ -6369,8 +6455,11 @@ export class MarketSimulator {
                     sevenNodeConfig: {
                         profitBufferRatio:
                             Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                        hedgeProfitTargetRatio:
+                            Number.isFinite(hedgeProfitTargetPct) && hedgeProfitTargetPct >= 0 ? hedgeProfitTargetPct / 100 : 0.06,
                         hedgeDrawdownRatioForFullClear:
-                            Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                            Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.02,
+                        maxCutHedgeSteps: 4,
                         disableLegB: Boolean(slCfg.staircaseDisableLegB),
                     },
                     amplitudeRange: {
@@ -6557,21 +6646,25 @@ export class MarketSimulator {
             if (this.onRealStaircaseOrder && liveSymbols.size > 0) {
                 const slCfg = this.settings.stopLoss;
                 const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const hedgeProfitTargetPct = Number(slCfg.staircaseHedgeProfitTargetPct);
                 const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
-                const nodeStartPct = Number(slCfg.staircaseNodeTriggerStartPct);
                 const ampMinPct = Number(slCfg.staircaseAmpMinPct);
                 const ampMaxPct = Number(slCfg.staircaseAmpMaxPct);
                 const fourTierCfg = normalizeFourTierVolatilityConfig(slCfg.staircaseFourTierConfig);
-                const thresholds = buildNodeThresholdsFromStartPct(
-                    Number.isFinite(nodeStartPct) && nodeStartPct > 0 ? nodeStartPct : 4
-                );
 
                 for (const [symKey, sameSymPositions] of liveSymbols.entries()) {
                     const primary = sameSymPositions.find(p => !p.mainPositionId) || sameSymPositions[0];
                     const hasPrice = this.symbolsWithFreshPrice.has(symKey) || (primary.markPrice > 0 && primary.entryPrice > 0);
                     if (!hasPrice) continue;
 
-                    const markPrice = Number(primary.markPrice || resolvePrice(symKey, this.realPrices) || primary.entryPrice || 0);
+                    // 实盘优先采用币安 Mark Price（!markPrice@arr@1s），回退到持仓标记价/Last Price
+                    const markPrice = Number(
+                        resolvePrice(symKey, this.realMarkPrices) ||
+                        primary.markPrice ||
+                        resolvePrice(symKey, this.realPrices) ||
+                        primary.entryPrice ||
+                        0
+                    );
                     if (!(markPrice > 0)) continue;
 
                     const slotAmountU = Number(primary.cost_usdt) > 0
@@ -6581,6 +6674,7 @@ export class MarketSimulator {
                             : Number(primary.amount || 0) * Number(primary.entryPrice || markPrice || 0);
                     const exchange: 'BINANCE' | 'OKX' = primary.exchange === 'OKX' ? 'OKX' : 'BINANCE';
                     const leverage = Math.max(1, Math.floor(Number(primary.leverage || 20) || 20));
+                    const symFundingRate = this.realFundingRates[symKey];
 
                     void this.staircaseSimBridge.stepLiveSymbol({
                         symbol: symKey,
@@ -6594,14 +6688,20 @@ export class MarketSimulator {
                         sevenNodeConfig: {
                             profitBufferRatio:
                                 Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                            hedgeProfitTargetRatio:
+                                Number.isFinite(hedgeProfitTargetPct) && hedgeProfitTargetPct >= 0 ? hedgeProfitTargetPct / 100 : 0.06,
                             hedgeDrawdownRatioForFullClear:
-                                Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.05,
+                                Number.isFinite(hedgeDrawdownPct) && hedgeDrawdownPct >= 0 ? hedgeDrawdownPct / 100 : 0.02,
+                            maxCutHedgeSteps: 4,
                             disableLegB: Boolean(slCfg.staircaseDisableLegB),
+                            estimatedRoundTripFeeRate: 0.001,
+                            estimatedFundingRate: Number.isFinite(symFundingRate) ? symFundingRate : undefined,
                         },
                         amplitudeRange: {
                             minPct: Number.isFinite(ampMinPct) && ampMinPct > 0 ? ampMinPct : 1.5,
                             maxPct: Number.isFinite(ampMaxPct) && ampMaxPct > 0 ? ampMaxPct : 3.0,
                         },
+                        spikeDebounceTicks: 2,
                         enabled: true,
                         now: nowMs,
                         executeOrder: this.onRealStaircaseOrder,
@@ -6613,6 +6713,42 @@ export class MarketSimulator {
                         },
                         onStateSynced: (sym, st) => {
                             this.onStaircaseStateSynced?.(sym, st);
+                        },
+                        onLegClosed: (closedSym, closedSide) => {
+                            this.removePositionLocally(closedSym, closedSide);
+                        },
+                        onPositionReopened: (payload) => {
+                            const normReSym = normalizeSymbol(payload.symbol);
+                            const tsNow = Date.now();
+                            // 清除该币种旧双边仓位并写入短保护期，防止异步 triggerApiSync 滞后时旧持仓/对冲覆盖新原A
+                            const opposite = payload.side === PositionSide.LONG ? PositionSide.SHORT : PositionSide.LONG;
+                            this.recentlyClosedKeys.set(`${normReSym}_${opposite}`, tsNow);
+                            this.saveRecentlyClosedKeys();
+                            const remainingOthers = this.positions.filter(p => normalizeSymbol(p.symbol) !== normReSym);
+                            const reopenedPos: Position = {
+                                id: `${normReSym}_${payload.side}_${payload.entryId}`,
+                                entryId: payload.entryId,
+                                symbol: normReSym,
+                                side: payload.side,
+                                amount: payload.qty,
+                                entryPrice: payload.entryPrice,
+                                markPrice: payload.entryPrice,
+                                cost_usdt: payload.amountU,
+                                initialAmountUsdt: payload.amountU,
+                                initialAmount: payload.qty,
+                                leverage: payload.leverage,
+                                unrealizedPnL: 0,
+                                unrealizedPnLPercentage: 0,
+                                liquidationPrice: 0,
+                                entryTime: tsNow,
+                                isReopened: true,
+                                isHedged: false,
+                                exchange,
+                                triggerReason: '阶梯防爆9.6%后全平重建原A',
+                            };
+                            this.positions = [...remainingOthers, reopenedPos];
+                            this.syncPositionsToStorage(false);
+                            this.emitUpdate(true);
                         },
                     }).catch((err: unknown) => {
                         this.addLog('WARNING', `[阶梯防爆实盘异常] ${symKey}: ${err instanceof Error ? err.message : String(err)}`);
@@ -6690,6 +6826,7 @@ export class MarketSimulator {
         this.saveRecentlyClosedKeys();
         this.saveCooldowns();
         this.positions = [];
+        this.staircaseSimBridge.reconcileActiveSymbols(new Set<string>(), Boolean(this.settings.system?.realTrading));
 
         // 🔒 强制清理 localStorage 与后端磁盘 /data/positions.json 中的所有持仓缓存
         this.syncPositionsToStorage(true);

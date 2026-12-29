@@ -121,8 +121,8 @@ export interface MainAccountWsMiniBadgeProps {
 
 export const MainAccountWsMiniBadge: React.FC<MainAccountWsMiniBadgeProps> = ({ exchange }) => {
   const snapshot = useDualExchangeWsDiagnostics();
-  const channel = snapshot.channels.find(
-    (c) => c.accountRole === 'MAIN_ACCOUNT' && c.exchange === exchange
+  const channel = (Array.isArray(snapshot?.channels) ? snapshot.channels : []).find(
+    (c) => c && c.accountRole === 'MAIN_ACCOUNT' && c.exchange === exchange
   );
   const status: WsChannelConnectionStatus = channel?.status || 'DISCONNECTED';
   const meta = getWsStatusMeta(status);
@@ -286,7 +286,7 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
               </>
             ) : (
               <>
-                展开通道明细 ({snapshot.channels.length}) <ChevronDown size={12} />
+                展开通道明细 ({safeChannels.length}) <ChevronDown size={12} />
               </>
             )}
           </button>
@@ -464,7 +464,12 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] font-mono text-slate-400">
-                        <span>频道：{ch.subscribedChannels.join(', ') || '--'}</span>
+                        <span>
+                          频道：
+                          {(Array.isArray(ch?.subscribedChannels)
+                            ? ch.subscribedChannels.join(', ')
+                            : '') || '--'}
+                        </span>
                         <span>心跳：{formatShortTime(ch.lastHeartbeatAt)}</span>
                         <span>推流：{formatShortTime(ch.lastEventAt)}</span>
                         {ch.balanceError ? (
@@ -541,7 +546,7 @@ export const DualExchangeWsDiagnosticsBar: React.FC<DualExchangeWsDiagnosticsBar
                 </div>
               ) : (
                 <div className="max-h-40 overflow-y-auto space-y-1 custom-scrollbar">
-                  {snapshot.recentEvents.slice(0, 20).map((evt) => {
+                  {safeRecentEvents.slice(0, 20).map((evt) => {
                     const badge = getEventTypeBadge(evt.eventType);
                     return (
                       <div

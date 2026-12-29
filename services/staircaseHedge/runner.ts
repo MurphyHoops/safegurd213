@@ -151,7 +151,7 @@ export class HedgeStrategyRunner {
   }): Promise<HedgeCycleState> {
     const existing = await this.store.load(this.symbol);
     const totalU = Math.max(0, Number(params.slotTotalAmountU) || 0);
-    const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 2));
+    const maxRounds = Math.max(1, Math.floor(params.maxRounds ?? 3));
     const enabled = params.enabled ?? true;
 
     if (existing) {

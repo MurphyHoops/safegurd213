@@ -241,9 +241,10 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   const [confirmEmergencyClose, setConfirmEmergencyClose] = useState(false);
   const [isEmergencyClosing, setIsEmergencyClosing] = useState(false);
   const assignedListRef = useRef<HTMLElement | null>(null);
-  const [favoriteCount, setFavoriteCount] = useState<number>(
-    () => loadFavoriteTraders().length
-  );
+  const [favoriteCount, setFavoriteCount] = useState<number>(() => {
+    const favs = loadFavoriteTraders();
+    return Array.isArray(favs) ? favs.length : 0;
+  });
 
   // 1A. 「跟单号实盘开仓设置」折叠状态 & 表单草稿（默认折叠为一行摘要）
   const [defaultsExpanded, setDefaultsExpanded] = useState<boolean>(false);
@@ -276,7 +277,10 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   const [isSwitchingLiveToSim, setIsSwitchingLiveToSim] = useState<boolean>(false);
 
   useEffect(() => {
-    const syncCount = () => setFavoriteCount(loadFavoriteTraders().length);
+    const syncCount = () => {
+      const favs = loadFavoriteTraders();
+      setFavoriteCount(Array.isArray(favs) ? favs.length : 0);
+    };
     window.addEventListener(SCOUT_FAVORITE_TRADERS_UPDATED_EVENT, syncCount);
     window.addEventListener('storage', syncCount);
     return () => {
@@ -385,20 +389,21 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
       ? defaultsDraft.oldPositionBetterPriceOnly
       : globalOpenParams.oldPositionBetterPriceOnly ?? mainControl.oldPositionBetterPriceOnly
   );
-  const lockedMultiInfo = resolveLockedMultiTraderScout(storeState.scouts, proExtrasMap);
+  const safeScouts = Array.isArray(storeState?.scouts) ? storeState.scouts : [];
+  const lockedMultiInfo = resolveLockedMultiTraderScout(safeScouts, proExtrasMap);
   const lockedMultiScoutLabel = lockedMultiInfo.lockedScout
     ? formatScoutDisplayLabel(lockedMultiInfo.lockedScout)
     : '';
 
-  const assignedScouts = storeState.scouts.filter((s) =>
+  const assignedScouts = safeScouts.filter((s) =>
     isScoutAssigned(s, getScoutExtra(s))
   );
-  const unassignedScouts = storeState.scouts.filter(
+  const unassignedScouts = safeScouts.filter(
     (s) => !isScoutAssigned(s, getScoutExtra(s))
   );
 
   const modalScout =
-    storeState.scouts.find((s) => s.id === paramsModalState.scoutId) || null;
+    safeScouts.find((s) => s.id === paramsModalState.scoutId) || null;
   const modalExtra = modalScout ? getScoutExtra(modalScout) : null;
 
   const maxSlotsDisplay = Math.min(8, maxSimScouts >= 999 ? 8 : maxSimScouts);
@@ -412,7 +417,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
       ? activeScoutIndex
       : Math.max(
           0,
-          storeState.scouts.findIndex((s) => s.id === activeScout.id)
+          safeScouts.findIndex((s) => s.id === activeScout.id)
         );
   const resolvedRunMode: 'SIMULATION' | 'LIVE' =
     activeRunMode ?? (activeExtra.runMode === 'LIVE' ? 'LIVE' : 'SIMULATION');
@@ -425,7 +430,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
   )
     .replace(/\s+/g, '')
     .slice(0, 10)}`;
-  const enabledCount = storeState.scouts.filter((s) => s.enabled).length;
+  const enabledCount = safeScouts.filter((s) => s.enabled).length;
 
   return (
     <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4 custom-scrollbar">
@@ -633,7 +638,8 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         </div>
                         <div className="text-amber-100/80">
                           防重提示：主账号已自动屏蔽其他侦察兵的新开仓请求（避免多侦察兵叠加导致主账号同一币种开仓几十次）；已开存量仓位仍可正常跟随平仓。
-                          {lockedMultiInfo.multiTraderScouts.length > 1
+                          {Array.isArray(lockedMultiInfo?.multiTraderScouts) &&
+                          lockedMultiInfo.multiTraderScouts.length > 1
                             ? ` 当前列表中共有 ${lockedMultiInfo.multiTraderScouts.length} 个多带单侦察兵，系统默认按顺序锁定第 1 个。`
                             : ''}
                         </div>
@@ -1171,7 +1177,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-wrap min-w-0">
             <span className="text-xs font-black text-white shrink-0">策略配置槽位：</span>
-            {storeState.scouts.map((scout) => {
+            {safeScouts.map((scout) => {
               const isSelected = scout.id === activeScout.id;
               const ex = proExtrasMap[scout.id];
               const isLive = ex?.runMode === 'LIVE';
@@ -1332,7 +1338,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                 已指派带单员作战列表
               </h2>
               <span className="px-2 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[11px] font-mono font-bold">
-                已指派 {assignedScouts.length} / {storeState.scouts.length} 路（上限 {maxSlotsDisplay}）
+                已指派 {assignedScouts.length} / {safeScouts.length} 路（上限 {maxSlotsDisplay}）
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-1">
@@ -1341,7 +1347,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {storeState.scouts.length > 0 && (
+            {safeScouts.length > 0 && (
               <div className="flex items-center gap-1.5 text-xs">
                 <span className="text-slate-400 hidden sm:inline">指派目标槽位：</span>
                 <select
@@ -1350,7 +1356,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                   className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-bold text-cyan-300"
                   title="选择搜人雷达默认指派的侦察兵槽位"
                 >
-                  {storeState.scouts.map((s) => {
+                  {safeScouts.map((s) => {
                     const ex = getScoutExtra(s);
                     const { leadTraderName } = getBoundLeadTraderDisplay(s, ex);
                     return (
@@ -1474,7 +1480,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
               const hasCustomParams = Boolean(extra.customOpenParams);
               const resolvedParams = extra.customOpenParams ?? globalOpenParams;
 
-              const slotTasks = (monitorSnapshot?.tasks || []).filter(
+              const slotTasks = (Array.isArray(monitorSnapshot?.tasks) ? monitorSnapshot.tasks : []).filter(
                 (t) =>
                   t.scoutId === scout.id ||
                   t.parentScoutId === scout.id ||
@@ -2544,7 +2550,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                       )}
                     </div>
 
-                    {readOnlyPool.length > 0 && (
+                    {Array.isArray(readOnlyPool) && readOnlyPool.length > 0 && (
                       <select
                         value=""
                         onChange={(e) => {
@@ -2556,7 +2562,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                         <option value="">快捷导入历史小号...</option>
                         {readOnlyPool.map((p) => (
                           <option key={p.id} value={p.id}>
-                            [{p.exchange}] {p.label} ({p.apiKey.slice(0, 6)}...)
+                            [{p.exchange}] {p.label} ({(p.apiKey || '').slice(0, 6)}...)
                           </option>
                         ))}
                       </select>
@@ -2635,7 +2641,7 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
       })()}
 
       <ScoutRealtimePanoramaPanel
-        scouts={storeState.scouts}
+        scouts={safeScouts}
         proExtrasMap={proExtrasMap}
         storeState={storeState}
         monitorSnapshot={monitorSnapshot}

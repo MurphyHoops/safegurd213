@@ -17,7 +17,10 @@ import {
   type VolatilityTierConfig,
   type VolatilityTierId,
 } from '../../services/staircaseHedge/strategyEngine';
-import { STAIRCASE_SIM_STATE_STORAGE_KEY } from '../../services/staircaseHedge/simBridge';
+import {
+  STAIRCASE_LIVE_STATE_STORAGE_KEY,
+  STAIRCASE_SIM_STATE_STORAGE_KEY,
+} from '../../services/staircaseHedge/simBridge';
 import {
   clearApiRateLimit,
   isApiRateLimited,
@@ -171,25 +174,59 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
     };
 
     const refresh = async () => {
-      // 优先读取模拟盘浏览器态；若无模拟态再同步服务端实盘状态
+      let isRealTrading = false;
       try {
         if (typeof window !== 'undefined' && window.localStorage) {
-          const rawSim = window.localStorage.getItem(STAIRCASE_SIM_STATE_STORAGE_KEY);
-          if (rawSim) {
-            const parsed = JSON.parse(rawSim) as Record<string, HedgeCycleState>;
-            const simSnap = summarizeCycleStates(parsed, 'SIM');
-            if (simSnap.activeCount > 0 && !cancelled) {
-              applySnapshot(simSnap);
-              return;
-            }
+          const rawSettings = window.localStorage.getItem('SAVIOR_SETTINGS');
+          if (rawSettings) {
+            const parsedSettings = JSON.parse(rawSettings);
+            isRealTrading = Boolean(parsedSettings?.system?.realTrading);
           }
         }
       } catch {
-        // 忽略损坏缓存
+        // 忽略损坏配置
+      }
+
+      if (!isRealTrading) {
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            const rawSim = window.localStorage.getItem(STAIRCASE_SIM_STATE_STORAGE_KEY);
+            if (rawSim) {
+              const parsed = JSON.parse(rawSim) as Record<string, HedgeCycleState>;
+              const simSnap = summarizeCycleStates(parsed, 'SIM');
+              if (simSnap.activeCount > 0 && !cancelled) {
+                applySnapshot(simSnap);
+                return;
+              }
+            }
+          }
+        } catch {
+          // 忽略损坏缓存
+        }
+        if (!cancelled) {
+          applySnapshot(IDLE_STAIRCASE_SNAPSHOT);
+        }
+        return;
       }
 
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (isApiRateLimited('staircase-status')) return;
+      if (isApiRateLimited('staircase-status')) {
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            const rawLive = window.localStorage.getItem(STAIRCASE_LIVE_STATE_STORAGE_KEY);
+            if (rawLive) {
+              const parsed = JSON.parse(rawLive) as Record<string, HedgeCycleState>;
+              const liveSnap = summarizeCycleStates(parsed, 'SERVER');
+              if (liveSnap.activeCount > 0 && !cancelled) {
+                applySnapshot(liveSnap);
+              }
+            }
+          }
+        } catch {
+          // 忽略损坏缓存
+        }
+        return;
+      }
 
       if (currentController) {
         currentController.abort();
@@ -217,6 +254,25 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
             'SERVER',
             data.config?.lastError ?? null
           );
+          if (serverSnap.activeCount > 0) {
+            applySnapshot(serverSnap);
+            return;
+          }
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              const rawLive = window.localStorage.getItem(STAIRCASE_LIVE_STATE_STORAGE_KEY);
+              if (rawLive) {
+                const parsed = JSON.parse(rawLive) as Record<string, HedgeCycleState>;
+                const liveSnap = summarizeCycleStates(parsed, 'SERVER', data.config?.lastError ?? null);
+                if (liveSnap.activeCount > 0 && !cancelled) {
+                  applySnapshot(liveSnap);
+                  return;
+                }
+              }
+            }
+          } catch {
+            // 忽略损坏缓存
+          }
           applySnapshot(serverSnap);
         }
       } catch {
@@ -284,15 +340,19 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   const polledStatus = useStaircaseLiveStatus(enabled && !runtimeStatus);
   const liveStatus = runtimeStatus ?? polledStatus;
 
-  const maxRounds = Math.max(1, Number(settings.staircaseMaxRounds ?? 2) || 2);
+  const maxRounds = Math.max(1, Number(settings.staircaseMaxRounds ?? 3) || 3);
   const profitBufferPct =
     settings.staircaseProfitBufferPct !== undefined && Number.isFinite(Number(settings.staircaseProfitBufferPct))
       ? Math.max(0, Number(settings.staircaseProfitBufferPct))
       : 5;
+  const hedgeProfitTargetPct =
+    settings.staircaseHedgeProfitTargetPct !== undefined && Number.isFinite(Number(settings.staircaseHedgeProfitTargetPct))
+      ? Math.max(0, Number(settings.staircaseHedgeProfitTargetPct))
+      : 6;
   const hedgeDrawdownPct =
     settings.staircaseHedgeDrawdownPct !== undefined && Number.isFinite(Number(settings.staircaseHedgeDrawdownPct))
       ? Math.max(0, Number(settings.staircaseHedgeDrawdownPct))
-      : 5;
+      : 2;
 
   const effectiveTotalU =
     hasLiveSlotTotal && Number.isFinite(slotTotalAmountU) && slotTotalAmountU > 0 ? slotTotalAmountU : 0;
@@ -377,7 +437,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
     });
   };
 
-  const updateManualFixedLegBRatio = (roundIdx: 0 | 1 | 2, pctVal: number) => {
+  const updateManualFixedLegBRatio = (roundIdx: 0 | 1 | 2 | 3, pctVal: number) => {
     const ratio = Math.min(1, Math.max(0.01, pctVal / 100));
     const nextRatios = normalizeLegBAddRatios(
       fourTierCfg.manualFixed.fixedLegBAddRatiosOfInitial,
@@ -394,8 +454,10 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   };
 
   const resetSevenNodeDefaults = () => {
+    onChange('staircaseHedgeProfitTargetPct', 6);
     onChange('staircaseProfitBufferPct', 5);
-    onChange('staircaseHedgeDrawdownPct', 5);
+    onChange('staircaseHedgeDrawdownPct', 2);
+    onChange('staircaseMaxRounds', 3);
     resetFourTierDefaults();
   };
 
@@ -518,17 +580,17 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             </div>
           </div>
 
-          {/* 节点 7 清仓阈值 + 最大换仓轮次 */}
+          {/* 9.6%清仓阈值 + 最大换仓轮次 */}
           <div className="bg-slate-950/60 border border-slate-700/50 rounded p-2 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-bold text-cyan-300">
-                节点7清仓与换仓轮次设置
+                对冲清仓与换仓轮次设置
               </span>
               <button
                 type="button"
                 onClick={resetSevenNodeDefaults}
                 className="flex items-center gap-1 text-[9px] text-slate-400 hover:text-cyan-300 border border-slate-700 hover:border-cyan-500/50 rounded px-1.5 py-0.5 transition-colors"
-                title="恢复默认值：对冲缓冲5%、回调5%及默认4档波动参数"
+                title="恢复默认值：对冲盈利值6%、回调值2%、上限3轮及默认4档波动参数"
               >
                 <RotateCcw size={9} /> 恢复默认
               </button>
@@ -537,12 +599,12 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-[10px] text-slate-400 block mb-1">
-                  对冲大于原A亏损值 (%)
+                  对冲仓位盈利值 (%)
                 </label>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => stepNum('staircaseProfitBufferPct', profitBufferPct, -0.5, 0)}
+                    onClick={() => stepNum('staircaseHedgeProfitTargetPct', hedgeProfitTargetPct, -0.5, 0)}
                     className="px-1.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] text-slate-200 font-bold"
                     title="减少 0.5%"
                   >
@@ -554,15 +616,15 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                     max={500}
                     step={0.5}
                     className="w-full min-w-0 bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-xs text-cyan-300 font-mono font-bold text-center"
-                    value={profitBufferPct}
+                    value={hedgeProfitTargetPct}
                     onChange={(e) => {
                       const v = parseFloat(e.target.value);
-                      onChange('staircaseProfitBufferPct', Number.isFinite(v) && v >= 0 ? v : 5);
+                      onChange('staircaseHedgeProfitTargetPct', Number.isFinite(v) && v >= 0 ? v : 6);
                     }}
                   />
                   <button
                     type="button"
-                    onClick={() => stepNum('staircaseProfitBufferPct', profitBufferPct, 0.5, 0)}
+                    onClick={() => stepNum('staircaseHedgeProfitTargetPct', hedgeProfitTargetPct, 0.5, 0)}
                     className="px-1.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] text-slate-200 font-bold"
                     title="增加 0.5%"
                   >
@@ -570,13 +632,13 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   </button>
                 </div>
                 <span className="text-[9px] text-slate-500 block mt-0.5 leading-tight">
-                  节点7原A砍完后：对冲盈利 &gt; 原A亏损×(1+{profitBufferPct}%)
+                  9.6%后顺势延续：对冲收益率 ≥ {hedgeProfitTargetPct}%
                 </span>
               </div>
 
               <div>
                 <label className="text-[10px] text-slate-400 block mb-1">
-                  回调值 (%)
+                  对冲仓位回调值 (%)
                 </label>
                 <div className="flex items-center gap-1">
                   <button
@@ -596,7 +658,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                     value={hedgeDrawdownPct}
                     onChange={(e) => {
                       const v = parseFloat(e.target.value);
-                      onChange('staircaseHedgeDrawdownPct', Number.isFinite(v) && v >= 0 ? v : 5);
+                      onChange('staircaseHedgeDrawdownPct', Number.isFinite(v) && v >= 0 ? v : 2);
                     }}
                   />
                   <button
@@ -609,7 +671,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   </button>
                 </div>
                 <span className="text-[9px] text-slate-500 block mt-0.5 leading-tight">
-                  盈利收益率自高点回调差值达 {hedgeDrawdownPct}% 全平重开原A（如10%-8%=2%）
+                  盈利收益率自高点回调差值达 {hedgeDrawdownPct}% 清仓重开原A（如6%-4%=2%）
                 </span>
               </div>
             </div>
@@ -629,12 +691,12 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   const parsed = parseInt(e.target.value, 10);
                   onChange(
                     'staircaseMaxRounds',
-                    Number.isFinite(parsed) && parsed >= 1 ? parsed : 2
+                    Number.isFinite(parsed) && parsed >= 1 ? parsed : 3
                   );
                 }}
               />
               <span className="text-[9px] text-slate-500 block mt-0.5">
-                默认 2 轮，达上限自动收官
+                默认 3 轮，达上限自动收官
               </span>
             </div>
           </div>
@@ -896,14 +958,16 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                 const bRatios = normalizeLegBAddRatios(mf.fixedLegBAddRatiosOfInitial, 0.25);
                 const fixedStepPct = mf.fixedLossStepPct;
                 const fixedBTriPct = fixedStepPct * mf.fixedLegBTriggerMultiplier;
+                const fixedBOffsetPct = (mf.fixedLegBTriggerMultiplier - 1) * fixedStepPct;
                 const nodePreview = [
                   fixedStepPct,
                   fixedBTriPct,
                   fixedStepPct * 2,
-                  fixedStepPct * 2 + fixedBTriPct,
+                  fixedStepPct * 2 + fixedBOffsetPct,
                   fixedStepPct * 3,
-                  fixedStepPct * 3 + fixedBTriPct,
+                  fixedStepPct * 3 + fixedBOffsetPct,
                   fixedStepPct * 4,
+                  fixedStepPct * 4 + fixedBOffsetPct,
                 ];
                 return (
                   <div className="space-y-1.5 pt-1 border-t border-amber-500/20 text-[9px]">
@@ -981,8 +1045,8 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                         />
                       </label>
                     </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {([0, 1, 2] as const).map((rIdx) => (
+                    <div className="grid grid-cols-4 gap-1">
+                      {([0, 1, 2, 3] as const).map((rIdx) => (
                         <label key={rIdx} className="space-y-0.5">
                           <span className="text-slate-500 block">固定原B第{rIdx + 1}轮%</span>
                           <input
@@ -1003,7 +1067,7 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                       ))}
                     </div>
                     <div className="rounded border border-amber-500/25 bg-amber-950/20 px-1.5 py-1 text-[8px] font-mono text-amber-100/90 leading-snug">
-                      7节点阈值预览（无杠杆价格跌幅%）：
+                      8节点阈值预览（无杠杆价格跌幅%，最多4轮砍冲）：
                       {nodePreview.map((p, idx) => `N${idx + 1}:-${formatPctClean(p)}%`).join(' / ')}
                     </div>
                   </div>
@@ -1115,14 +1179,14 @@ export const HedgeProfitExitPanel: React.FC<HedgeProfitExitPanelProps> = ({
               </div>
 
               <div className="text-[11px]">
-                <span className="text-slate-400 block mb-1">MAX_ROUNDS (默认 2)</span>
+                <span className="text-slate-400 block mb-1">MAX_ROUNDS (默认 3)</span>
                 <input
                   type="number"
                   min={1}
                   max={20}
                   value={maxRounds}
                   onChange={(e) =>
-                    onChangeMaxRounds(Math.max(1, parseInt(e.target.value, 10) || 2))
+                    onChangeMaxRounds(Math.max(1, parseInt(e.target.value, 10) || 3))
                   }
                   className="w-full px-2 py-1 rounded bg-slate-800 border border-slate-700 text-white font-mono"
                 />

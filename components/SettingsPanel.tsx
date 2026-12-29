@@ -287,7 +287,7 @@ const SettingsPanel: React.FC<Props> = React.memo(({ settings, handleChange, onF
             signal: controller.signal,
             body: JSON.stringify({
                 enabled: true,
-                maxRounds: Math.max(1, Number(settings.stopLoss.staircaseMaxRounds ?? 2) || 2),
+                maxRounds: Math.max(1, Number(settings.stopLoss.staircaseMaxRounds ?? 3) || 3),
                 slotTotalAmountU: staircaseSlotSummary.hasLiveSlotTotal ? staircaseSlotSummary.slotTotalAmountU : 0,
                 symbolSlotAmountsU,
                 activeExchange: settings.system?.activeExchange === 'OKX' ? 'OKX' : 'BINANCE',
