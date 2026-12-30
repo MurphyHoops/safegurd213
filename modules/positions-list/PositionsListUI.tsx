@@ -9,6 +9,7 @@ import { PositionItem } from './components/PositionItem';
 import { ZeroedLegARow } from './components/ZeroedLegARow';
 import { PositionSettingsModal } from './components/PositionSettingsModal';
 import { AddPositionModal } from './components/AddPositionModal';
+import { RefillPositionModal } from './components/RefillPositionModal';
 import { SyncControlDropdown } from './components/SyncControlDropdown';
 import { DcaInlineCard } from './components/DcaControlDropdown';
 import { ReopenInlineCard } from './components/ReopenControlDropdown';
@@ -53,6 +54,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
     const [showDiagnosticsModal, setShowDiagnosticsModal] = useState(false);
     const [settingsTargetPosition, setSettingsTargetPosition] = useState<Position | null>(null);
     const [addPositionTarget, setAddPositionTarget] = useState<Position | null>(null);
+    const [refillTargetPosition, setRefillTargetPosition] = useState<Position | null>(null);
     const [isHoveredOnList, setIsHoveredOnList] = useState(false);
     const [isPinLocked, setIsPinLocked] = useState(false);
     const [isManualSyncing, setIsManualSyncing] = useState(false);
@@ -834,7 +836,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                     onVerifyPosition={onVerifyPosition}
                                     onManualHedge={onManualHedge}
                                     onManualAmputate={onManualAmputate}
-                                    onManualRefill={onManualRefill}
+                                    onManualRefill={onManualRefill ? (pos) => setRefillTargetPosition(pos) : undefined}
                                     onManualClosePair={onManualClosePair}
                                     aiSmartMasterEnabled={settings?.profit?.aiSmartMasterEnabled}
                                     globalProfitSettings={settings?.profit}
@@ -900,6 +902,22 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                             onAddPosition(symbol, side, amountUsdt, customPrice);
                         } else if ((window as any).simulator) {
                             (window as any).simulator.increasePosition(symbol, side, amountUsdt, customPrice);
+                        }
+                    }}
+                />
+            )}
+
+            {refillTargetPosition && (
+                <RefillPositionModal
+                    isOpen={!!refillTargetPosition}
+                    position={refillTargetPosition}
+                    allPositions={safePositions}
+                    activeExchange={settings?.system?.activeExchange || 'BINANCE'}
+                    livePrice={resolvePrice(refillTargetPosition.symbol, safeRealPrices, refillTargetPosition.markPrice || refillTargetPosition.entryPrice) || refillTargetPosition.markPrice || refillTargetPosition.entryPrice}
+                    onClose={() => setRefillTargetPosition(null)}
+                    onConfirmRefill={(pos, customQty, tier) => {
+                        if (onManualRefill) {
+                            onManualRefill(pos, { customQty, tier });
                         }
                     }}
                 />

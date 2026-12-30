@@ -4,6 +4,8 @@ import { binanceAxios } from '../src/main/api/binanceAxios';
 async function runRateLimiterVerification() {
   console.log('🧪 ========== 开始执行 RateLimiter 零发包与熔断验证 ==========');
 
+  let allPassed = true;
+
   // ----------------------------------------------------
   // 1. 验证常规请求放行
   // ----------------------------------------------------
@@ -12,6 +14,7 @@ async function runRateLimiterVerification() {
     binanceRateLimiter.checkCanRequest(false);
     console.log('✅ 测试 1 通过：常规请求正常放行');
   } catch (err: any) {
+    allPassed = false;
     console.error('❌ 测试 1 失败：初始状态异常阻断', err.message);
   }
 
@@ -38,6 +41,7 @@ async function runRateLimiterVerification() {
   if (requestBlocked) {
     console.log('✅ 测试 2 通过：418 熔断期间本地直接拦截，绝未向币安发出 TCP 数据包！');
   } else {
+    allPassed = false;
     console.error('❌ 测试 2 失败：418 期间请求未被本地拦截，存在冲撞封禁风险！');
   }
 
@@ -51,9 +55,10 @@ async function runRateLimiterVerification() {
   (binanceRateLimiter as any).frozenUntil = 0;
   (binanceRateLimiter as any).frozenReason = '';
   
-  // 模拟响应头：当前权重达到 1000（上限 1200，消耗率 83.3%）
-  binanceRateLimiter.handleResponse(200, { 'x-mbx-used-weight-1m': '1000' });
-  console.log(`📊 当前权重消耗: ${binanceRateLimiter.getStatus().currentWeight1m}/1200 (${(binanceRateLimiter.getStatus().weightUsageRatio * 100).toFixed(1)}%)`);
+  // 模拟响应头：当前权重达到 2000（上限 2400，消耗率 83.3%）
+  binanceRateLimiter.handleResponse(200, { 'x-mbx-used-weight-1m': '2000' });
+  const weightStatus = binanceRateLimiter.getStatus();
+  console.log(`📊 当前权重消耗: ${weightStatus.currentWeight1m}/${weightStatus.maxWeightLimit} (${(weightStatus.weightUsageRatio * 100).toFixed(1)}%)`);
 
   // 3.1 测试非核心请求被阻断
   let nonCoreBlocked = false;
@@ -79,11 +84,12 @@ async function runRateLimiterVerification() {
   if (nonCoreBlocked && coreAllowed) {
     console.log('✅ 测试 3 通过：权重超标时精准推迟巡检任务，并顺利放行核心订单！');
   } else {
+    allPassed = false;
     console.error('❌ 测试 3 失败：权重门禁逻辑未达预期');
   }
 
   console.log('\n🧪 ========== RateLimiter 全量验证执行完毕 ==========');
-  process.exit(0);
+  process.exit(allPassed ? 0 : 1);
 }
 
 runRateLimiterVerification();

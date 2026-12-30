@@ -138,6 +138,7 @@ export function translateBinanceError(code?: number | string, rawMsg?: string): 
     }
 
     const msg = String(rawMsg || '').trim();
+    const msgLower = msg.toLowerCase();
     let translatedMsg = msg;
 
     // 常见英文短语全量中文化映射
@@ -179,10 +180,12 @@ export function translateBinanceError(code?: number | string, rawMsg?: string): 
         translatedMsg = '向币安查询的订单号不存在或已被取消';
     } else if (msg.includes('Invalid listenKey')) {
         translatedMsg = '用户实时数据流监听凭据 (ListenKey) 已失效或过期，正在自动重新申请';
-    } else if (msg.includes('timeout') || msg.includes('ETIMEDOUT') || msg.includes('ECONNRESET') || msg.includes('socket hang up')) {
-        translatedMsg = '网络连接超时或中断，已尝试自动切换备用节点重试';
-    } else if (msg.includes('fetch failed')) {
-        translatedMsg = '网络底层请求失败，无法连通币安 API 节点';
+    } else if (msgLower.includes('timeout') || msgLower.includes('etimedout') || msgLower.includes('econnreset') || msgLower.includes('socket hang up')) {
+        translatedMsg = '网络连接超时或中断，系统将在下个周期自动重试';
+    } else if (msgLower.includes('aborterror') || msgLower.includes('the operation was aborted') || msgLower.includes('signal is aborted')) {
+        translatedMsg = '前端请求等待超时或被主动中止（非币安接口拒单），请检查本地服务响应或网络波动';
+    } else if (msgLower.includes('failed to fetch') || msgLower.includes('fetch failed') || msgLower.includes('load failed')) {
+        translatedMsg = '前端连接本地后端服务或底层网络暂时中断（非币安接口拒单），常见于服务刚重启、休眠唤醒或代理切换';
     } else if (msg.includes('Bad Gateway') || msg.includes('502')) {
         translatedMsg = '币安服务节点网关响应异常 (502 Bad Gateway)，正在重连备用节点';
     } else if (msg.includes('Gateway Timeout') || msg.includes('504')) {
@@ -551,6 +554,8 @@ export interface BinanceResponseOptions {
     errorMessage?: string;
     /** 补充信息 */
     extraInfo?: string;
+    /** 是否为前端底层连接中断/超时等通信异常（非交易所明确拒绝） */
+    isTransportError?: boolean;
     /** 是否手动操作 */
     isManual?: boolean;
     /** 是否为防爆对冲仓位 */
@@ -715,7 +720,10 @@ export function logBinanceInboundResponse(opt: BinanceResponseOptions): void {
             exposureInfo: opt.exposureInfo
         });
     } else {
-        const categoryTag = '🚨 [币安反馈接收 - 异常/拒绝]';
+        const isTransportErr = Boolean(opt.isTransportError);
+        const categoryTag = isTransportErr
+            ? '⚠️ [网络通信异常 - 非币安拒单]'
+            : '🚨 [币安反馈接收 - 异常/拒绝]';
         const translatedError = translateBinanceError(opt.errorCode, opt.errorMessage);
         const parts: string[] = [];
         if (opt.chainId) parts.push(`链路ID: ${opt.chainId}`);
@@ -730,9 +738,11 @@ export function logBinanceInboundResponse(opt: BinanceResponseOptions): void {
         }
         if (opt.extraInfo) parts.push(opt.extraInfo);
 
-        const failTitle = isTradeAction ? `${signalTag} | ${actionTypeTag} | ${positionTag}` : `【${opt.actionType}被拒】`;
+        const failTitle = isTradeAction
+            ? `${signalTag} | ${actionTypeTag} | ${positionTag}`
+            : (isTransportErr ? `【${opt.actionType}】` : `【${opt.actionType}被拒】`);
         const message = `${categoryTag} ${failTitle} | ${parts.join(' | ')}`;
-        emitBinanceLog('DANGER', message, true, {
+        emitBinanceLog(isTransportErr ? 'WARNING' : 'DANGER', message, true, {
             category: 'ERROR',
             chainId: opt.chainId
         });
@@ -1200,12 +1210,26 @@ export async function binanceFetch(input: RequestInfo | URL, init?: RequestInit)
 
             return res;
         } catch (err: any) {
+            const rawErrMsg = String(err?.message || err || '');
+            const isAbortErr = err?.name === 'AbortError' || /abort|aborted/i.test(rawErrMsg);
+            const isConnErr = err?.name === 'TypeError' || /failed to fetch|fetch failed|networkerror|load failed/i.test(rawErrMsg);
+            const isBalanceForce = Boolean(bodyJson?.force);
+            const actionLabel = isBalanceRoute
+                ? `${isBalanceForce ? '手动/深度账户对账' : '定时安全巡检-账户资产与持仓'}${isAbortErr ? '超时' : '连接中断'}`
+                : isOrderRoute
+                    ? `订单网络请求${isAbortErr ? '超时' : '连接中断'}`
+                    : `网络请求${isAbortErr ? '超时' : '连接中断'}`;
+            const detailPrefix = isAbortErr ? '请求超时中止 (AbortError)' : '网络底层连接异常';
             logBinanceInboundResponse({
-                actionType: isOrderRoute ? '订单网络请求' : '网络请求',
+                actionType: actionLabel,
                 success: false,
+                isTransportError: isAbortErr || isConnErr,
                 symbol: bodyJson?.symbol,
                 side: bodyJson?.side,
-                errorMessage: `网络底层连接异常: ${err.message || err}`
+                errorMessage: `${detailPrefix}: ${rawErrMsg}`,
+                extraInfo: isBalanceRoute
+                    ? '接口: /api/binance/validate-and-balance（前端连接本地服务层）'
+                    : undefined
             });
             throw err;
         }

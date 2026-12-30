@@ -97,6 +97,8 @@ interface Props {
   symbolIndex?: number;
   onSymbolChange?: (symbol: string, tf?: string) => void;
   executeTradeSafe?: (symbol: string, side: any, price: number, reason: string, signalTf?: string, signalCandle?: any, entryEmas?: any) => boolean;
+  tradeLogDefaults?: TradeLogChartDefaults;
+  onQuickOpenFromTradeLog?: (symbol: string, side: PositionSide, qty: number, price: number, amountUsdt?: number) => Promise<void> | void;
   onEmaSnapshot?: (snapshot: { symbol: string; timeframe: string; ema10: number | null; ema20: number | null; ema30: number | null; ema40: number | null; close: number; time: number } | null) => void;
 }
 
@@ -173,7 +175,7 @@ const getTfMinutes = (tf: string) => {
     return 15;
 };
 
-import { TradeLog, PositionSide } from '../types';
+import { TradeLog, PositionSide, TradeLogChartDefaults } from '../types';
 import { createPortal } from 'react-dom';
 
 async function fetchKlinesViaWebSocket(safeSymbol: string, timeframe: string, limit: number, isFutures: boolean, delayMs: number = 0): Promise<{ data: any[][], source: string }> {
@@ -475,10 +477,71 @@ const KlineChartModal: React.FC<Props> = ({
   onPrev, 
   onNext,
   executeTradeSafe,
+  tradeLogDefaults,
+  onQuickOpenFromTradeLog,
   onEmaSnapshot
 }) => {
   const backtest = useOptionalBacktest();
   const [isQuickOpening, setIsQuickOpening] = useState(false);
+
+  const isTradeLogSource = useMemo(() => {
+    const s = String(source || '').toLowerCase();
+    return s === 'tradelogs' || s === 'trade_logs' || s === 'trades' || s === 'history';
+  }, [source]);
+
+  const formatQuickQty = useCallback((qtyVal: number): string => {
+    if (!Number.isFinite(qtyVal) || qtyVal <= 0) return '';
+    if (qtyVal >= 1000) return qtyVal.toFixed(2);
+    if (qtyVal >= 1) return qtyVal.toFixed(4);
+    return Number(qtyVal.toPrecision(6)).toString();
+  }, []);
+
+  const resolvedTradeLogQuickDefaults = useMemo(() => {
+    const rawDir = tradeLogDefaults?.defaultSide || propDirection || propSide || PositionSide.LONG;
+    const defaultSide: PositionSide = String(rawDir).toUpperCase() === 'SHORT' || String(rawDir) === '空'
+      ? PositionSide.SHORT
+      : PositionSide.LONG;
+    const defaultQty = (tradeLogDefaults?.defaultQty && tradeLogDefaults.defaultQty > 0)
+      ? tradeLogDefaults.defaultQty
+      : 0;
+    const defaultAmountUsdt = (tradeLogDefaults?.defaultAmountUsdt && tradeLogDefaults.defaultAmountUsdt > 0)
+      ? tradeLogDefaults.defaultAmountUsdt
+      : 0;
+    const closePrice = (tradeLogDefaults?.closePrice && tradeLogDefaults.closePrice > 0)
+      ? tradeLogDefaults.closePrice
+      : (entryPrice && entryPrice > 0 ? entryPrice : 0);
+    return {
+      defaultSide,
+      defaultQty: defaultQty > 0 ? defaultQty : (closePrice > 0 && defaultAmountUsdt > 0 ? defaultAmountUsdt / closePrice : 0),
+      defaultAmountUsdt,
+      closePrice,
+      isFromClosed: Boolean(tradeLogDefaults?.isFromClosed)
+    };
+  }, [tradeLogDefaults, propDirection, propSide, entryPrice]);
+
+  const [showTradeLogQuickOpen, setShowTradeLogQuickOpen] = useState(false);
+  const [tradeLogQuickSide, setTradeLogQuickSide] = useState<PositionSide>(resolvedTradeLogQuickDefaults.defaultSide);
+  const [tradeLogQuickQtyStr, setTradeLogQuickQtyStr] = useState<string>(() => formatQuickQty(resolvedTradeLogQuickDefaults.defaultQty));
+  const [tradeLogQuickUsdtStr, setTradeLogQuickUsdtStr] = useState<string>(() =>
+    resolvedTradeLogQuickDefaults.defaultAmountUsdt > 0 ? resolvedTradeLogQuickDefaults.defaultAmountUsdt.toFixed(2) : ''
+  );
+  const [tradeLogQuickEditMode, setTradeLogQuickEditMode] = useState<'QTY' | 'USDT'>(
+    resolvedTradeLogQuickDefaults.defaultQty > 0 ? 'QTY' : 'USDT'
+  );
+  const [tradeLogUserEdited, setTradeLogUserEdited] = useState(false);
+
+  useEffect(() => {
+    setTradeLogQuickSide(resolvedTradeLogQuickDefaults.defaultSide);
+    setTradeLogQuickQtyStr(formatQuickQty(resolvedTradeLogQuickDefaults.defaultQty));
+    setTradeLogQuickUsdtStr(
+      resolvedTradeLogQuickDefaults.defaultAmountUsdt > 0
+        ? resolvedTradeLogQuickDefaults.defaultAmountUsdt.toFixed(2)
+        : ''
+    );
+    setTradeLogQuickEditMode(resolvedTradeLogQuickDefaults.defaultQty > 0 ? 'QTY' : 'USDT');
+    setTradeLogUserEdited(false);
+    setShowTradeLogQuickOpen(false);
+  }, [propSymbol, resolvedTradeLogQuickDefaults, formatQuickQty]);
 
   // ⚡ 响应式当前活跃币种（支持在弹窗内无缝巡检切换）
   const [activeSymbol, setActiveSymbol] = useState(propSymbol);
@@ -4401,6 +4464,285 @@ const KlineChartModal: React.FC<Props> = ({
                                <span className="text-[10px] font-bold text-white font-mono tracking-wider leading-tight">{symbol.replace('USDT', '')}</span>
                            </div>
                        </>
+                   );
+               })()}
+               {isTradeLogSource && !disablePortal && onQuickOpenFromTradeLog && (() => {
+                   const coinSym = symbol.replace(/USDT$/i, '');
+                   const latestCandleClose = fullData.length > 0 ? fullData[fullData.length - 1].close : 0;
+                   const targetPrice = Number(
+                       latestCandleClose || currentPrice || resolvedTradeLogQuickDefaults.closePrice || entryPrice || 0
+                   );
+                   const parsedQty = Math.max(0, parseFloat(tradeLogQuickQtyStr) || 0);
+                   const parsedUsdt = Math.max(0, parseFloat(tradeLogQuickUsdtStr) || 0);
+                   const effectiveQty = tradeLogQuickEditMode === 'USDT'
+                       ? (targetPrice > 0 && parsedUsdt > 0 ? parsedUsdt / targetPrice : 0)
+                       : parsedQty;
+                   const effectiveUsdt = tradeLogQuickEditMode === 'USDT'
+                       ? parsedUsdt
+                       : (targetPrice > 0 && parsedQty > 0 ? parsedQty * targetPrice : resolvedTradeLogQuickDefaults.defaultAmountUsdt);
+
+                   const displayQtyText = effectiveQty > 0
+                       ? `${formatQuickQty(effectiveQty)} ${coinSym}`
+                       : (effectiveUsdt > 0 ? `${effectiveUsdt.toFixed(1)}U` : '设置数量');
+                   const isShortSelected = tradeLogQuickSide === PositionSide.SHORT;
+
+                   const applyQuickQty = (nextQty: number) => {
+                       setTradeLogUserEdited(true);
+                       setTradeLogQuickEditMode('QTY');
+                       setTradeLogQuickQtyStr(formatQuickQty(nextQty));
+                       if (targetPrice > 0 && nextQty > 0) {
+                           setTradeLogQuickUsdtStr((nextQty * targetPrice).toFixed(2));
+                       }
+                   };
+
+                   const applyQuickUsdt = (nextUsdt: number) => {
+                       setTradeLogUserEdited(true);
+                       setTradeLogQuickEditMode('USDT');
+                       setTradeLogQuickUsdtStr(nextUsdt > 0 ? nextUsdt.toFixed(2) : '');
+                       if (targetPrice > 0 && nextUsdt > 0) {
+                           setTradeLogQuickQtyStr(formatQuickQty(nextUsdt / targetPrice));
+                       }
+                   };
+
+                   const handleResetDefaults = () => {
+                       const defQty = resolvedTradeLogQuickDefaults.defaultQty;
+                       const defUsdt = resolvedTradeLogQuickDefaults.defaultAmountUsdt > 0
+                           ? resolvedTradeLogQuickDefaults.defaultAmountUsdt
+                           : (targetPrice > 0 && defQty > 0 ? defQty * targetPrice : 0);
+                       setTradeLogQuickSide(resolvedTradeLogQuickDefaults.defaultSide);
+                       setTradeLogQuickQtyStr(formatQuickQty(defQty));
+                       setTradeLogQuickUsdtStr(defUsdt > 0 ? defUsdt.toFixed(2) : '');
+                       setTradeLogQuickEditMode(defQty > 0 ? 'QTY' : 'USDT');
+                       setTradeLogUserEdited(false);
+                   };
+
+                   const handleConfirmQuickOpen = () => {
+                       if (isQuickOpening) return;
+                       if (effectiveQty <= 0 || targetPrice <= 0) return;
+                       setIsQuickOpening(true);
+                       setTimeout(() => setIsQuickOpening(false), 2000);
+                       setShowTradeLogQuickOpen(false);
+                       onQuickOpenFromTradeLog(
+                           symbol,
+                           tradeLogQuickSide,
+                           effectiveQty,
+                           targetPrice,
+                           tradeLogQuickEditMode === 'USDT' && effectiveUsdt > 0 ? effectiveUsdt : undefined
+                       );
+                   };
+
+                   const effectiveDisplayUsdt = !tradeLogUserEdited && tradeLogQuickEditMode === 'QTY' && targetPrice > 0 && parsedQty > 0
+                       ? parsedQty * targetPrice
+                       : effectiveUsdt;
+
+                   return (
+                       <div className="relative">
+                           <button
+                               type="button"
+                               onClick={() => {
+                                   if (!tradeLogUserEdited && targetPrice > 0 && parsedQty > 0 && !tradeLogQuickUsdtStr) {
+                                       setTradeLogQuickUsdtStr((parsedQty * targetPrice).toFixed(2));
+                                   } else if (!tradeLogUserEdited && targetPrice > 0 && parsedQty <= 0 && parsedUsdt <= 0) {
+                                       applyQuickUsdt(10);
+                                       setTradeLogUserEdited(false);
+                                   }
+                                   setShowTradeLogQuickOpen(prev => !prev);
+                               }}
+                               disabled={isQuickOpening}
+                               title="默认按该交易日志平仓时的方向与数量一键开仓，点击可查看或修改方向和数量"
+                               className={`flex items-center gap-1 px-2.5 py-1 rounded text-[10px] font-bold transition-all border shadow-sm ${
+                                   isQuickOpening
+                                       ? 'bg-slate-800 border-slate-600 text-slate-300 cursor-not-allowed'
+                                       : isShortSelected
+                                           ? 'bg-rose-600 hover:bg-rose-500 border-rose-400/50 text-white shadow-rose-950/50 active:scale-95 cursor-pointer'
+                                           : 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400/50 text-white shadow-emerald-950/50 active:scale-95 cursor-pointer'
+                               }`}
+                           >
+                               {isQuickOpening ? <Check size={11} className="text-emerald-400" /> : <Zap size={11} className="fill-current" />}
+                               <span>
+                                   {isQuickOpening
+                                       ? '已发开仓指令'
+                                       : `一键开仓 (${isShortSelected ? '空' : '多'} · ${displayQtyText})`}
+                               </span>
+                           </button>
+
+                           {showTradeLogQuickOpen && (
+                               <div
+                                   className="absolute right-0 top-full mt-2 z-[120] w-80 bg-[#0f172a] border border-slate-700 rounded-xl shadow-2xl p-3.5 space-y-3 text-slate-200"
+                                   onClick={(e) => e.stopPropagation()}
+                               >
+                                   <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                                       <div>
+                                           <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                                               <Zap size={12} className="text-amber-400" />
+                                               <span>一键开仓 · {coinSym}</span>
+                                           </div>
+                                           <div className="text-[10px] text-slate-400 mt-0.5">
+                                               {resolvedTradeLogQuickDefaults.isFromClosed
+                                                   ? '默认带入平仓时方向与数量，可随时修改'
+                                                   : '默认带入当前日志方向与数量，可随时修改'}
+                                           </div>
+                                       </div>
+                                       <button
+                                           type="button"
+                                           onClick={() => setShowTradeLogQuickOpen(false)}
+                                           className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800"
+                                       >
+                                           <X size={14} />
+                                       </button>
+                                   </div>
+
+                                   {resolvedTradeLogQuickDefaults.defaultQty > 0 && (
+                                       <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between text-[10px]">
+                                           <span className="text-slate-400">
+                                               {resolvedTradeLogQuickDefaults.isFromClosed ? '平仓原记录:' : '日志原记录:'}
+                                           </span>
+                                           <span className="font-mono font-bold text-slate-200">
+                                               {resolvedTradeLogQuickDefaults.defaultSide === PositionSide.SHORT ? '空' : '多'} · {formatQuickQty(resolvedTradeLogQuickDefaults.defaultQty)} {coinSym}
+                                               {resolvedTradeLogQuickDefaults.defaultAmountUsdt > 0 && (
+                                                   <span className="text-cyan-400 ml-1">
+                                                       (≈{resolvedTradeLogQuickDefaults.defaultAmountUsdt.toFixed(2)} U)
+                                                   </span>
+                                               )}
+                                           </span>
+                                       </div>
+                                   )}
+
+                                   <div className="space-y-1">
+                                       <div className="text-[10px] font-bold text-slate-400">开仓方向（可修改）</div>
+                                       <div className="grid grid-cols-2 gap-1.5">
+                                           <button
+                                               type="button"
+                                               onClick={() => { setTradeLogQuickSide(PositionSide.LONG); setTradeLogUserEdited(true); }}
+                                               className={`py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                                                   tradeLogQuickSide === PositionSide.LONG
+                                                       ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm'
+                                                       : 'bg-slate-800/70 text-slate-400 border-slate-700 hover:text-white'
+                                               }`}
+                                           >
+                                               做多 (LONG)
+                                           </button>
+                                           <button
+                                               type="button"
+                                               onClick={() => { setTradeLogQuickSide(PositionSide.SHORT); setTradeLogUserEdited(true); }}
+                                               className={`py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                                                   tradeLogQuickSide === PositionSide.SHORT
+                                                       ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
+                                                       : 'bg-slate-800/70 text-slate-400 border-slate-700 hover:text-white'
+                                               }`}
+                                           >
+                                               做空 (SHORT)
+                                           </button>
+                                       </div>
+                                   </div>
+
+                                   <div className="space-y-2">
+                                       <div className="flex items-center justify-between text-[10px]">
+                                           <span className="font-bold text-slate-400">开仓数量 / 金额（可修改）</span>
+                                           <span className="font-mono text-cyan-400">
+                                               现价: {targetPrice > 0 ? formatPrice(targetPrice) : '--'}
+                                           </span>
+                                       </div>
+                                       <div className="grid grid-cols-2 gap-2">
+                                           <div>
+                                               <label className="block text-[9px] text-slate-400 mb-0.5">币数量 ({coinSym})</label>
+                                               <input
+                                                   type="number"
+                                                   step="any"
+                                                   min="0"
+                                                   value={tradeLogQuickQtyStr}
+                                                   onChange={(e) => {
+                                                       const raw = e.target.value;
+                                                       setTradeLogUserEdited(true);
+                                                       setTradeLogQuickEditMode('QTY');
+                                                       setTradeLogQuickQtyStr(raw);
+                                                       const val = parseFloat(raw) || 0;
+                                                       if (targetPrice > 0 && val > 0) {
+                                                           setTradeLogQuickUsdtStr((val * targetPrice).toFixed(2));
+                                                       } else {
+                                                           setTradeLogQuickUsdtStr('');
+                                                       }
+                                                   }}
+                                                   placeholder="输入币数"
+                                                   className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold text-white focus:outline-none focus:border-emerald-500"
+                                               />
+                                           </div>
+                                           <div>
+                                               <label className="block text-[9px] text-slate-400 mb-0.5">折合价值 (USDT)</label>
+                                               <input
+                                                   type="number"
+                                                   step="any"
+                                                   min="0"
+                                                   value={tradeLogQuickUsdtStr || (effectiveDisplayUsdt > 0 ? effectiveDisplayUsdt.toFixed(2) : '')}
+                                                   onChange={(e) => {
+                                                       const raw = e.target.value;
+                                                       setTradeLogUserEdited(true);
+                                                       setTradeLogQuickEditMode('USDT');
+                                                       setTradeLogQuickUsdtStr(raw);
+                                                       const val = parseFloat(raw) || 0;
+                                                       if (targetPrice > 0 && val > 0) {
+                                                           setTradeLogQuickQtyStr(formatQuickQty(val / targetPrice));
+                                                       } else {
+                                                           setTradeLogQuickQtyStr('');
+                                                       }
+                                                   }}
+                                                   placeholder="输入U金额"
+                                                   className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold text-white focus:outline-none focus:border-emerald-500"
+                                               />
+                                           </div>
+                                       </div>
+
+                                       <div className="flex flex-wrap gap-1">
+                                           {resolvedTradeLogQuickDefaults.defaultQty > 0 && (
+                                               <button
+                                                   type="button"
+                                                   onClick={handleResetDefaults}
+                                                   className="px-1.5 py-0.5 bg-indigo-950/70 hover:bg-indigo-800/70 text-indigo-300 rounded text-[10px] border border-indigo-700/60"
+                                               >
+                                                   恢复默认
+                                               </button>
+                                           )}
+                                           {resolvedTradeLogQuickDefaults.defaultQty > 0 && (
+                                               <>
+                                                   <button type="button" onClick={() => applyQuickQty(resolvedTradeLogQuickDefaults.defaultQty * 0.5)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">0.5×</button>
+                                                   <button type="button" onClick={() => applyQuickQty(resolvedTradeLogQuickDefaults.defaultQty)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">1×</button>
+                                                   <button type="button" onClick={() => applyQuickQty(resolvedTradeLogQuickDefaults.defaultQty * 2)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">2×</button>
+                                               </>
+                                           )}
+                                           <button type="button" onClick={() => applyQuickUsdt(10)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">10U</button>
+                                           <button type="button" onClick={() => applyQuickUsdt(20)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">20U</button>
+                                           <button type="button" onClick={() => applyQuickUsdt(50)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">50U</button>
+                                           <button type="button" onClick={() => applyQuickUsdt(100)} className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] font-mono border border-slate-700">100U</button>
+                                       </div>
+                                   </div>
+
+                                   <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                                       <button
+                                           type="button"
+                                           onClick={() => setShowTradeLogQuickOpen(false)}
+                                           className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-bold"
+                                       >
+                                           取消
+                                       </button>
+                                       <button
+                                           type="button"
+                                           onClick={handleConfirmQuickOpen}
+                                           disabled={effectiveQty <= 0 || targetPrice <= 0 || isQuickOpening}
+                                           className={`px-3.5 py-1.5 rounded-lg text-[11px] font-bold text-white flex items-center gap-1 shadow-md disabled:opacity-50 disabled:cursor-not-allowed ${
+                                               isShortSelected
+                                                   ? 'bg-rose-600 hover:bg-rose-500'
+                                                   : 'bg-emerald-600 hover:bg-emerald-500'
+                                           }`}
+                                       >
+                                           <Zap size={12} className="fill-current" />
+                                           <span>
+                                               立即开仓 ({isShortSelected ? '空' : '多'} · {effectiveDisplayUsdt > 0 ? `${effectiveDisplayUsdt.toFixed(2)} U` : `${formatQuickQty(effectiveQty)} ${coinSym}`})
+                                           </span>
+                                       </button>
+                                   </div>
+                               </div>
+                           )}
+                       </div>
                    );
                })()}
                {!isAutoScroll && (

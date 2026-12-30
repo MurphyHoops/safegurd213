@@ -260,6 +260,10 @@ export interface StaircaseConfig {
   shortNodeThresholds: number[];
   /** 纯两仓模式：关闭原仓位 B，仅保留原仓位 A 与对冲仓（默认 false） */
   disableLegB?: boolean;
+  /** 纯两仓第 1 档（A > 对冲）仓位权重加权净收益率缓冲阈值（小数口径，默认 0.01 即 1%，与三仓 5% 隔离） */
+  twoLegProfitBufferRatio?: number;
+  /** 纯两仓第 3 档（A < 对冲）对冲浮盈回落剩余设定阈值（小数口径，默认 0.005 即 0.5%） */
+  twoLegTier3RemainProfitRatio?: number;
   /** 预估双边 taker 手续费率（小数口径，默认 0.001 即双边合计 0.1%） */
   estimatedRoundTripFeeRate?: number;
   /** 实时资金费率（8小时小数口径，如 0.0001；正值表示多头付空头收） */
@@ -273,6 +277,8 @@ export interface StaircaseConfig {
 export const DEFAULT_STAIRCASE_CONFIG: StaircaseConfig = {
   baseAmountU: 100,
   profitBufferRatio: 0.05,
+  twoLegProfitBufferRatio: 0.01,
+  twoLegTier3RemainProfitRatio: 0.005,
   hedgeProfitTargetRatio: 0.06,
   hedgeDrawdownRatioForFullClear: 0.02,
   pullbackFlipRatio: 0.002,
@@ -1348,7 +1354,11 @@ export function stepStaircaseCycle(
 
 /**
  * 纯两仓阶梯对冲模式（关闭原仓位 B，仅保留原仓位 A + 对冲仓）。
- * 规则保持完整不变。
+ * 统一以纯价格盈亏 %（无杠杆）计算 4 档触发与收尾闭环：
+ * - 第 1 档（A > 对冲）：按仓位权重加权后的净收益率 % >= 缓冲阈值（默认 1%，可调）-> 平对冲、补 A 至原始开仓量、恢复普通仓位
+ * - 第 2 档（A = 对冲，以第 2 节点砍原仓+加对冲仓次数判定）：行情向 A 利好且 A 盈亏% >= 0% -> 平对冲、补 A 至原始开仓量、恢复普通仓位
+ * - 第 3 档（A < 对冲）：行情向 A 利好，对冲浮盈回落至剩余设定阈值（默认 0.5%，可调），并增加 <=0% 或 [-0.2%, +0.2%] 区间且向 A 利好推进兜底 -> 平对冲、补 A 至原始开仓量、恢复普通仓位
+ * - 第 4 档（A = 0，对冲 = 原始 A 量）：对冲盈利% + 对冲回调% 达标 -> 清仓对冲、确认后新开等量 A、恢复普通仓位；未达标反转时保留回原 A 开仓价或对冲浮盈 <= 0% 兜底
  */
 function stepTwoLegStaircaseCycle(
   next: StaircaseCycleState,
@@ -1360,7 +1370,6 @@ function stepTwoLegStaircaseCycle(
 ): StaircaseDecision {
   const QTY_EPS = 1e-12;
   const hedgeLossU = next.hedge.pnlU < 0 ? Math.abs(next.hedge.pnlU) : 0;
-  const hedgeProfitU = next.hedge.pnlU > 0 ? next.hedge.pnlU : 0;
   const totalLegALossU = calcTotalLegALossU(next.legA);
   const priorHedgeLossU = Math.max(0, Number(next.priorHedgeLossU || 0) || 0);
   const combinedDebtU = totalLegALossU + priorHedgeLossU;
@@ -1368,51 +1377,127 @@ function stepTwoLegStaircaseCycle(
     next.originalAEntryPrice && next.originalAEntryPrice > 0
       ? next.originalAEntryPrice
       : next.legA.entryPrice;
-  const hasHedge = next.hedge.amountU > 0 && next.hedge.qty > 0;
+  const hasHedge = next.hedge.amountU > 0 && next.hedge.qty > QTY_EPS;
+  const hasA = next.legA.amountU > 0 && next.legA.qty > QTY_EPS;
+
+  // 0. 孤儿对冲清仓续尾（如第 4 档清仓中断时续平剩余对冲并衔接重开）
+  if (next.pendingClearHedgeOnly && hasHedge) {
+    const freshState = createInitialSevenNodeState({
+      side: prev.side,
+      baseAmountU: config.baseAmountU,
+      entryPrice: currentPrice,
+    });
+    return {
+      action: 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT',
+      nodeTriggered: prev.currentNode || 7,
+      nextState: freshState,
+      totalLegALossU: combinedDebtU,
+      orders: {
+        closeAll: true,
+        reopenLegAU: config.baseAmountU,
+        reopenSide: prev.side,
+      },
+      reason: `纯两仓第4档：继续完成剩余${next.hedge.amountU.toFixed(2)}U对冲清仓并新开等量${config.baseAmountU}U原A`,
+    };
+  }
+
+  // 0.2 分步平对冲后补 A 缺口续补（确保平对冲确认后补足原 A 至原始开仓量）
+  if (
+    next.pendingRestoreLegAU !== undefined &&
+    next.pendingRestoreLegAU > 0 &&
+    !hasHedge
+  ) {
+    const legAFullSizeU = round2(Math.max(0, config.baseAmountU));
+    const currentAU = round2(hasA ? next.legA.amountU : 0);
+    const remainingGap = Math.max(0, round2(legAFullSizeU - currentAU));
+    if (remainingGap > 0) {
+      return executeHedgeUnwindAndRestore({
+        next,
+        prev,
+        config,
+        currentPrice,
+        totalLegALossU: combinedDebtU,
+        action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
+        nodeTriggered: prev.currentNode || 1,
+        reasonTag: `纯两仓对冲已平续补原A差额(currentA=${currentAU.toFixed(2)}U, gap=${remainingGap.toFixed(2)}U)`,
+      });
+    }
+    next.pendingRestoreLegAU = 0;
+  }
+
+  const twoLegBufferRatio =
+    config.twoLegProfitBufferRatio !== undefined &&
+    Number.isFinite(config.twoLegProfitBufferRatio) &&
+    config.twoLegProfitBufferRatio >= 0
+      ? config.twoLegProfitBufferRatio
+      : 0.01;
+  const twoLegTier3RemainRatio =
+    config.twoLegTier3RemainProfitRatio !== undefined &&
+    Number.isFinite(config.twoLegTier3RemainProfitRatio) &&
+    config.twoLegTier3RemainProfitRatio >= 0
+      ? config.twoLegTier3RemainProfitRatio
+      : 0.005;
+  const hedgeTargetRatio =
+    config.hedgeProfitTargetRatio !== undefined &&
+    Number.isFinite(config.hedgeProfitTargetRatio) &&
+    config.hedgeProfitTargetRatio >= 0
+      ? config.hedgeProfitTargetRatio
+      : 0.06;
+  const hedgeCallbackRatio =
+    config.hedgeDrawdownRatioForFullClear !== undefined &&
+    Number.isFinite(config.hedgeDrawdownRatioForFullClear) &&
+    config.hedgeDrawdownRatioForFullClear >= 0
+      ? config.hedgeDrawdownRatioForFullClear
+      : 0.02;
+
+  const isFavorableToA =
+    next.isPullingBack ||
+    (next.adverseExtremePrice !== undefined &&
+      next.adverseExtremePrice > 0 &&
+      (next.side === 'LONG'
+        ? currentPrice > next.adverseExtremePrice
+        : currentPrice < next.adverseExtremePrice)) ||
+    prev.hedge.pnlU > next.hedge.pnlU ||
+    next.hedge.peakProfitU > next.hedge.pnlU + 1e-9;
 
   if (hasHedge) {
-    const {
-      peakReturnRatio,
-      pullbackDiffRatio,
-      netPnlU: twoLegHedgeNetProfitU,
-      feeAndFundingU: twoLegFeeAndFundingU,
-    } = calcHedgePeakPullbackDiff(next.hedge, currentPrice, prev.side, config);
-    const targetClearU = combinedDebtU * (1 + config.profitBufferRatio);
-    if (
-      twoLegHedgeNetProfitU > 0 &&
-      twoLegHedgeNetProfitU > targetClearU &&
-      pullbackDiffRatio >= config.hedgeDrawdownRatioForFullClear
-    ) {
-      const freshState = createInitialSevenNodeState({
-        side: prev.side,
-        baseAmountU: config.baseAmountU,
-        entryPrice: currentPrice,
-      });
-      return {
-        action: 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT',
-        nodeTriggered: prev.currentNode || 1,
-        nextState: freshState,
-        totalLegALossU: combinedDebtU,
-        orders: {
-          closeAll: true,
-          reopenLegAU: config.baseAmountU,
-          reopenSide: prev.side,
-        },
-        reason: `纯两仓对冲盈利解套：扣费净盈利${twoLegHedgeNetProfitU.toFixed(2)}U(毛${hedgeProfitU.toFixed(2)}U-费${twoLegFeeAndFundingU.toFixed(3)}U) > (原A亏${totalLegALossU.toFixed(2)}U+历史对冲亏${priorHedgeLossU.toFixed(2)}U)×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)且净收益率自峰值${(peakReturnRatio * 100).toFixed(2)}%回调${(pullbackDiffRatio * 100).toFixed(2)}%(≥${(config.hedgeDrawdownRatioForFullClear * 100).toFixed(1)}%)，全平并重建${config.baseAmountU}U原A`,
-      };
-    }
+    const hedgeCostBaseU =
+      next.hedge.avgEntryPrice > 0 && next.hedge.qty > 0
+        ? next.hedge.avgEntryPrice * next.hedge.qty
+        : Math.max(0, next.hedge.amountU || 0);
+    const hedgePriceReturnRatio = hedgeCostBaseU > 0 ? next.hedge.pnlU / hedgeCostBaseU : 0;
+    const hedgePeakPriceReturnRatio =
+      hedgeCostBaseU > 0 && next.hedge.peakProfitU > 0
+        ? next.hedge.peakProfitU / hedgeCostBaseU
+        : 0;
+    const hedgePullbackDiffRatio = Math.max(0, hedgePeakPriceReturnRatio - hedgePriceReturnRatio);
 
-    const legAQty = Math.max(0, next.legA.qty);
-    const hedgeQty = Math.max(0, next.hedge.qty);
+    const effectiveCutCount =
+      next.cutHedgeStepCount && next.cutHedgeStepCount > 0
+        ? next.cutHedgeStepCount
+        : Math.ceil((next.currentNode || 0) / 2);
 
-    if (legAQty > hedgeQty + QTY_EPS) {
-      const twoLegFeeU = calcHedgeFeeAndFundingU(prev.side, next.hedge, currentPrice, config);
-      const requiredProfitU = hedgeLossU * (1 + config.profitBufferRatio) + twoLegFeeU;
-      if (next.legA.unrealizedPnlU > 0 && next.legA.unrealizedPnlU > requiredProfitU) {
-        const closedHedgeU = next.hedge.amountU;
-        const restoreLegAU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
-        const restored =
-          restoreLegAU > 0
+    const buildRestoreFromTwoLeg = (params: {
+      action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL' | 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE';
+      reason: string;
+      addHedgeLossToLedger: boolean;
+      clearCutLoss: boolean;
+    }): StaircaseDecision => {
+      const closedHedgeU = next.hedge.amountU;
+      const realizedHedgeLossU = params.addHedgeLossToLedger ? Math.max(0, hedgeLossU) : 0;
+      const nextPriorHedgeLossU = round2(priorHedgeLossU + realizedHedgeLossU);
+      const preservedRealizedCutLossU = params.clearCutLoss
+        ? 0
+        : Math.max(
+            Number.isFinite(next.legA.realizedCutLossU) ? Math.max(0, next.legA.realizedCutLossU) : 0,
+            Number.isFinite(next.legA.debtAmountU) ? Math.max(0, next.legA.debtAmountU) : 0
+          );
+      const legAFullSizeU = round2(Math.max(0, config.baseAmountU));
+      const currentAU = hasA ? next.legA.amountU : 0;
+      const restoreLegAU = Math.max(0, round2(legAFullSizeU - currentAU));
+      const restored =
+        hasA
+          ? restoreLegAU > 0
             ? addWeightedPosition(
                 next.legA.amountU,
                 next.legA.qty,
@@ -1425,101 +1510,199 @@ function stepTwoLegStaircaseCycle(
                 qty: next.legA.qty,
                 avgEntryPrice: next.legA.entryPrice,
                 addedQty: 0,
-              };
-        next.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
-        next.legA = {
-          ...next.legA,
-          amountU: restored.amountU,
-          qty: restored.qty,
-          entryPrice: restored.avgEntryPrice,
-          tag: 'NORMAL',
-        };
-        next.originalAEntryPrice = next.legA.entryPrice;
-        next.legB = { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 };
-        next.currentNode = 0;
-        next.cutHedgeStepCount = 0;
-        next.legBFilledCount = 0;
-        next.phase = 'IDLE';
-        next.reachedOriginalAEntryPrice = false;
-        next.isPullingBack = false;
-        next.adverseExtremePrice = currentPrice;
+              }
+          : addWeightedPosition(0, 0, 0, restoreLegAU > 0 ? restoreLegAU : legAFullSizeU, currentPrice);
 
+      next.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
+      next.priorHedgeLossU = nextPriorHedgeLossU;
+      next.legA = {
+        ...next.legA,
+        amountU: restored.amountU,
+        qty: restored.qty,
+        entryPrice: restored.avgEntryPrice,
+        realizedCutLossU: preservedRealizedCutLossU,
+        debtAmountU: 0,
+        unrealizedPnlU: calcDirectionalPnlU(prev.side, restored.avgEntryPrice, restored.qty, currentPrice),
+        tag: 'NORMAL',
+      };
+      next.originalAEntryPrice = next.legA.entryPrice;
+      next.legB = { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 };
+      next.currentNode = 0;
+      next.cutHedgeStepCount = 0;
+      next.legBFilledCount = 0;
+      next.phase = 'IDLE';
+      next.hedgeReachedProfitTarget = false;
+      next.reachedOriginalAEntryPrice = false;
+      next.isPullingBack = false;
+      next.pendingClearHedgeOnly = false;
+      next.pendingRestoreLegAU = 0;
+      next.adverseExtremePrice = currentPrice;
+
+      return {
+        action: params.action,
+        nodeTriggered: prev.currentNode || 1,
+        nextState: next,
+        totalLegALossU: preservedRealizedCutLossU + nextPriorHedgeLossU,
+        orders: {
+          closeHedgeU: closedHedgeU,
+          restoreLegAU: restoreLegAU > 0 ? restoreLegAU : undefined,
+        },
+        reason: params.reason,
+      };
+    };
+
+    // 第 4 档（A = 0，对冲 = 原始 A 量）
+    if (!hasA) {
+      if (hedgePeakPriceReturnRatio >= hedgeTargetRatio) {
+        next.hedgeReachedProfitTarget = true;
+      }
+      const targetHit = Boolean(
+        next.hedgeReachedProfitTarget || hedgePeakPriceReturnRatio >= hedgeTargetRatio
+      );
+      if (
+        targetHit &&
+        hedgePullbackDiffRatio >= hedgeCallbackRatio &&
+        hedgePriceReturnRatio > 0
+      ) {
+        const freshState = createInitialSevenNodeState({
+          side: prev.side,
+          baseAmountU: config.baseAmountU,
+          entryPrice: currentPrice,
+        });
         return {
-          action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
-          nodeTriggered: prev.currentNode || 1,
-          nextState: next,
+          action: 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT',
+          nodeTriggered: prev.currentNode || 7,
+          nextState: freshState,
           totalLegALossU: combinedDebtU,
           orders: {
-            closeHedgeU: closedHedgeU,
-            restoreLegAU: restoreLegAU > 0 ? restoreLegAU : undefined,
+            closeAll: true,
+            reopenLegAU: config.baseAmountU,
+            reopenSide: prev.side,
           },
-          reason: `纯两仓2A解套(原A量>对冲量)：原A盈利${next.legA.unrealizedPnlU.toFixed(2)}U > 对冲亏损${hedgeLossU.toFixed(2)}U×(1+${(config.profitBufferRatio * 100).toFixed(1)}%)，平对冲${closedHedgeU}U并补足原A ${restoreLegAU}U（不记入对冲止损总账）`,
+          reason: `纯两仓第4档(A=0)：对冲纯价格峰值盈利${(hedgePeakPriceReturnRatio * 100).toFixed(2)}%(≥${(hedgeTargetRatio * 100).toFixed(1)}%)且回调${(hedgePullbackDiffRatio * 100).toFixed(2)}%(≥${(hedgeCallbackRatio * 100).toFixed(1)}%)，清仓对冲并新开等量${config.baseAmountU}U原A`,
         };
       }
-    } else {
+
+      // 尚未达标就行情反转的兜底：回到原 A 开仓价 OR 对冲浮盈回落 <= 0%
       const atOrBetterThanOrigEntry =
         origAEntry > 0 &&
         (next.side === 'LONG' ? currentPrice >= origAEntry : currentPrice <= origAEntry);
-      if (atOrBetterThanOrigEntry) {
+      const hedgeBreakevenFallback =
+        hedgePriceReturnRatio <= 0 &&
+        (isFavorableToA || next.hedge.peakProfitU > 0 || prev.hedge.pnlU > 0 || next.hedge.pnlU < 0);
+
+      if (atOrBetterThanOrigEntry || hedgeBreakevenFallback) {
+        return buildRestoreFromTwoLeg({
+          action: atOrBetterThanOrigEntry
+            ? 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE'
+            : 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
+          addHedgeLossToLedger: true,
+          clearCutLoss: false,
+          reason: atOrBetterThanOrigEntry
+            ? `纯两仓第4档反转兜底：价格回到原A开仓价(${origAEntry.toFixed(4)})，平对冲${next.hedge.amountU}U并补开等量${config.baseAmountU}U原A恢复普通仓位`
+            : `纯两仓第4档反转兜底：对冲纯价格浮盈回落至${(hedgePriceReturnRatio * 100).toFixed(2)}%(≤0%)，平对冲${next.hedge.amountU}U并补开等量${config.baseAmountU}U原A恢复普通仓位`,
+        });
+      }
+
+      return {
+        action: 'HOLD',
+        nextState: next,
+        totalLegALossU: combinedDebtU,
+        orders: {},
+        reason: '纯两仓第4档(A=0)：等待对冲盈利%与回调%达标或反转兜底触发',
+      };
+    }
+
+    // 第 2 档（A = 对冲，严格按第 2 节点砍原仓+加对冲仓次数判定）
+    const isTier2 = effectiveCutCount === 2;
+    if (isTier2) {
+      const legAEntryRef = next.legA.entryPrice > 0 ? next.legA.entryPrice : origAEntry;
+      const legAPriceReturnRatio =
+        legAEntryRef > 0 && currentPrice > 0
+          ? prev.side === 'LONG'
+            ? (currentPrice - legAEntryRef) / legAEntryRef
+            : (legAEntryRef - currentPrice) / legAEntryRef
+          : 0;
+
+      if (legAEntryRef > 0 && legAPriceReturnRatio >= 0) {
         const closedHedgeU = next.hedge.amountU;
-        const realizedHedgeLossU = Math.max(0, hedgeLossU);
-        const nextPriorHedgeLossU = round2(priorHedgeLossU + realizedHedgeLossU);
-        const preservedRealizedCutLossU = Math.max(
-          Number.isFinite(next.legA.realizedCutLossU) ? Math.max(0, next.legA.realizedCutLossU) : 0,
-          Number.isFinite(next.legA.debtAmountU) ? Math.max(0, next.legA.debtAmountU) : 0
-        );
-        const restoreLegAU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
-        const restored =
-          next.legA.amountU > 0 && next.legA.qty > 0
-            ? restoreLegAU > 0
-              ? addWeightedPosition(
-                  next.legA.amountU,
-                  next.legA.qty,
-                  next.legA.entryPrice,
-                  restoreLegAU,
-                  currentPrice
-                )
-              : {
-                  amountU: next.legA.amountU,
-                  qty: next.legA.qty,
-                  avgEntryPrice: next.legA.entryPrice,
-                  addedQty: 0,
-                }
-            : addWeightedPosition(0, 0, 0, restoreLegAU > 0 ? restoreLegAU : config.baseAmountU, currentPrice);
-
-        next.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
-        next.priorHedgeLossU = nextPriorHedgeLossU;
-        next.legA = {
-          ...next.legA,
-          amountU: restored.amountU,
-          qty: restored.qty,
-          entryPrice: restored.avgEntryPrice,
-          realizedCutLossU: preservedRealizedCutLossU,
-          debtAmountU: 0,
-          unrealizedPnlU: 0,
-          tag: 'NORMAL',
-        };
-        next.originalAEntryPrice = origAEntry;
-        next.legB = { amountU: 0, qty: 0, avgEntryPrice: 0, unrealizedPnlU: 0 };
-        next.currentNode = 0;
-        next.cutHedgeStepCount = 0;
-        next.legBFilledCount = 0;
-        next.phase = 'IDLE';
-        next.reachedOriginalAEntryPrice = false;
-        next.isPullingBack = false;
-        next.adverseExtremePrice = currentPrice;
-
-        return {
+        const restoreAmtU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
+        return buildRestoreFromTwoLeg({
           action: 'UNWIND_HEDGE_AT_A_ENTRY_AND_RESTORE',
-          nodeTriggered: prev.currentNode || 1,
-          nextState: next,
-          totalLegALossU: preservedRealizedCutLossU + nextPriorHedgeLossU,
-          orders: {
-            closeHedgeU: closedHedgeU,
-            restoreLegAU: restoreLegAU > 0 ? restoreLegAU : undefined,
-          },
-          reason: `纯两仓2B/2C回原价(${origAEntry.toFixed(4)})：原A量≤对冲量，平对冲${closedHedgeU}U(记入对冲止损+${realizedHedgeLossU.toFixed(2)}U，累计${nextPriorHedgeLossU.toFixed(2)}U)，保留原A砍仓亏${preservedRealizedCutLossU.toFixed(2)}U并补足原A ${restoreLegAU}U`,
-        };
+          addHedgeLossToLedger: true,
+          clearCutLoss: false,
+          reason: `纯两仓第2档(第2节点A=对冲)：行情向A利好且A纯价格盈亏${(legAPriceReturnRatio * 100).toFixed(2)}%≥0%，平对冲${closedHedgeU}U并补A ${restoreAmtU}U至原始开仓量恢复普通仓位`,
+        });
+      }
+    }
+
+    // 第 1 档（A > 对冲，默认第 1 次砍/冲后）：按仓位权重加权后的净收益率 % >= 缓冲阈值（默认 1%，可调）
+    const isTier1 =
+      !isTier2 && (effectiveCutCount === 1 || next.legA.amountU > next.hedge.amountU + 1e-6);
+    if (isTier1) {
+      const legAEntryRef = next.legA.entryPrice > 0 ? next.legA.entryPrice : origAEntry;
+      const legAPriceReturnRatio =
+        legAEntryRef > 0 && currentPrice > 0
+          ? prev.side === 'LONG'
+            ? (currentPrice - legAEntryRef) / legAEntryRef
+            : (legAEntryRef - currentPrice) / legAEntryRef
+          : 0;
+      const legACostU =
+        next.legA.entryPrice > 0 && next.legA.qty > 0
+          ? next.legA.entryPrice * next.legA.qty
+          : Math.max(0, next.legA.amountU);
+      const baseBenchmarkU =
+        config.baseAmountU > 0 ? config.baseAmountU : Math.max(0, legACostU + hedgeCostBaseU);
+      const weightA = baseBenchmarkU > 0 ? legACostU / baseBenchmarkU : 0;
+      const weightH = baseBenchmarkU > 0 ? hedgeCostBaseU / baseBenchmarkU : 0;
+      const weightedNetReturnRatio =
+        weightA * legAPriceReturnRatio + weightH * hedgePriceReturnRatio;
+
+      if (
+        legAPriceReturnRatio > 0 &&
+        weightedNetReturnRatio >= twoLegBufferRatio - 1e-9
+      ) {
+        const closedHedgeU = next.hedge.amountU;
+        const restoreAmtU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
+        return buildRestoreFromTwoLeg({
+          action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
+          addHedgeLossToLedger: false,
+          clearCutLoss: true,
+          reason: `纯两仓第1档(A>对冲)：权重净收益率${(weightedNetReturnRatio * 100).toFixed(2)}%(A权重${(weightA * 100).toFixed(0)}%×${(legAPriceReturnRatio * 100).toFixed(2)}% + H权重${(weightH * 100).toFixed(0)}%×${(hedgePriceReturnRatio * 100).toFixed(2)}%) ≥ 缓冲阈值${(twoLegBufferRatio * 100).toFixed(2)}%，平对冲${closedHedgeU}U并补A ${restoreAmtU}U恢复普通仓位`,
+        });
+      }
+    }
+
+    // 第 3 档（A < 对冲，且 A > 0，默认第 3 次砍/冲后）：
+    // 行情向 A 利好，对冲浮盈回落至剩余设定阈值（默认 0.5%，可调）；
+    // 同时增加向下兜底（<= 0% 或处于 [-0.2%, +0.2%] 区间且向 A 利好推进时触发），防止急跌/急涨跳空漏触发
+    if (!isTier2 && !isTier1) {
+      const hitRemainThreshold =
+        isFavorableToA &&
+        hedgePriceReturnRatio <= twoLegTier3RemainRatio + 1e-9 &&
+        (hedgePeakPriceReturnRatio >= twoLegTier3RemainRatio - 1e-9 || next.hedge.peakProfitU > 0);
+      const hitZeroFallback =
+        hedgePriceReturnRatio <= 0 &&
+        (isFavorableToA || next.hedge.peakProfitU > 0 || prev.hedge.pnlU > 0 || next.hedge.pnlU < 0);
+      const hitBandFallback =
+        isFavorableToA &&
+        hedgePriceReturnRatio >= -0.002 - 1e-9 &&
+        hedgePriceReturnRatio <= 0.002 + 1e-9;
+
+      if (hitRemainThreshold || hitZeroFallback || hitBandFallback) {
+        const closedHedgeU = next.hedge.amountU;
+        const restoreAmtU = Math.max(0, round2(config.baseAmountU - next.legA.amountU));
+        const triggerNote = hitZeroFallback
+          ? `对冲浮盈${(hedgePriceReturnRatio * 100).toFixed(2)}%≤0%(兜底防漏)`
+          : hitBandFallback && !hitRemainThreshold
+            ? `对冲浮盈${(hedgePriceReturnRatio * 100).toFixed(2)}%落入[-0.2%,+0.2%]区间且向A利好(兜底防漏)`
+            : `对冲浮盈自峰值${(hedgePeakPriceReturnRatio * 100).toFixed(2)}%回落至${(hedgePriceReturnRatio * 100).toFixed(2)}%(≤剩余阈值${(twoLegTier3RemainRatio * 100).toFixed(2)}%)`;
+        return buildRestoreFromTwoLeg({
+          action: 'UNWIND_HEDGE_AND_RESTORE_NORMAL',
+          addHedgeLossToLedger: hedgePriceReturnRatio < 0,
+          clearCutLoss: false,
+          reason: `纯两仓第3档(A<对冲)：${triggerNote}，平对冲${closedHedgeU}U并补A ${restoreAmtU}U至原始开仓量恢复普通仓位`,
+        });
       }
     }
   }
@@ -1532,7 +1715,11 @@ function stepTwoLegStaircaseCycle(
   if (targetNode !== undefined && !next.isPullingBack && origAEntry > 0) {
     const threshold = thresholds[targetNode - 1];
     if (isAdverseMove(prev.side, currentPrice, origAEntry, threshold)) {
+      const cutStepIdx = twoLegCutNodes.indexOf(targetNode) + 1;
       next.currentNode = targetNode;
+      next.cutHedgeStepCount = cutStepIdx;
+      next.legBFilledCount = 0;
+      next.phase = 'ACTIVE_LADDER';
       next.adverseExtremePrice = currentPrice;
       next.originalAEntryPrice = origAEntry;
 
@@ -1572,7 +1759,7 @@ function stepTwoLegStaircaseCycle(
             openHedgeU: hedgeUnitU,
             openHedgeQty: hedgeAdded.addedQty,
           },
-          reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点7：原A归零(累计砍仓亏${next.legA.realizedCutLossU.toFixed(2)}U，历史对冲亏${priorHedgeLossU.toFixed(2)}U)，加开${hedgeUnitU}U反向对冲`,
+          reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点7(第4档A=0)：原A归零(累计砍仓亏${next.legA.realizedCutLossU.toFixed(2)}U)，加开${hedgeUnitU}U反向对冲`,
         };
       }
 
@@ -1610,7 +1797,7 @@ function stepTwoLegStaircaseCycle(
           openHedgeU: hedgeUnitU,
           openHedgeQty: hedgeAdded.addedQty,
         },
-        reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点${targetNode}：原A砍仓${cutU}U(实亏${actualCutLoss.toFixed(2)}U)并开/加${hedgeUnitU}U反向对冲（已关闭原B）`,
+        reason: `${config.activeTierLabel ? `[${config.activeTierLabel}] ` : ''}纯两仓触发节点${targetNode}(第${cutStepIdx}档)：原A砍仓${cutU}U(实亏${actualCutLoss.toFixed(2)}U)并开/加${hedgeUnitU}U反向对冲（已关闭原B）`,
       };
     }
   }

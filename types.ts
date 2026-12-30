@@ -442,6 +442,8 @@ export interface StopLossSettings {
     staircaseNodeTriggerStartPct?: number; // 自适应档位亏损比后开始补仓/砍仓的起始比例（默认 4%）
     staircaseFourTierConfig?: FourTierVolatilityConfig; // 12根1H平均振幅4档动态参数配置
     staircaseDisableLegB?: boolean; // 纯两仓模式：关闭原仓位B（默认 false，不影响现有三仓模式）
+    staircaseTwoLegProfitBufferPct?: number; // 纯两仓第1档（A>对冲）净收益率缓冲阈值 %（默认 1%，与三仓 5% 隔离）
+    staircaseTwoLegTier3RemainPct?: number; // 纯两仓第3档（A<对冲）对冲浮盈回落剩余阈值 %（默认 0.5%）
     amputationEnabled: boolean;
     amputationTriggerProfit: number;
     amputationRatio: number;
@@ -582,6 +584,14 @@ export interface TradeDNA {
         volumeSwell: number; // 成交量激增倍数
     };
     aiSettings: AiProfitSettings;
+}
+
+export interface TradeLogChartDefaults {
+    defaultSide: PositionSide;
+    defaultQty?: number;
+    defaultAmountUsdt?: number;
+    closePrice?: number;
+    isFromClosed?: boolean;
 }
 
 export const ALL_BINANCE_SYMBOLS: string[] = [

@@ -22,6 +22,7 @@ import { audioService } from "../services/audioService";
 import { getVolume8am } from "../services/volume8amService";
 import { normalizeSymbol, resolvePrice, formatToBinanceSymbol } from "../services/symbolUtils";
 import { fetchWithFallback } from "../services/apiService";
+import { EditableNumberInput } from "./common/EditableNumberInput";
 import { klineMultiTfStore } from "../services/klineMultiTfStore";
 import { logSignalOccurrence } from "../services/binanceLogger";
 import { l234DataStore } from "../services/l234DataStore";
@@ -4375,28 +4376,30 @@ const ScannerDashboardInner: React.FC<
                     <div className="grid grid-cols-2 gap-2">
                       <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2">
                         <label className="block text-[10px] text-slate-400 font-bold mb-1">一键清仓冷却(分)</label>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           min={0}
                           max={1440}
-                          value={Number.isNaN(cooldownConfig.panicMinutes) ? '' : cooldownConfig.panicMinutes}
-                          onChange={(e) => {
-                            const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
-                            setCooldownConfig(prev => ({ ...prev, panicMinutes: val }));
+                          step={1}
+                          integer
+                          fallbackValue={0}
+                          value={cooldownConfig.panicMinutes}
+                          onValueChange={(val) => {
+                            setCooldownConfig(prev => ({ ...prev, panicMinutes: Math.max(0, val) }));
                           }}
                           className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-mono font-bold text-amber-300 outline-none focus:border-amber-500"
                         />
                       </div>
                       <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2">
                         <label className="block text-[10px] text-slate-400 font-bold mb-1">普通/止盈冷却(分)</label>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           min={0}
                           max={1440}
-                          value={Number.isNaN(cooldownConfig.normalMinutes) ? '' : cooldownConfig.normalMinutes}
-                          onChange={(e) => {
-                            const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
-                            setCooldownConfig(prev => ({ ...prev, normalMinutes: val }));
+                          step={1}
+                          integer
+                          fallbackValue={0}
+                          value={cooldownConfig.normalMinutes}
+                          onValueChange={(val) => {
+                            setCooldownConfig(prev => ({ ...prev, normalMinutes: Math.max(0, val) }));
                           }}
                           className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-mono font-bold text-cyan-300 outline-none focus:border-cyan-500"
                         />

@@ -2684,23 +2684,31 @@ async function startServer() {
     let orderQueueChain: Promise<any> = Promise.resolve();
 
     function enqueueBinanceOrderTask<T>(task: () => Promise<T>, isEmergency = false): Promise<T> {
-        return new Promise<T>((resolve, reject) => {
-            orderQueueChain = orderQueueChain.then(async () => {
-                const now = Date.now();
-                if (!isEmergency && now < orderQueuePauseUntil) {
-                    const waitMs = orderQueuePauseUntil - now;
-                    console.log(`[Binance Order Queue] 触发频控保护，延迟 ${waitMs}ms 后处理队列中的下一笔订单...`);
-                    await new Promise(r => setTimeout(r, waitMs));
-                }
-                const timeSinceLast = Date.now() - orderQueueLastExecutionTime;
-                const minInterval = isEmergency ? 150 : 500; // 保命单缩短间隔且绕过暂停期，普通单维持 500ms 间隔防 -1015
-                if (timeSinceLast < minInterval) {
-                    await new Promise(r => setTimeout(r, minInterval - timeSinceLast));
-                }
-                orderQueueLastExecutionTime = Date.now();
-                return await task();
-            }).then(resolve, reject);
+        let releaseGate!: () => void;
+        const gate = new Promise<void>(resolve => {
+            releaseGate = resolve;
         });
+
+        const prevChain = orderQueueChain;
+        orderQueueChain = prevChain.then(async () => {
+            const now = Date.now();
+            if (!isEmergency && now < orderQueuePauseUntil) {
+                const waitMs = orderQueuePauseUntil - now;
+                console.log(`[Binance Order Queue] 触发频控保护，延迟 ${waitMs}ms 后处理队列中的下一笔订单...`);
+                await new Promise(r => setTimeout(r, waitMs));
+            }
+            const timeSinceLast = Date.now() - orderQueueLastExecutionTime;
+            const minInterval = isEmergency ? 150 : 500; // 保命单缩短间隔且绕过暂停期，普通单维持 500ms 间隔防 -1015
+            if (timeSinceLast < minInterval) {
+                await new Promise(r => setTimeout(r, minInterval - timeSinceLast));
+            }
+            orderQueueLastExecutionTime = Date.now();
+            releaseGate();
+        }).catch(() => {
+            releaseGate();
+        });
+
+        return gate.then(() => task());
     }
 
     app.post("/api/binance/order", async (req, res) => {

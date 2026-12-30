@@ -6439,6 +6439,8 @@ export class MarketSimulator {
 
                 const slCfg = this.settings.stopLoss;
                 const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const twoLegProfitBufferPct = Number(slCfg.staircaseTwoLegProfitBufferPct);
+                const twoLegTier3RemainPct = Number(slCfg.staircaseTwoLegTier3RemainPct);
                 const hedgeProfitTargetPct = Number(slCfg.staircaseHedgeProfitTargetPct);
                 const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
                 const ampMinPct = Number(slCfg.staircaseAmpMinPct);
@@ -6455,6 +6457,10 @@ export class MarketSimulator {
                     sevenNodeConfig: {
                         profitBufferRatio:
                             Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                        twoLegProfitBufferRatio:
+                            Number.isFinite(twoLegProfitBufferPct) && twoLegProfitBufferPct >= 0 ? twoLegProfitBufferPct / 100 : 0.01,
+                        twoLegTier3RemainProfitRatio:
+                            Number.isFinite(twoLegTier3RemainPct) && twoLegTier3RemainPct >= 0 ? twoLegTier3RemainPct / 100 : 0.005,
                         hedgeProfitTargetRatio:
                             Number.isFinite(hedgeProfitTargetPct) && hedgeProfitTargetPct >= 0 ? hedgeProfitTargetPct / 100 : 0.06,
                         hedgeDrawdownRatioForFullClear:
@@ -6646,6 +6652,8 @@ export class MarketSimulator {
             if (this.onRealStaircaseOrder && liveSymbols.size > 0) {
                 const slCfg = this.settings.stopLoss;
                 const profitBufferPct = Number(slCfg.staircaseProfitBufferPct);
+                const twoLegProfitBufferPct = Number(slCfg.staircaseTwoLegProfitBufferPct);
+                const twoLegTier3RemainPct = Number(slCfg.staircaseTwoLegTier3RemainPct);
                 const hedgeProfitTargetPct = Number(slCfg.staircaseHedgeProfitTargetPct);
                 const hedgeDrawdownPct = Number(slCfg.staircaseHedgeDrawdownPct);
                 const ampMinPct = Number(slCfg.staircaseAmpMinPct);
@@ -6688,6 +6696,10 @@ export class MarketSimulator {
                         sevenNodeConfig: {
                             profitBufferRatio:
                                 Number.isFinite(profitBufferPct) && profitBufferPct >= 0 ? profitBufferPct / 100 : 0.05,
+                            twoLegProfitBufferRatio:
+                                Number.isFinite(twoLegProfitBufferPct) && twoLegProfitBufferPct >= 0 ? twoLegProfitBufferPct / 100 : 0.01,
+                            twoLegTier3RemainProfitRatio:
+                                Number.isFinite(twoLegTier3RemainPct) && twoLegTier3RemainPct >= 0 ? twoLegTier3RemainPct / 100 : 0.005,
                             hedgeProfitTargetRatio:
                                 Number.isFinite(hedgeProfitTargetPct) && hedgeProfitTargetPct >= 0 ? hedgeProfitTargetPct / 100 : 0.06,
                             hedgeDrawdownRatioForFullClear:

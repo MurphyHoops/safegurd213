@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { AppSettings, AccountData, Position, TradeLog, LogEntry, SystemEvent, PositionSide, SimulationSettings } from './types';
+import { AppSettings, AccountData, Position, TradeLog, LogEntry, SystemEvent, PositionSide, SimulationSettings, TradeLogChartDefaults } from './types';
 import { MarketSimulator } from './services/marketSimulator';
 import Dashboard from './components/Dashboard';
 import SettingsPanel from './components/SettingsPanel';
@@ -1744,13 +1744,15 @@ const AppContent: React.FC = () => {
     const [chartTimeframe, setChartTimeframe] = useState<string>('15m');
     const [chartSource, setChartSource] = useState<string | undefined>('positions');
     const [chartSignalCandle, setChartSignalCandle] = useState<any>(undefined);
+    const [chartTradeLogDefaults, setChartTradeLogDefaults] = useState<TradeLogChartDefaults | undefined>(undefined);
     const [recommendation, setRecommendation] = useState<any>(null);
 
-    const handleOpenChart = useCallback((symbol: string, entryPrice?: number, entryTime?: number, timeframe?: string, side?: any, source: string = 'positions', signalCandle?: any) => {
+    const handleOpenChart = useCallback((symbol: string, entryPrice?: number, entryTime?: number, timeframe?: string, side?: any, source: string = 'positions', signalCandle?: any, tradeLogDefaults?: TradeLogChartDefaults) => {
         setChartSymbol(symbol);
         setChartEntryPrice(entryPrice);
         setChartEntryTime(entryTime);
         setChartSource(source);
+        setChartTradeLogDefaults(tradeLogDefaults);
         const matchedPos = activePositionsRef.current?.find(p => p.symbol === symbol || p.symbol === `${symbol}USDT` || p.symbol.replace(/USDT$/, '') === symbol.replace(/USDT$/, ''));
         setChartSignalCandle(signalCandle || matchedPos?.signalCandle);
         if (side) {
@@ -2815,9 +2817,24 @@ const AppContent: React.FC = () => {
             return;
         }
 
+        let isUnmounted = false;
         let isSyncing = false;
         let rateLimitBackoffUntil = 0;
         let lastUserTradesFetchTime = 0;
+
+        const isTransientConnectionFailure = (err: any): boolean => {
+            if (!err) return false;
+            if (err.name === 'AbortError') return false;
+            const msg = String(err.message || err || '').toLowerCase();
+            if (msg.includes('abort')) return false;
+            return (
+                err.name === 'TypeError' ||
+                msg.includes('failed to fetch') ||
+                msg.includes('fetch failed') ||
+                msg.includes('networkerror') ||
+                msg.includes('load failed')
+            );
+        };
 
         const fetchRealState = async (silent = true, force = false, bypassBalanceCache = false) => {
             if (isSyncing && !force && !bypassBalanceCache) return { success: false };
@@ -2829,17 +2846,40 @@ const AppContent: React.FC = () => {
             const reqStartedAt = Date.now();
             recordFlightActionThrottled('RISK_RECONCILE_START', { source: 'App:fetchRealState', force }, 30000);
             try {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 12000); // 12s timeout
-                
-                const response = await fetch("/api/binance/validate-and-balance", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ apiKey, apiSecret, force, bypassCache: Boolean(force || bypassBalanceCache) }),
-                    signal: controller.signal
-                });
-                
-                clearTimeout(timeout);
+                let response: Response | null = null;
+                const maxAttempts = 2;
+                for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                    const controller = new AbortController();
+                    const timeout = setTimeout(() => controller.abort(), 16000); // 16s timeout (覆盖后端时间同步6s+账户查询8s)
+                    try {
+                        response = await fetch("/api/binance/validate-and-balance", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ apiKey, apiSecret, force, bypassCache: Boolean(force || bypassBalanceCache) }),
+                            signal: controller.signal
+                        });
+                        break;
+                    } catch (fetchErr: any) {
+                        const canRetry =
+                            attempt < maxAttempts &&
+                            !isUnmounted &&
+                            Date.now() >= rateLimitBackoffUntil &&
+                            isTransientConnectionFailure(fetchErr);
+                        if (!canRetry) {
+                            throw fetchErr;
+                        }
+                        console.warn(`[Binance Background Sync] Transient connection failure (${fetchErr?.message || fetchErr}), retrying once in 1.2s...`);
+                        await new Promise<void>(resolve => setTimeout(resolve, 1200));
+                        if (isUnmounted) {
+                            return { success: false };
+                        }
+                    } finally {
+                        clearTimeout(timeout);
+                    }
+                }
+                if (!response) {
+                    return { success: false };
+                }
                 
                 if (response.ok) {
                     const text = await response.text();
@@ -3218,6 +3258,7 @@ const AppContent: React.FC = () => {
         }, 5000);
 
         return () => {
+            isUnmounted = true;
             clearTimeout(timer);
             clearInterval(interval);
             if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
@@ -5889,12 +5930,29 @@ const AppContent: React.FC = () => {
                 if (orderIdStr && simulatorRef.current) {
                     simulatorRef.current.registerExecutedOrderId(orderIdStr);
                 }
-                if (posExchange === 'OKX') {
-                    if (typeof (window as any).triggerOkxSync === 'function') {
-                        void (window as any).triggerOkxSync(false);
+                const deferredTimers = (window as any).__staircaseDeferredSyncTimers || ((window as any).__staircaseDeferredSyncTimers = new Map<string, ReturnType<typeof setTimeout>>());
+                const prevTimer = deferredTimers.get(cleanSymbol);
+                if (prevTimer) {
+                    clearTimeout(prevTimer);
+                    deferredTimers.delete(cleanSymbol);
+                }
+                const fireSyncNow = () => {
+                    if (posExchange === 'OKX') {
+                        if (typeof (window as any).triggerOkxSync === 'function') {
+                            void (window as any).triggerOkxSync(false);
+                        }
+                    } else if (typeof (window as any).triggerApiSync === 'function') {
+                        void (window as any).triggerApiSync(false, cleanSymbol, false, orderIdStr);
                     }
-                } else if (typeof (window as any).triggerApiSync === 'function') {
-                    void (window as any).triggerApiSync(false, cleanSymbol, false, orderIdStr);
+                };
+                if (req.deferSync) {
+                    const fallbackTimer = setTimeout(() => {
+                        deferredTimers.delete(cleanSymbol);
+                        fireSyncNow();
+                    }, 3500);
+                    deferredTimers.set(cleanSymbol, fallbackTimer);
+                } else {
+                    fireSyncNow();
                 }
                 return {
                     success: true,
@@ -7869,40 +7927,54 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
     };
 
     // 🔒 [手动断臂求生：补仓]
-    const handleManualRefill = async (position: Position) => {
+    const handleManualRefill = async (
+        position: Position,
+        refillOptionsOrUsdt?: { customQty?: number; tier?: 1 | 2 | 3 } | number
+    ) => {
         const cleanSymbol = normalizeSymbol(position.symbol);
         const posExchange: 'BINANCE' | 'OKX' = position.exchange || settingsRef.current.system.activeExchange || 'BINANCE';
         const allPositions = simulatorRef.current ? simulatorRef.current.getPositions() : positions;
         const opposingPos = allPositions.find(p => normalizeSymbol(p.symbol) === cleanSymbol && p.side !== position.side && (p.exchange || 'BINANCE') === posExchange);
         
-        let refillAmount = position.amputatedAmount || 0;
-        if (refillAmount <= 0.0001 && opposingPos && opposingPos.amount > position.amount) {
-            refillAmount = opposingPos.amount - position.amount;
-        }
-        if (refillAmount <= 0.0001) {
-            refillAmount = position.amount > 0 ? position.amount : 0;
+        const customQty = (refillOptionsOrUsdt && typeof refillOptionsOrUsdt === 'object' && typeof refillOptionsOrUsdt.customQty === 'number' && refillOptionsOrUsdt.customQty > 0)
+            ? refillOptionsOrUsdt.customQty
+            : 0;
+        const customTier = (refillOptionsOrUsdt && typeof refillOptionsOrUsdt === 'object') ? refillOptionsOrUsdt.tier : undefined;
+
+        let refillAmount = customQty;
+        if (refillAmount <= 0) {
+            refillAmount = position.amputatedAmount || 0;
+            if (refillAmount <= 0.0001 && opposingPos && opposingPos.amount > position.amount) {
+                refillAmount = opposingPos.amount - position.amount;
+            }
+            if (refillAmount <= 0.0001) {
+                refillAmount = position.amount > 0 ? position.amount : 0;
+            }
         }
 
-        if (refillAmount <= 0.0001) {
-            alert(`⚠️ [手动补仓提示] ${cleanSymbol} 未检测到待补仓数量，且持仓数量平衡！`);
+        if (refillAmount <= 0.00001) {
+            alert(`⚠️ [手动补仓提示] ${cleanSymbol} 未检测到有效补仓数量！`);
             return;
         }
 
+        const tierLabelSuffix = customTier ? ` (第${customTier}级)` : '';
+        const manualRefillReason = `3. 手动断臂求生: 交易员手动回踩补仓${tierLabelSuffix}`;
+
         const shouldDispatch = settingsRef.current.system.realTrading || (posExchange === 'OKX' && !!settingsRef.current.system.okxSimulated);
         if (shouldDispatch) {
-            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生] 正在向${posExchange === 'OKX' ? '欧易' : '币安'}发送市价补仓请求: ${cleanSymbol} ${position.side} | 补回数量: ${refillAmount.toFixed(4)}...`);
+            simulatorRef.current?.addLog("INFO", `⚡ [手动断臂求生${tierLabelSuffix}] 正在向${posExchange === 'OKX' ? '欧易' : '币安'}发送市价补仓请求: ${cleanSymbol} ${position.side} | 补仓数量: ${refillAmount.toFixed(4)}...`);
             audioService.speak(`${cleanSymbol}手动回踩补仓`);
-            await handleAutoOpenRefill(position, refillAmount, `3. 手动断臂求生: 交易员手动回踩补仓`, true);
+            await handleAutoOpenRefill(position, refillAmount, manualRefillReason, true);
         } else {
             if (simulatorRef.current) {
                 if (!position.amputatedAmount) {
                     position.amputatedAmount = refillAmount;
                 }
-                simulatorRef.current.refill(position, `3. 手动断臂求生: 交易员手动回踩补仓`, refillAmount, true);
+                simulatorRef.current.refill(position, manualRefillReason, refillAmount, true);
                 const updated = simulatorRef.current.getPositions();
                 setPositions(updated);
                 setTradeLogs([...simulatorRef.current.tradeLogs]);
-                simulatorRef.current.addLog("SUCCESS", `⚡ [模拟断臂求生] 手动回踩补仓完成: ${cleanSymbol} ${position.side} | 补回数量: ${refillAmount.toFixed(4)} | 双向持仓已平衡恢复`);
+                simulatorRef.current.addLog("SUCCESS", `⚡ [模拟断臂求生${tierLabelSuffix}] 手动回踩补仓完成: ${cleanSymbol} ${position.side} | 补仓数量: ${refillAmount.toFixed(4)}`);
             }
             audioService.speak(`${cleanSymbol}已手动补仓`);
         }
@@ -8449,6 +8521,10 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                     signalCandle={chartSignalCandle}
                     tradeLogs={tradeLogs} // Added this
                     source={chartSource || 'positions'}
+                    tradeLogDefaults={chartTradeLogDefaults}
+                    onQuickOpenFromTradeLog={(sym, openSide, qty, price, amountUsdt) => {
+                        return (window as any).openPositionManual?.(sym, openSide, qty, price, amountUsdt);
+                    }}
                     onClose={() => {
                         setChartSymbol(null);
                         setChartEntryPrice(undefined);
@@ -8456,6 +8532,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                         setChartDirection(undefined);
                         setChartSource(undefined);
                         setChartSignalCandle(undefined);
+                        setChartTradeLogDefaults(undefined);
                     }}
                 />
             )}

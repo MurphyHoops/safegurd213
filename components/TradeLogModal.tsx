@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { X, FileText, Activity, Clock, ArrowRight, ArrowLeft, Search, TrendingUp, TrendingDown, AlertCircle, Link, Shield, PieChart, BarChart2, History, RotateCcw, Layers, Banknote, List, LayoutGrid, Trash2, Brain, Maximize2, Minimize2, ChevronLeft, ChevronRight } from 'lucide-react';
-import { TradeLog, SystemEvent, PositionSide, Position } from '../types';
+import { TradeLog, SystemEvent, PositionSide, Position, TradeLogChartDefaults } from '../types';
 import { normalizeSymbol } from '../services/symbolUtils';
 import { getCoinChineseName, resolveSymbolFromInput } from '../services/coinNames';
 import {
@@ -25,7 +25,7 @@ interface Props {
   initialSearch?: string; 
   onClearHistory?: () => void;
   onRefresh?: () => Promise<void> | void;
-  onOpenChart?: (symbol: string, entryPrice?: number, entryTime?: number, timeframe?: string) => void;
+  onOpenChart?: (symbol: string, entryPrice?: number, entryTime?: number, timeframe?: string, side?: any, source?: string, signalCandle?: any, tradeLogDefaults?: TradeLogChartDefaults) => void;
 }
 
 type FilterType = 'ALL' | 'OPEN' | 'WIN' | 'LOSS' | 'RECOVERY' | 'HEDGE' | 'DEBT' | 'NORMAL_WIN' | 'NORMAL_LOSS' | 'UNHEDGED_WIN' | 'UNHEDGED_LOSS' | 'LONG' | 'SHORT' | 'NEW_OPEN' | 'AI_WIN';
@@ -991,6 +991,101 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
       );
   };
 
+  const openChartFromRawLog = (rawLog: any) => {
+      if (!onOpenChart || !rawLog) return;
+      const entryId = rawLog.entry_id;
+      const resolvedLog = (rawLog.status === 'CLOSED')
+          ? rawLog
+          : (tradeLogs.find(l => l.status === 'CLOSED' && entryId && l.entry_id === entryId) || rawLog);
+
+      const rawDir = resolvedLog?.direction || resolvedLog?.side || rawLog?.direction || rawLog?.side;
+      const defaultSide = String(rawDir || '').toUpperCase() === 'SHORT' ? PositionSide.SHORT : PositionSide.LONG;
+      const isFromClosed = resolvedLog?.status === 'CLOSED';
+      const entryP = resolvedLog?.entry_price || resolvedLog?.entryPrice || rawLog?.entry_price || rawLog?.entryPrice || 0;
+      const closeP = resolvedLog?.exit_price || resolvedLog?.exitPrice || entryP || 0;
+
+      const defaultQty = isFromClosed
+          ? getClosedLogQty(resolvedLog)
+          : ((resolvedLog?.current_amount && resolvedLog.current_amount > 0)
+              ? resolvedLog.current_amount
+              : ((resolvedLog?.cost_usdt && entryP > 0) ? resolvedLog.cost_usdt / entryP : 0));
+
+      const defaultAmountUsdt = isFromClosed
+          ? getCloseTurnoverUsdt(resolvedLog)
+          : (resolvedLog?.cost_usdt || (defaultQty > 0 && closeP > 0 ? defaultQty * closeP : 0));
+
+      (onOpenChart as any)(
+          rawLog.symbol,
+          rawLog.entry_price || rawLog.entryPrice,
+          rawLog.entry_timestamp || rawLog.entryTime,
+          rawLog.timeframe,
+          rawDir,
+          'tradelogs',
+          undefined,
+          {
+              defaultSide,
+              defaultQty: defaultQty > 0 ? defaultQty : undefined,
+              defaultAmountUsdt: defaultAmountUsdt > 0 ? defaultAmountUsdt : undefined,
+              closePrice: closeP > 0 ? closeP : undefined,
+              isFromClosed
+          } satisfies TradeLogChartDefaults
+      );
+  };
+
+  const openChartFromLifecycle = (entry: LifecycleEntry) => {
+      if (!onOpenChart || !entry) return;
+      const closedLogs = entry.cycleLogs.filter(l => l.status === 'CLOSED');
+      const mainSideClosedLogs = closedLogs.filter(l => !isHedgeLogEntry(l) && l.direction === entry.direction);
+      const fullMainCloses = mainSideClosedLogs.filter(l => !isCutLogEntry(l) && !isRefillLogEntry(l));
+      const latestClosed = fullMainCloses[fullMainCloses.length - 1] || mainSideClosedLogs[mainSideClosedLogs.length - 1] || closedLogs[closedLogs.length - 1];
+
+      let defaultSide: PositionSide = entry.direction;
+      let defaultQty = 0;
+      let defaultAmountUsdt = 0;
+      let closePrice = entry.exitPrice || entry.entryPrice || 0;
+      let isFromClosed = !entry.isActiveCycle;
+
+      if (latestClosed) {
+          defaultSide = String(latestClosed.direction || entry.direction).toUpperCase() === 'SHORT'
+              ? PositionSide.SHORT
+              : PositionSide.LONG;
+          defaultQty = getClosedLogQty(latestClosed);
+          defaultAmountUsdt = getCloseTurnoverUsdt(latestClosed) || entry.closeTurnoverUsdt || entry.costUsdt;
+          closePrice = latestClosed.exit_price || entry.exitPrice || entry.entryPrice || 0;
+          if (defaultQty <= 0 && closePrice > 0 && defaultAmountUsdt > 0) {
+              defaultQty = defaultAmountUsdt / closePrice;
+          }
+          isFromClosed = true;
+      } else {
+          const normSym = normalizeSymbol(entry.symbol);
+          const matchedPos = rawPositions.find(p => normalizeSymbol(p.symbol) === normSym && p.side === entry.direction);
+          defaultQty = (matchedPos?.amount && matchedPos.amount > 0)
+              ? matchedPos.amount
+              : (entry.entryPrice > 0 ? entry.costUsdt / entry.entryPrice : 0);
+          closePrice = matchedPos?.markPrice || entry.exitPrice || entry.entryPrice || 0;
+          defaultAmountUsdt = (matchedPos?.amount && matchedPos.amount > 0 && closePrice > 0)
+              ? matchedPos.amount * closePrice
+              : entry.costUsdt;
+      }
+
+      (onOpenChart as any)(
+          entry.symbol,
+          entry.entryPrice,
+          entry.entryTimestamp,
+          entry.timeframe,
+          entry.direction,
+          'tradelogs',
+          undefined,
+          {
+              defaultSide,
+              defaultQty: defaultQty > 0 ? defaultQty : undefined,
+              defaultAmountUsdt: defaultAmountUsdt > 0 ? defaultAmountUsdt : undefined,
+              closePrice: closePrice > 0 ? closePrice : undefined,
+              isFromClosed
+          } satisfies TradeLogChartDefaults
+      );
+  };
+
   const getDuration = (start: number, end?: number) => {
       if (!start) return '-';
       const endTime = end || Date.now();
@@ -1369,7 +1464,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                         <div className="flex items-center gap-2">
                                             <span 
                                                 className="cursor-pointer hover:text-indigo-400 transition-colors"
-                                                onClick={() => (onOpenChart as any)?.(group.symbol, (group.latestLog as any)?.entry_price || (group.latestLog as any)?.entryPrice, (group.latestLog as any)?.entry_timestamp || (group.latestLog as any)?.entryTime, (group.latestLog as any)?.timeframe, (group.latestLog as any)?.direction || (group.latestLog as any)?.side)}
+                                                onClick={() => openChartFromRawLog(group.latestLog || { symbol: group.symbol })}
                                             >
                                                 <span>{group.symbol}</span>
                                                 {getCoinChineseName(group.symbol) && (
@@ -1379,7 +1474,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                             {activeFilter === 'DEBT' && <Banknote size={12} className="text-red-400"/>}
                                             {activeFilter === 'RECOVERY' && <RotateCcw size={12} className="text-emerald-400"/>}
                                             <button 
-                                                onClick={() => (onOpenChart as any)?.(group.symbol, (group.latestLog as any)?.entry_price || (group.latestLog as any)?.entryPrice, (group.latestLog as any)?.entry_timestamp || (group.latestLog as any)?.entryTime, (group.latestLog as any)?.timeframe, (group.latestLog as any)?.direction || (group.latestLog as any)?.side)}
+                                                onClick={() => openChartFromRawLog(group.latestLog || { symbol: group.symbol })}
                                                 className="p-1 hover:bg-slate-700 rounded text-slate-500 hover:text-indigo-400 transition-all"
                                                 title="查看K线"
                                             >
@@ -1489,7 +1584,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                 <div className="flex items-center gap-1.5 shrink-0 xl:w-[400px] flex-wrap">
                                                     <span
                                                         className="font-bold text-slate-100 cursor-pointer hover:text-indigo-400 transition-colors whitespace-nowrap"
-                                                        onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                        onClick={() => openChartFromLifecycle(entry)}
                                                     >
                                                         {entry.symbol}
                                                         {getCoinChineseName(entry.symbol) && (
@@ -1513,7 +1608,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     )}
                                                     {entry.timeframe && (
                                                         <button
-                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                            onClick={() => openChartFromLifecycle(entry)}
                                                             className="px-1.5 py-0.5 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-[10px] font-bold hover:bg-indigo-600 hover:text-white transition-all whitespace-nowrap"
                                                         >
                                                             {formatTimeframe(entry.timeframe)}
@@ -1730,7 +1825,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                 <div className="flex items-center gap-1.5 shrink-0 xl:w-[400px] flex-wrap">
                                                     <span
                                                         className="font-bold text-slate-100 cursor-pointer hover:text-indigo-400 transition-colors whitespace-nowrap"
-                                                        onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                        onClick={() => openChartFromRawLog(log)}
                                                     >
                                                         {log.symbol}
                                                         {getCoinChineseName(log.symbol) && (
@@ -1767,7 +1862,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     ) : null}
                                                     {log.timeframe && (
                                                         <button
-                                                            onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                            onClick={() => openChartFromRawLog(log)}
                                                             className="px-1.5 py-0.5 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-[10px] font-bold hover:bg-indigo-600 hover:text-white transition-all whitespace-nowrap"
                                                         >
                                                             {formatTimeframe(log.timeframe)}
@@ -1958,7 +2053,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                     <div className="flex items-center gap-2">
                                                         <span
                                                             className="cursor-pointer hover:text-indigo-400 transition-colors"
-                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                            onClick={() => openChartFromLifecycle(entry)}
                                                         >
                                                             <span>{entry.symbol}</span>
                                                             {getCoinChineseName(entry.symbol) && (
@@ -1985,7 +2080,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                 <td className="px-4 py-3">
                                                     {entry.timeframe ? (
                                                         <button
-                                                            onClick={() => (onOpenChart as any)?.(entry.symbol, entry.entryPrice, entry.entryTimestamp, entry.timeframe, entry.direction)}
+                                                            onClick={() => openChartFromLifecycle(entry)}
                                                             className="px-2 py-1 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-xs font-bold hover:bg-indigo-600 hover:text-white transition-all flex items-center gap-1"
                                                         >
                                                             <BarChart2 size={12} />
@@ -2155,7 +2250,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                             <Clock size={16} />
                                                         </button>
                                                         <button 
-                                                            onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                            onClick={() => openChartFromRawLog(log)}
                                                             className="p-2 bg-slate-800 hover:bg-slate-700 rounded-full text-slate-400 hover:text-indigo-400 transition-all border border-slate-700" 
                                                             title="查看图表"
                                                         >
@@ -2212,7 +2307,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                                             <Clock size={16} />
                                                         </button>
                                                         <button 
-                                                            onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                            onClick={() => openChartFromRawLog(log)}
                                                             className="p-2 bg-slate-800 hover:bg-slate-700 rounded-full text-slate-400 hover:text-indigo-400 transition-all border border-slate-700" 
                                                             title="查看图表"
                                                         >
@@ -2292,7 +2387,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                             <div className="flex items-center gap-2">
                                                 <span 
                                                     className="cursor-pointer hover:text-indigo-400 transition-colors"
-                                                    onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                    onClick={() => openChartFromRawLog(log)}
                                                 >
                                                     <span>{log.symbol}</span>
                                                     {getCoinChineseName(log.symbol) && (
@@ -2319,7 +2414,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                         <td className="px-4 py-3">
                                             {log.timeframe ? (
                                                 <button 
-                                                    onClick={() => (onOpenChart as any)?.((log as any).symbol, (log as any).entry_price || (log as any).entryPrice, (log as any).entry_timestamp || (log as any).entryTime, (log as any).timeframe, (log as any).direction || (log as any).side)}
+                                                    onClick={() => openChartFromRawLog(log)}
                                                     className="px-2 py-1 bg-indigo-900/30 text-indigo-400 rounded border border-indigo-500/30 text-xs font-bold hover:bg-indigo-600 hover:text-white transition-all flex items-center gap-1"
                                                 >
                                                     <BarChart2 size={12} />
@@ -3250,7 +3345,7 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                     {!!selectedLog.main_entry_id && <span className="text-[10px] text-blue-400 border border-blue-500/30 px-1 rounded">对冲</span>}
                                     {!!selectedLog.parent_entry_id && <span className="text-[10px] text-purple-400 border border-purple-500/30 px-1 rounded">减仓</span>}
                                     <button 
-                                        onClick={() => (onOpenChart as any)?.((selectedLog as any).symbol, (selectedLog as any).entry_price || (selectedLog as any).entryPrice, (selectedLog as any).entry_timestamp || (selectedLog as any).entryTime, (selectedLog as any).timeframe, (selectedLog as any).direction || (selectedLog as any).side)}
+                                        onClick={() => openChartFromRawLog(selectedLog)}
                                         className="p-1.5 bg-slate-800 hover:bg-indigo-600 text-slate-400 hover:text-white rounded transition-colors flex items-center gap-1"
                                     >
                                         <BarChart2 size={14} />
@@ -3258,9 +3353,15 @@ const TradeLogModal: React.FC<Props> = ({ tradeLogs: rawTradeLogs, positions: ra
                                     </button>
                                     <button 
                                         onClick={() => {
+                                            const entryPrice = Number(selectedLog.entry_price);
+                                            const costUsdt = Number(selectedLog.cost_usdt);
+                                            if (!Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(costUsdt) || costUsdt <= 0) {
+                                                alert(`⚠️ 无法按该日志手动开仓：开仓均价或本金数据无效 (price=${selectedLog.entry_price}, cost=${selectedLog.cost_usdt})`);
+                                                return;
+                                            }
                                             if (confirm(`确认要对 ${selectedLog.symbol} 进行手动开仓吗？`)) {
                                                 // @ts-ignore
-                                                window.openPositionManual?.(selectedLog.symbol, selectedLog.direction, selectedLog.cost_usdt / selectedLog.entry_price);
+                                                window.openPositionManual?.(selectedLog.symbol, selectedLog.direction, costUsdt / entryPrice);
                                             }
                                         }}
                                         className="p-1.5 bg-slate-800 hover:bg-emerald-600 text-slate-400 hover:text-white rounded transition-colors flex items-center gap-1"

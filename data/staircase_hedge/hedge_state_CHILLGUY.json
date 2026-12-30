@@ -1,0 +1,34 @@
+{
+  "symbol": "CHILLGUY",
+  "enabled": true,
+  "maxRounds": 5,
+  "currentRound": 0,
+  "completedRounds": 0,
+  "stage": "WAIT_DIRECTION",
+  "slotTotalAmountU": 29.99,
+  "fourStepAmountsU": [
+    7.5,
+    7.5,
+    7.5,
+    7.49
+  ],
+  "currentDirection": "PENDING",
+  "activeStep": {
+    "step": 1,
+    "minAmpPct": 0,
+    "maxAmpPct": 1.5,
+    "triggerLossPct": 1,
+    "hedgeTpPct": 2,
+    "profitPullbackPct": 0.5,
+    "label": "1档（1H振幅 < 1.5%）"
+  },
+  "avg1hAmplitudePct": 0,
+  "amplitudeStatus": "DEGRADED_EMPTY",
+  "amplitudeDegraded": true,
+  "amplitudeNotice": "尚未获取 1h K 线数据，暂按保守默认档位：1档（1H振幅 < 1.5%）",
+  "mainPosition": null,
+  "hedgePosition": null,
+  "pendingIntents": [],
+  "lastReconciledAt": 1798597892799,
+  "updatedAt": 1798599019983
+}

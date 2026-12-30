@@ -207,12 +207,12 @@ export function checkStrategy4_Amputation(
 
     // 保本底线与冲顶激活门槛
     const breakevenWinningPnL = losingPnL + totalAccumulatedLoss;
-    const targetProfit = breakevenWinningPnL * (1 + victoryBuffer / 100);
+    const targetProfit = Math.round(breakevenWinningPnL * (1 + victoryBuffer / 100) * 1e6) / 1e6;
 
     // 状态 A: 冲顶跟踪激活中
     if (mainPosition.amputationTriggered) {
-        // 异常回落保护：若利润直接跌破保本底线，重置冲顶状态重新蓄势，避免死锁
-        if (winningPnL < breakevenWinningPnL) {
+        // 异常回落保护：若利润直接跌破含安全垫目标底线 (targetProfit)，重置冲顶状态重新蓄势，等再次站上安全垫后激活
+        if (winningPnL < targetProfit - 1e-9) {
             mainPosition.amputationTriggered = false;
             delete mainPosition.maxPnLAfterAmputationTrigger;
             delete mainPosition.maxPnLPercentAfterAmputationTrigger;
@@ -235,16 +235,16 @@ export function checkStrategy4_Amputation(
         const peakPnLPercent = mainPosition.maxPnLPercentAfterAmputationTrigger;
         const pricePullback = peakPnLPercent - winningPnLPercent;
 
-        // 修复关键：只要回撤达标，且当前利润仍能覆盖保本底线 (breakevenWinningPnL)，即刻获利离场
-        const hasPulledBack = pricePullback >= breathingSpace && winningPnL >= breakevenWinningPnL;
+        // 修复关键：回撤达标且当前利润仍能覆盖含安全垫目标底线 (targetProfit)，才执行获利解套离场
+        const hasPulledBack = pricePullback >= breathingSpace - 1e-9 && winningPnL >= targetProfit - 1e-9;
 
         if (hasNewPeak && addLog && (winningPnLPercent - (mainPosition.lastLoggedPeakPercent || 0) >= 0.1)) {
             mainPosition.lastLoggedPeakPercent = winningPnLPercent;
-            addLog('INFO', `📈 [断臂保收新高] ${mainPosition.symbol} 创新高: ${winningPnLPercent.toFixed(2)}% | 清仓线: ${(winningPnLPercent - breathingSpace).toFixed(2)}% | 保底线: ${breakevenWinningPnL.toFixed(2)}U`);
+            addLog('INFO', `📈 [断臂保收新高] ${mainPosition.symbol} 创新高: ${winningPnLPercent.toFixed(2)}% | 清仓线: ${(winningPnLPercent - breathingSpace).toFixed(2)}% | 安全垫底线: ${targetProfit.toFixed(2)}U`);
         }
 
         if (hasPulledBack) {
-            const exitReason = `3. 断臂呼吸解套: 盈利率自峰值(${peakPnLPercent.toFixed(2)}%)回调${pricePullback.toFixed(2)}% >= ${breathingSpace}% (利润 ${winningPnL.toFixed(2)}U 覆盖保本底线 ${breakevenWinningPnL.toFixed(2)}U)`;
+            const exitReason = `3. 断臂呼吸解套: 盈利率自峰值(${peakPnLPercent.toFixed(2)}%)回调${pricePullback.toFixed(2)}% >= ${breathingSpace}% (利润 ${winningPnL.toFixed(2)}U 覆盖安全垫底线 ${targetProfit.toFixed(2)}U)`;
             const isMainPositionWinning = mainPnL > 0 && (!hedgePosition || mainPnL >= hedgePnL);
 
             // 规则分支 1: 主仓盈利且开启续航 -> 只清对冲，主仓继续跑

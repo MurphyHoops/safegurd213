@@ -142,6 +142,8 @@ export interface StaircaseLiveOrderRequest {
   leverage: number;
   reason: string;
   purpose: StaircaseLiveOrderPurpose;
+  /** 可选：中间分步单（如双腿并行平仓或待紧跟开对冲/重建）暂缓触发即时全量对账，由终态腿统一同步 */
+  deferSync?: boolean;
 }
 
 export interface StaircaseLiveOrderResult {
@@ -225,6 +227,26 @@ function mergeRealLegFill(
   };
 }
 
+export interface StaircaseLatencyLegMetric {
+  purpose: StaircaseLiveOrderPurpose;
+  dispatchAt: number;
+  dispatchPrice: number;
+  fillAvgPrice: number;
+  slippagePct: number;
+  dispatchToFillMs: number;
+  success: boolean;
+}
+
+export interface StaircaseLatencyMetrics {
+  readMs: number;
+  decideMs: number;
+  dispatchToFillMs: number;
+  updateMs: number;
+  totalMs: number;
+  triggerPrice: number;
+  legs: StaircaseLatencyLegMetric[];
+}
+
 export interface StaircaseSimTickResult {
   symbol: string;
   state: HedgeCycleState;
@@ -232,6 +254,27 @@ export interface StaircaseSimTickResult {
   reports: OrderExecutionReport[];
   decisions?: StaircaseDecision[];
   actionTaken: boolean;
+  latencyMs?: StaircaseLatencyMetrics;
+}
+
+function perfNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function roundMs1(ms: number): number {
+  return Math.round(Math.max(0, ms) * 10) / 10;
+}
+
+function calcPriceSlippagePct(dispatchPrice: number, fillPrice: number): number {
+  if (!(dispatchPrice > 0) || !(fillPrice > 0)) return 0;
+  return ((fillPrice - dispatchPrice) / dispatchPrice) * 100;
+}
+
+function formatSignedPct3(pct: number): string {
+  const safe = Number.isFinite(pct) ? pct : 0;
+  return `${safe >= 0 ? '+' : ''}${safe.toFixed(3)}%`;
 }
 
 function toPositionSide(dir: Direction): PositionSide {
@@ -313,6 +356,14 @@ export class StaircaseSimBridge {
   private readonly liveInFlight = new Set<string>();
   private readonly liveFailureBackoffUntil = new Map<string, number>();
   private readonly liveSpikeConfirmMap = new Map<string, { actionKey: string; firstSeenAt: number; hitCount: number }>();
+  private readonly klineEvalCache = new Map<string, {
+    sig: string;
+    ampEval: ReturnType<typeof evaluate1hAmplitude>;
+    fourTierAvgAmplitude: number | undefined;
+    resolvedTier: ResolvedTierThresholds | undefined;
+    tierOverrides: Partial<StaircaseConfig>;
+    hasKlinesWithOpen: boolean;
+  }>();
   private readonly getKlines1h: (symbol: string) => Kline1hSample[];
   private readonly persistToStorage: boolean;
   private lastPersistedSimJson: string | null = null;
@@ -471,6 +522,7 @@ export class StaircaseSimBridge {
         if (!activeSymbols.has(sym)) {
           map.delete(sym);
           this.lastDegradedLogAt.delete(sym);
+          this.klineEvalCache.delete(sym);
           if (modeLive) {
             this.liveFailureBackoffUntil.delete(sym);
             this.liveSpikeConfirmMap.delete(sym);
@@ -497,6 +549,7 @@ export class StaircaseSimBridge {
       }
     }
     this.lastDegradedLogAt.delete(norm);
+    this.klineEvalCache.delete(norm);
     if (isLive !== false) {
       this.liveInFlight.delete(norm);
       this.liveFailureBackoffUntil.delete(norm);
@@ -520,6 +573,7 @@ export class StaircaseSimBridge {
     }
     if (isLive === undefined) {
       this.lastDegradedLogAt.clear();
+      this.klineEvalCache.clear();
     }
   }
 
@@ -1223,6 +1277,7 @@ export class StaircaseSimBridge {
     }) => void;
   }): Promise<StaircaseSimTickResult | null> {
     const normSym = normalizeSymbol(params.symbol);
+    const tickStartPerf = perfNowMs();
     const now = params.now ?? Date.now();
     const markPrice = Number(params.markPrice || 0);
 
@@ -1273,11 +1328,18 @@ export class StaircaseSimBridge {
         candidateLegA.entryId &&
         candidateLegA.entryId !== trackedId
       );
+      const isExpectedHedgeOnly = Boolean(
+        existingState.stage !== 'ALL_DONE' &&
+        existingState.sevenNodeState &&
+        (existingState.sevenNodeState.pendingClearHedgeOnly ||
+          (existingState.sevenNodeState.legA.amountU <= 0 &&
+            existingState.sevenNodeState.hedge.amountU > 0))
+      );
       const sideMismatch = Boolean(
         candidateLegA &&
         existingDir &&
         existingDir !== toDirection(candidateLegA.side) &&
-        !(existingState.sevenNodeState?.pendingClearHedgeOnly)
+        !isExpectedHedgeOnly
       );
       const freshEntryAfterDone = Boolean(
         existingState.stage === 'ALL_DONE' &&
@@ -1313,7 +1375,7 @@ export class StaircaseSimBridge {
     let nextTrackedLegAEntryId: string | undefined =
       existingState?.trackedLegAEntryId ?? mainPos?.entryId;
 
-    // 读取 1h K 线与 4 档动态配置
+    // 读取 1h K 线与 4 档动态配置（按 K 线尾部与配置签名精确复用派生结果，消除高频 tick 冗余数组分配与波动计算）
     let klines1h: Kline1hSample[] = [];
     let klines1hError: string | null = null;
     try {
@@ -1327,7 +1389,63 @@ export class StaircaseSimBridge {
       : null;
     const isFixedManualMode = fourTierCfg?.mode === 'FIXED_MANUAL';
 
-    const ampEval = evaluate1hAmplitude(klines1h, 12, klines1hError, params.amplitudeRange);
+    const lastK = klines1h.length > 0 ? klines1h[klines1h.length - 1] : null;
+    const firstK = klines1h.length > 0 ? klines1h[0] : null;
+    const klineSig = [
+      klines1h.length,
+      firstK ? `${firstK.openTime ?? ''}:${firstK.open ?? ''}` : '',
+      lastK ? `${lastK.openTime ?? ''}:${lastK.open ?? ''}:${lastK.high}:${lastK.low}:${lastK.close ?? ''}` : '',
+      klines1hError ?? '',
+      hasExplicitFourTier ? '1' : '0',
+      fourTierCfg ? JSON.stringify(fourTierCfg) : '',
+      params.amplitudeRange ? `${params.amplitudeRange.minPct ?? ''}:${params.amplitudeRange.maxPct ?? ''}` : '',
+    ].join('|');
+
+    let cachedKlineEval = this.klineEvalCache.get(normSym);
+    if (!cachedKlineEval || cachedKlineEval.sig !== klineSig) {
+      const evaluatedAmp = evaluate1hAmplitude(klines1h, 12, klines1hError, params.amplitudeRange);
+      const klinesWithOpen = klines1h.filter(
+        (k): k is { open: number; high: number; low: number } =>
+          Boolean(k && Number.isFinite(k.open) && (k.open as number) > 0 && Number.isFinite(k.high) && Number.isFinite(k.low) && k.high >= k.low)
+      );
+      const shouldApplyFourTier = Boolean(
+        fourTierCfg || (!hasExplicitFourTier && klinesWithOpen.length > 0)
+      );
+      let avgAmp: number | undefined;
+      let resTier: ResolvedTierThresholds | undefined;
+      let overrides: Partial<StaircaseConfig> = {};
+      if (shouldApplyFourTier) {
+        const activeFourTierCfg = fourTierCfg ?? normalizeFourTierVolatilityConfig(null);
+        const lookbackBars = activeFourTierCfg.lookbackBars1H || 12;
+        avgAmp = calcAvg1HKlineAmplitude(klinesWithOpen, lookbackBars);
+        resTier = resolveActiveVolatilityThresholds(avgAmp, activeFourTierCfg);
+        const mapped = buildSevenNodeParamsFromTier(resTier);
+        overrides = {
+          activeTierId: mapped.activeTierId,
+          activeTierLabel: mapped.activeTierLabel,
+          stepLossRatio: mapped.stepLossRatio,
+          legBLossMultiplier: mapped.legBLossMultiplier,
+          maxCutHedgeSteps: mapped.maxCutHedgeSteps,
+          cutRatio: mapped.cutRatio,
+          hedgeOpenRatio: mapped.hedgeOpenRatio,
+          legBAddRatio: mapped.legBAddRatio,
+          legBAddRatios: mapped.legBAddRatios,
+          longNodeThresholds: mapped.longNodeThresholds,
+          shortNodeThresholds: mapped.shortNodeThresholds,
+        };
+      }
+      cachedKlineEval = {
+        sig: klineSig,
+        ampEval: evaluatedAmp,
+        fourTierAvgAmplitude: avgAmp,
+        resolvedTier: resTier,
+        tierOverrides: overrides,
+        hasKlinesWithOpen: klinesWithOpen.length > 0,
+      };
+      this.klineEvalCache.set(normSym, cachedKlineEval);
+    }
+
+    const { ampEval, fourTierAvgAmplitude, resolvedTier, tierOverrides, hasKlinesWithOpen } = cachedKlineEval;
     if (ampEval.degraded && !isFixedManualMode) {
       const prevLogAt = this.lastDegradedLogAt.get(normSym) ?? 0;
       if (now - prevLogAt >= 60_000) {
@@ -1348,37 +1466,6 @@ export class StaircaseSimBridge {
               ? calcPositionAmountU(mainPos, markPrice)
               : 100
     );
-
-    const klinesWithOpen = klines1h.filter(
-      (k): k is { open: number; high: number; low: number } =>
-        Boolean(k && Number.isFinite(k.open) && (k.open as number) > 0 && Number.isFinite(k.high) && Number.isFinite(k.low) && k.high >= k.low)
-    );
-    const shouldApplyFourTier = Boolean(
-      fourTierCfg || (!hasExplicitFourTier && klinesWithOpen.length > 0)
-    );
-    let fourTierAvgAmplitude: number | undefined;
-    let resolvedTier: ResolvedTierThresholds | undefined;
-    let tierOverrides: Partial<StaircaseConfig> = {};
-    if (shouldApplyFourTier) {
-      const activeFourTierCfg = fourTierCfg ?? normalizeFourTierVolatilityConfig(null);
-      const lookbackBars = activeFourTierCfg.lookbackBars1H || 12;
-      fourTierAvgAmplitude = calcAvg1HKlineAmplitude(klinesWithOpen, lookbackBars);
-      resolvedTier = resolveActiveVolatilityThresholds(fourTierAvgAmplitude, activeFourTierCfg);
-      const mapped = buildSevenNodeParamsFromTier(resolvedTier);
-      tierOverrides = {
-        activeTierId: mapped.activeTierId,
-        activeTierLabel: mapped.activeTierLabel,
-        stepLossRatio: mapped.stepLossRatio,
-        legBLossMultiplier: mapped.legBLossMultiplier,
-        maxCutHedgeSteps: mapped.maxCutHedgeSteps,
-        cutRatio: mapped.cutRatio,
-        hedgeOpenRatio: mapped.hedgeOpenRatio,
-        legBAddRatio: mapped.legBAddRatio,
-        legBAddRatios: mapped.legBAddRatios,
-        longNodeThresholds: mapped.longNodeThresholds,
-        shortNodeThresholds: mapped.shortNodeThresholds,
-      };
-    }
 
     const cfg: StaircaseConfig = {
       ...DEFAULT_STAIRCASE_CONFIG,
@@ -1421,7 +1508,7 @@ export class StaircaseSimBridge {
       isLiveMode: true,
       reopenGraceUntil: inReopenGrace ? outerState.reopenGraceUntil : undefined,
       avg1hAmplitudePct:
-        fourTierAvgAmplitude !== undefined && klinesWithOpen.length > 0
+        fourTierAvgAmplitude !== undefined && hasKlinesWithOpen
           ? Math.round(fourTierAvgAmplitude * 10000) / 100
           : ampEval.avg1hAmplitudePct,
       activeStep: ampEval.activeStep,
@@ -1492,14 +1579,28 @@ export class StaircaseSimBridge {
       };
     }
 
+    const readMs = roundMs1(perfNowMs() - tickStartPerf);
+    const decideStartPerf = perfNowMs();
     const tick = runStaircaseTick(snState, markPrice, cfg);
+    const decideMs = roundMs1(perfNowMs() - decideStartPerf);
     const firstDecision = tick.decisions[0];
     if (!firstDecision || firstDecision.action === 'HOLD') {
       this.liveSpikeConfirmMap.delete(normSym);
       const nextSn = firstDecision ? firstDecision.nextState : snState;
       const synced = this.syncOuterState(outerState, nextSn, now, outerState.completedRounds, baseAmountU, undefined, undefined, true);
+      const holdMeaningfulChange =
+        !existingState ||
+        existingState.sevenNodeState?.currentNode !== nextSn.currentNode ||
+        existingState.sevenNodeState?.phase !== nextSn.phase ||
+        existingState.sevenNodeState?.isPullingBack !== nextSn.isPullingBack ||
+        existingState.sevenNodeState?.hedgeReachedProfitTarget !== nextSn.hedgeReachedProfitTarget ||
+        existingState.sevenNodeState?.reachedOriginalAEntryPrice !== nextSn.reachedOriginalAEntryPrice ||
+        existingState.sevenNodeState?.adverseExtremePrice !== nextSn.adverseExtremePrice ||
+        Math.abs((existingState.sevenNodeState?.hedge.peakProfitU ?? 0) - (nextSn.hedge.peakProfitU ?? 0)) > 0.01;
       this.liveStates.set(normSym, synced);
-      this.persistToStorageSafe(false, true);
+      if (holdMeaningfulChange) {
+        this.persistToStorageSafe(false, true);
+      }
       return {
         symbol: normSym,
         state: synced,
@@ -1550,6 +1651,25 @@ export class StaircaseSimBridge {
 
     // 进入实盘下单阶段：加单币在途锁
     this.liveInFlight.add(normSym);
+    const dispatchStartPerf = perfNowMs();
+    const legMetrics: StaircaseLatencyLegMetric[] = [];
+    const executeWithMetric = async (req: StaircaseLiveOrderRequest): Promise<StaircaseLiveOrderResult> => {
+      const legStartPerf = perfNowMs();
+      const dispatchAt = Date.now();
+      const res = await params.executeOrder(req);
+      const legElapsedMs = roundMs1(perfNowMs() - legStartPerf);
+      const fillAvg = res.avgPrice > 0 ? res.avgPrice : 0;
+      legMetrics.push({
+        purpose: req.purpose,
+        dispatchAt,
+        dispatchPrice: markPrice,
+        fillAvgPrice: fillAvg,
+        slippagePct: calcPriceSlippagePct(markPrice, fillAvg),
+        dispatchToFillMs: legElapsedMs,
+        success: Boolean(res.success && res.filledQty > 0),
+      });
+      return res;
+    };
     const reports: OrderExecutionReport[] = [];
     let actionTaken = false;
     let completedRounds = outerState.completedRounds;
@@ -1589,7 +1709,7 @@ export class StaircaseSimBridge {
             d.nextState.cutHedgeStepCount >= Math.max(1, Math.min(4, Math.floor(cfg.maxCutHedgeSteps ?? 4) || 4));
 
           if (cutQty > 0) {
-            const cutRes = await params.executeOrder({
+            const cutRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dMainSide,
@@ -1597,6 +1717,7 @@ export class StaircaseSimBridge {
               quantity: cutQty,
               leverage: lev,
               purpose: 'CUT_A',
+              deferSync: Boolean(d.orders.openHedgeU && d.orders.openHedgeU > 0),
               reason: `阶梯防爆7节点实盘${nodeTag}砍仓原A: ${d.reason}`,
             });
             if (cutRes.success && cutRes.filledQty > 0) {
@@ -1663,7 +1784,7 @@ export class StaircaseSimBridge {
 
           let hedgeOk = true;
           if (cutOk && d.orders.openHedgeU && d.orders.openHedgeU > 0) {
-            const hRes = await params.executeOrder({
+            const hRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dHedgeSide,
@@ -1743,7 +1864,7 @@ export class StaircaseSimBridge {
           const addU = d.orders.addLegBU ?? 0;
           if (addU > 0) {
             const bPurpose = d.action === 'OPEN_B_SUBLEDGER' ? 'OPEN_B' : 'ADD_B';
-            const bRes = await params.executeOrder({
+            const bRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dMainSide,
@@ -1815,7 +1936,7 @@ export class StaircaseSimBridge {
           let closeOk = true;
           const closeHedgeQty = hedgePos && hedgePos.amount > 0 ? hedgePos.amount : getActiveSideQty(dHedgeSide);
           if (d.orders.closeHedgeU && d.orders.closeHedgeU > 0 && closeHedgeQty > 0) {
-            const cRes = await params.executeOrder({
+            const cRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dHedgeSide,
@@ -1823,6 +1944,7 @@ export class StaircaseSimBridge {
               quantity: closeHedgeQty,
               leverage: lev,
               purpose: 'CLOSE_HEDGE',
+              deferSync: Boolean(d.orders.restoreLegAU && d.orders.restoreLegAU > 0),
               reason: `阶梯防爆7节点实盘${nodeTag}平对冲解套: ${d.reason}`,
             });
             if (cRes.success && cRes.filledQty > 0) {
@@ -1865,6 +1987,7 @@ export class StaircaseSimBridge {
           }
 
           let restoredRealLegA: { amountU: number; qty: number; avgEntryPrice: number } | null = null;
+          let lastRestoreRes: StaircaseLiveOrderResult | null = null;
           const currentABU = roundU2(workingSn.legA.amountU + workingSn.legB.amountU);
           const realGapU = Math.max(0, roundU2(baseAmountU - currentABU));
           const targetRestoreLegAU =
@@ -1874,7 +1997,7 @@ export class StaircaseSimBridge {
                 ? Math.max(0, roundU2(d.orders.restoreLegAU))
                 : 0;
           if (closeOk && targetRestoreLegAU > 0) {
-            const rRes = await params.executeOrder({
+            const rRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dMainSide,
@@ -1886,6 +2009,7 @@ export class StaircaseSimBridge {
             });
             if (rRes.success && rRes.filledQty > 0) {
               actionTaken = true;
+              lastRestoreRes = rRes;
               const rExecPrice = rRes.avgPrice > 0 ? rRes.avgPrice : markPrice;
               const preQtyA = Math.max(0, workingSn.legA.qty);
               const preQtyB = Math.max(0, workingSn.legB.qty);
@@ -1964,9 +2088,6 @@ export class StaircaseSimBridge {
           }
 
           if (closeOk) {
-            if (cfg.disableLegB && !mainPos && targetRestoreLegAU > 0) {
-              nextTrackedLegAEntryId = '';
-            }
             const nextCopy = cloneSevenNodeState(d.nextState);
             nextCopy.pendingRestoreLegAU = 0;
             if (restoredRealLegA) {
@@ -1978,6 +2099,30 @@ export class StaircaseSimBridge {
               };
               nextCopy.originalAEntryPrice = restoredRealLegA.avgEntryPrice;
             }
+            if (cfg.disableLegB && !mainPos && targetRestoreLegAU > 0) {
+              if (lastRestoreRes && restoredRealLegA) {
+                const freshEntryId = lastRestoreRes.orderId
+                  ? `real_${normSym}_${dMainSide}_${lastRestoreRes.orderId}`
+                  : `real_${normSym}_${dMainSide}_${now}`;
+                nextTrackedLegAEntryId = freshEntryId;
+                outerState = {
+                  ...outerState,
+                  reopenGraceUntil: now + 15_000,
+                };
+                params.onPositionReopened?.({
+                  symbol: normSym,
+                  side: dMainSide,
+                  qty: restoredRealLegA.qty,
+                  entryPrice: restoredRealLegA.avgEntryPrice,
+                  amountU: restoredRealLegA.amountU,
+                  orderId: lastRestoreRes.orderId,
+                  entryId: freshEntryId,
+                  leverage: lev,
+                });
+              } else {
+                nextTrackedLegAEntryId = '';
+              }
+            }
             workingSn = nextCopy;
             finalSn = workingSn;
             events.push(`LIVE_NODE_${d.nodeTriggered}:${d.action}`);
@@ -1987,20 +2132,71 @@ export class StaircaseSimBridge {
           }
         } else if (d.action === 'FULL_CLEAR_AND_REOPEN_A_ON_HEDGE_PROFIT') {
           let clearOk = true;
+          const nextCompleted = completedRounds + 1;
+          const shouldReopen = nextCompleted < maxRounds;
           const closeMainQty = !workingSn.pendingClearHedgeOnly
             ? (getActiveSideQty(dMainSide) || Number(mainPos?.amount || 0))
             : 0;
-          if (closeMainQty > 0) {
-            const cmRes = await params.executeOrder({
-              symbol: normSym,
-              exchange: params.exchange,
-              side: dMainSide,
-              action: 'CLOSE',
-              quantity: closeMainQty,
-              leverage: lev,
-              purpose: 'CLOSE_MAIN',
-              reason: `阶梯防爆7节点实盘全平主仓: ${d.reason}`,
-            });
+          const closeHedgeQty = hedgePos && hedgePos.amount > 0 ? hedgePos.amount : getActiveSideQty(dHedgeSide);
+
+          // 双向独立腿并行平仓（仅当主仓与对冲方向相反且同时存在时），消除单腿串行 HTTP 回执等待与中间 REST 对账抢占
+          const canParallelCloseBothLegs =
+            closeMainQty > 0 && closeHedgeQty > 0 && dMainSide !== dHedgeSide;
+
+          const closeMainPromise = closeMainQty > 0
+            ? executeWithMetric({
+                symbol: normSym,
+                exchange: params.exchange,
+                side: dMainSide,
+                action: 'CLOSE',
+                quantity: closeMainQty,
+                leverage: lev,
+                purpose: 'CLOSE_MAIN',
+                deferSync: canParallelCloseBothLegs || shouldReopen,
+                reason: `阶梯防爆7节点实盘全平主仓: ${d.reason}`,
+              })
+            : null;
+
+          const closeHedgePromise = (canParallelCloseBothLegs || (closeMainQty <= 0 && closeHedgeQty > 0))
+            ? executeWithMetric({
+                symbol: normSym,
+                exchange: params.exchange,
+                side: dHedgeSide,
+                action: 'CLOSE',
+                quantity: closeHedgeQty,
+                leverage: lev,
+                purpose: 'CLOSE_HEDGE',
+                deferSync: shouldReopen,
+                reason: `阶梯防爆7节点实盘全平对冲: ${d.reason}`,
+              })
+            : null;
+
+          let cmRes: StaircaseLiveOrderResult | null = null;
+          let chRes: StaircaseLiveOrderResult | null = null;
+          if (canParallelCloseBothLegs && closeMainPromise && closeHedgePromise) {
+            [cmRes, chRes] = await Promise.all([closeMainPromise, closeHedgePromise]);
+          } else {
+            if (closeMainPromise) {
+              cmRes = await closeMainPromise;
+            }
+            if (cmRes && cmRes.success && closeHedgeQty > 0 && !closeHedgePromise) {
+              chRes = await executeWithMetric({
+                symbol: normSym,
+                exchange: params.exchange,
+                side: dHedgeSide,
+                action: 'CLOSE',
+                quantity: closeHedgeQty,
+                leverage: lev,
+                purpose: 'CLOSE_HEDGE',
+                deferSync: shouldReopen,
+                reason: `阶梯防爆7节点实盘全平对冲: ${d.reason}`,
+              });
+            } else if (closeHedgePromise) {
+              chRes = await closeHedgePromise;
+            }
+          }
+
+          if (cmRes) {
             if (cmRes.success) {
               actionTaken = true;
               // 主仓已在交易所平仓：立即同步清空 legA/legB 并标记 pendingClearHedgeOnly，防止对冲失败重入重复平主仓或卡死 HOLD
@@ -2041,23 +2237,33 @@ export class StaircaseSimBridge {
               reports.push(makeOrderReport(normSym, 'CLOSE_MAIN', 'FAILED', 0, markPrice, 0, now, cmRes.error));
             }
           }
-          const closeHedgeQty = hedgePos && hedgePos.amount > 0 ? hedgePos.amount : getActiveSideQty(dHedgeSide);
-          if (clearOk && closeHedgeQty > 0) {
-            const chRes = await params.executeOrder({
-              symbol: normSym,
-              exchange: params.exchange,
-              side: dHedgeSide,
-              action: 'CLOSE',
-              quantity: closeHedgeQty,
-              leverage: lev,
-              purpose: 'CLOSE_HEDGE',
-              reason: `阶梯防爆7节点实盘全平对冲: ${d.reason}`,
-            });
-            if (chRes.success) {
+
+          if (chRes) {
+            if (chRes.success && chRes.filledQty > 0) {
               actionTaken = true;
-              workingSn.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
-              workingSn.pendingClearHedgeOnly = false;
-              params.onLegClosed?.(normSym, dHedgeSide);
+              const remHedgeQty = Math.max(0, workingSn.hedge.qty - chRes.filledQty);
+              const fullyClosedHedge = chRes.filledQty >= closeHedgeQty * 0.98 || remHedgeQty <= 1e-8;
+              if (fullyClosedHedge) {
+                workingSn.hedge = { amountU: 0, qty: 0, avgEntryPrice: 0, pnlU: 0, peakProfitU: 0 };
+                if (clearOk) {
+                  workingSn.pendingClearHedgeOnly = false;
+                }
+                params.onLegClosed?.(normSym, dHedgeSide);
+              } else {
+                workingSn.hedge = {
+                  ...workingSn.hedge,
+                  qty: remHedgeQty,
+                  amountU: roundU2(remHedgeQty * (workingSn.hedge.avgEntryPrice || markPrice)),
+                };
+                workingSn.pendingClearHedgeOnly = true;
+                clearOk = false;
+                failed = true;
+                params.onLog?.(
+                  'WARNING',
+                  `[阶梯防爆实盘] ${normSym} 对冲仓部分平仓(${chRes.filledQty}/${closeHedgeQty})，暂缓新开原A并等待续平剩余对冲`
+                );
+              }
+              finalSn = cloneSevenNodeState(workingSn);
               reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FILLED', chRes.filledQty, chRes.avgPrice, chRes.filledAmountU, now));
               params.onLiveTradeLog?.({
                 symbol: normSym,
@@ -2078,7 +2284,9 @@ export class StaircaseSimBridge {
               clearOk = false;
               failed = true;
               finalSn = cloneSevenNodeState(workingSn);
-              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FAILED', 0, markPrice, 0, now, chRes.error));
+              const chErr = chRes.error || (chRes.success ? '交易所尚未确认实际全平对冲数量' : '未知原因');
+              reports.push(makeOrderReport(normSym, 'CLOSE_HEDGE', 'FAILED', 0, markPrice, 0, now, chErr));
+              params.onLog?.('WARNING', `[阶梯防爆实盘] ${normSym} 全平对冲未确认(${chErr})，暂缓新开原A`);
             }
           }
 
@@ -2086,11 +2294,9 @@ export class StaircaseSimBridge {
             break;
           }
 
-          const nextCompleted = completedRounds + 1;
-          const shouldReopen = nextCompleted < maxRounds;
           if (shouldReopen) {
             const reopenAmtU = d.orders.reopenLegAU ?? baseAmountU;
-            const roRes = await params.executeOrder({
+            const roRes = await executeWithMetric({
               symbol: normSym,
               exchange: params.exchange,
               side: dMainSide,
@@ -2187,6 +2393,8 @@ export class StaircaseSimBridge {
         this.liveFailureBackoffUntil.delete(normSym);
       }
 
+      const dispatchToFillMs = roundMs1(perfNowMs() - dispatchStartPerf);
+      const updateStartPerf = perfNowMs();
       const stageOverride: HedgeCycleState['stage'] | undefined =
         completedRounds >= maxRounds &&
         finalSn.legA.amountU <= 0 &&
@@ -2207,6 +2415,26 @@ export class StaircaseSimBridge {
       this.liveStates.set(normSym, syncedState);
       this.persistToStorageSafe(true, true);
       params.onStateSynced?.(normSym, syncedState);
+      const updateMs = roundMs1(perfNowMs() - updateStartPerf);
+      const totalMs = roundMs1(perfNowMs() - tickStartPerf);
+      const latencyMs: StaircaseLatencyMetrics = {
+        readMs,
+        decideMs,
+        dispatchToFillMs,
+        updateMs,
+        totalMs,
+        triggerPrice: markPrice,
+        legs: legMetrics,
+      };
+      if (legMetrics.length > 0) {
+        const legSummary = legMetrics
+          .map((m) => `${m.purpose}:d2f=${m.dispatchToFillMs}ms px=${m.dispatchPrice}->${m.fillAvgPrice} slip=${formatSignedPct3(m.slippagePct)}`)
+          .join(', ');
+        params.onLog?.(
+          'INFO',
+          `[阶梯防爆耗时] ${normSym} action=${firstDecision.action} triggerPx=${markPrice} | read=${readMs}ms decide=${decideMs}ms dispatch2Fill=${dispatchToFillMs}ms update=${updateMs}ms total=${totalMs}ms | legs=[${legSummary}]`
+        );
+      }
 
       return {
         symbol: normSym,
@@ -2215,6 +2443,7 @@ export class StaircaseSimBridge {
         reports,
         decisions: tick.decisions,
         actionTaken,
+        latencyMs,
       };
     } finally {
       this.liveInFlight.delete(normSym);

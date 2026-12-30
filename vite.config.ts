@@ -67,9 +67,10 @@ export default defineConfig(({ command, mode }) => {
                 .replace('__VITE_IS_DEV__', isDev ? 'true' : 'false');
 
               if (matchedTag) {
+                const bootMetaScript = `<script>window.__SAVIOR_ENTRY_SRC__=${JSON.stringify(entrySrc)};window.__SAVIOR_BUILD_SIG__=${JSON.stringify(stableBuildSig)};window.__SAVIOR_IS_DEV__=${isDev ? 'true' : 'false'};</script>`;
                 out = out.replace(
                   matchedTag,
-                  `<script>window.__SAVIOR_ENTRY_SRC__=${JSON.stringify(entrySrc)};window.__SAVIOR_BUILD_SIG__=${JSON.stringify(stableBuildSig)};window.__SAVIOR_IS_DEV__=${isDev ? 'true' : 'false'};</script>`
+                  `${bootMetaScript}\n  ${matchedTag}`
                 );
               }
               return out;

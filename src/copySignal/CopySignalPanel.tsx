@@ -1341,6 +1341,11 @@ export function CopySignalMappingBody({
                             <select
                               value={exchangeType}
                               disabled={Boolean(scout.enabled)}
+                              title={
+                                scout.enabled
+                                  ? '该侦察兵正在运行中，请先停用后再切换信号源交易所通道'
+                                  : undefined
+                              }
                               onChange={(e) => {
                                 const nextExchange = e.target.value as ScoutExchangeType;
                                 copySignalStore.updateScoutPatch(scout.id, {
@@ -1353,7 +1358,7 @@ export function CopySignalMappingBody({
                                 });
                                 onScoutChannelChanged?.(scout, nextExchange);
                               }}
-                              className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-cyan-200"
+                              className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-cyan-200 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <option value="OKX">欧易统一账户 (OKX · 支持跟单直读)</option>
                               <option value="BINANCE">币安合约账户 (Binance · fapi合约)</option>

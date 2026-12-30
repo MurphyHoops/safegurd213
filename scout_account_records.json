@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": 1798284068730,
+  "updatedAt": 1798593177999,
   "scouts": {
     "SCOUT_mxbt2trc_aqs": {
       "records": [],
@@ -11,8 +11,8 @@
         "lastOkxAvailUsdt": 3,
         "lastOkxTotalUsdt": 3,
         "lastOkxFundingUsdt": 0,
-        "lastAutoRestSyncAt": 1798284067970,
-        "lastSyncedAt": 1798284067970,
+        "lastAutoRestSyncAt": 1798593177191,
+        "lastSyncedAt": 1798593177191,
         "lastSyncSummary": "欧易成交/账单对账完成（新增/更新 0 条）"
       }
     },
@@ -622,11 +622,11 @@
         "lastFapiAvailUsdt": 10.09,
         "lastFapiTotalUsdt": 10.09,
         "copyWalletLimitationNote": "跟单钱包查询受限（-2015: Invalid API-key, IP, or permissions for action.），程序侧持续记录小号自身 fapi 开平仓与收益流水。",
-        "lastAutoRestSyncAt": 1798284010742,
-        "lastSyncedAt": 1798284010742,
+        "lastAutoRestSyncAt": 1798593148070,
+        "lastSyncedAt": 1798593148070,
         "lastSyncSummary": "fapi 成交/收益对账完成（新增/更新 0 条）",
         "lastCopyWalletRecordAt": 1798105655001,
-        "lastSyncError": "fapi 通道受限 (-2015: Invalid API-key, IP, or permissions for action, request ip: 34.34.226.94)"
+        "lastSyncError": "fapi 通道受限 (-2015: Invalid API-key, IP, or permissions for action, request ip: 34.34.226.74)"
       }
     }
   }

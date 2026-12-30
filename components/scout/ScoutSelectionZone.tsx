@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { EditableNumberInput } from '../common/EditableNumberInput';
 import {
   ArrowRight,
   ChevronDown,
@@ -685,15 +686,15 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                   </select>
                   {defaultsDraft.sizingMode === 'FIXED_NOTIONAL' ? (
                     <div className="flex items-center gap-1.5">
-                      <input
-                        type="number"
+                      <EditableNumberInput
                         min={5}
                         max={100000}
                         step={5}
+                        fallbackValue={20}
                         value={defaultsDraft.fixedMarginUsdt}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           updateDefaultsDraft({
-                            fixedMarginUsdt: Math.max(5, Number(e.target.value) || 20),
+                            fixedMarginUsdt: Math.max(5, v),
                           })
                         }
                         className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -702,15 +703,15 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     </div>
                   ) : (
                     <div className="flex items-center gap-1.5">
-                      <input
-                        type="number"
+                      <EditableNumberInput
                         min={0.05}
                         max={20}
                         step={0.1}
+                        fallbackValue={1}
                         value={defaultsDraft.sizeRatio}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           updateDefaultsDraft({
-                            sizeRatio: Math.max(0.05, Number(e.target.value) || 1),
+                            sizeRatio: Math.max(0.05, v),
                           })
                         }
                         className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -739,16 +740,17 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     <option value="FOLLOW_TRADER">跟随带单员杠杆</option>
                   </select>
                   <div className="flex items-center gap-1.5">
-                    <input
-                      type="number"
+                    <EditableNumberInput
                       min={1}
                       max={125}
                       step={1}
+                      integer
+                      fallbackValue={10}
                       disabled={defaultsDraft.leverageMode === 'FOLLOW_TRADER'}
                       value={defaultsDraft.leverage}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         updateDefaultsDraft({
-                          leverage: Math.min(125, Math.max(1, Number(e.target.value) || 10)),
+                          leverage: Math.min(125, Math.max(1, v)),
                         })
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-cyan-300 font-bold disabled:opacity-50"
@@ -766,15 +768,15 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     <ScoutTermTooltip text="单个带单员最多占用的总保证金（达上限只跟平仓、不开新仓）" />
                   </label>
                   <div className="flex items-center gap-1.5 pt-1">
-                    <input
-                      type="number"
+                    <EditableNumberInput
                       min={10}
                       max={500000}
                       step={50}
+                      fallbackValue={300}
                       value={defaultsDraft.maxTotalCapitalUsdt}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         updateDefaultsDraft({
-                          maxTotalCapitalUsdt: Math.max(10, Number(e.target.value) || 300),
+                          maxTotalCapitalUsdt: Math.max(10, v),
                         })
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -791,15 +793,16 @@ export const ScoutSelectionZone: React.FC<ScoutSelectionZoneProps> = ({
                     <ScoutTermTooltip text="限制单个带单员最多同时持有几个币，防止极端行情并发满仓" />
                   </label>
                   <div className="flex items-center gap-1.5 pt-1">
-                    <input
-                      type="number"
+                    <EditableNumberInput
                       min={1}
                       max={50}
                       step={1}
+                      integer
+                      fallbackValue={3}
                       value={defaultsDraft.maxConcurrentPositions}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         updateDefaultsDraft({
-                          maxConcurrentPositions: Math.min(50, Math.max(1, Number(e.target.value) || 3)),
+                          maxConcurrentPositions: Math.min(50, Math.max(1, v)),
                         })
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"

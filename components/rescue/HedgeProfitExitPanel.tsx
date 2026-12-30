@@ -26,6 +26,7 @@ import {
   isApiRateLimited,
   markApiRateLimited,
 } from '../../src/utils/apiFetch';
+import { EditableNumberInput } from '../common/EditableNumberInput';
 
 export type HedgeExitSubOption =
   | 'HEDGE_PROFIT_CLEAR'
@@ -345,6 +346,14 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
     settings.staircaseProfitBufferPct !== undefined && Number.isFinite(Number(settings.staircaseProfitBufferPct))
       ? Math.max(0, Number(settings.staircaseProfitBufferPct))
       : 5;
+  const twoLegProfitBufferPct =
+    settings.staircaseTwoLegProfitBufferPct !== undefined && Number.isFinite(Number(settings.staircaseTwoLegProfitBufferPct))
+      ? Math.max(0, Number(settings.staircaseTwoLegProfitBufferPct))
+      : 1;
+  const twoLegTier3RemainPct =
+    settings.staircaseTwoLegTier3RemainPct !== undefined && Number.isFinite(Number(settings.staircaseTwoLegTier3RemainPct))
+      ? Math.max(0, Number(settings.staircaseTwoLegTier3RemainPct))
+      : 0.5;
   const hedgeProfitTargetPct =
     settings.staircaseHedgeProfitTargetPct !== undefined && Number.isFinite(Number(settings.staircaseHedgeProfitTargetPct))
       ? Math.max(0, Number(settings.staircaseHedgeProfitTargetPct))
@@ -456,6 +465,8 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
   const resetSevenNodeDefaults = () => {
     onChange('staircaseHedgeProfitTargetPct', 6);
     onChange('staircaseProfitBufferPct', 5);
+    onChange('staircaseTwoLegProfitBufferPct', 1);
+    onChange('staircaseTwoLegTier3RemainPct', 0.5);
     onChange('staircaseHedgeDrawdownPct', 2);
     onChange('staircaseMaxRounds', 3);
     resetFourTierDefaults();
@@ -568,14 +579,87 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             </div>
             <div className="text-[9px] leading-relaxed text-slate-400">
               {disableLegB ? (
-                <div className="space-y-0.5 text-amber-200/90">
-                  <div>• 已开启纯两仓模式：仅执行 4 档砍仓/对冲（跳过原B节点 2/4/6）。</div>
-                  <div>• 2A（原A量&gt;对冲量）：原A盈利 &gt; |对冲亏损|×(1+{profitBufferPct}%) 时平对冲并补足原A（不记对冲止损总账）。</div>
-                  <div>• 2B/2C（原A量≤对冲量）：回到原A开仓价平对冲并补足原A，保留原A砍仓亏损并累加对冲止损总账。</div>
-                  <div>• 对冲盈利覆盖 (原A亏损+历史对冲止损)×(1+{profitBufferPct}%) 且回撤达 {hedgeDrawdownPct}% 时全平清零总账（正常盈利平仓自动清零）。</div>
+                <div className="space-y-1.5 text-amber-200/90">
+                  <div className="space-y-0.5">
+                    <div>• 统一按纯价格盈亏 %（无杠杆）判定 4 档闭环，跳过原 B 节点：</div>
+                    <div>• 第 1 档（A&gt;对冲）：权重净收益率 % ≥ {twoLegProfitBufferPct}% → 平对冲、补 A 至原始开仓量、恢复普通仓位。</div>
+                    <div>• 第 2 档（A=对冲，第2节点）：向 A 利好且 A 盈亏% ≥ 0% → 平对冲、确认后补 A 至原始开仓量、恢复普通仓位。</div>
+                    <div>• 第 3 档（A&lt;对冲）：向 A 利好且对冲浮盈回落至 ≤ {twoLegTier3RemainPct}%（含 ≤0% 或 [-0.2%,+0.2%] 防跳空兜底）→ 平对冲并补足原 A。</div>
+                    <div>• 第 4 档（A=0）：对冲盈利% ≥ {hedgeProfitTargetPct}% 且回调 ≥ {hedgeDrawdownPct}% → 清仓对冲、确认后新开等量 A（保留回原 A 价/≤0% 兜底，遵守最大 {maxRounds} 轮上限）。</div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-amber-500/25">
+                    <div>
+                      <label className="text-[9px] text-amber-200 block mb-0.5">
+                        第1档缓冲阈值 (%)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => stepNum('staircaseTwoLegProfitBufferPct', twoLegProfitBufferPct, -0.5, 0)}
+                          className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 border border-amber-500/40 rounded text-[10px] text-amber-200 font-bold"
+                          title="减少 0.5%"
+                        >
+                          -
+                        </button>
+                        <EditableNumberInput
+                          min={0}
+                          max={50}
+                          step={0.5}
+                          fallbackValue={1}
+                          className="w-full min-w-0 bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 text-[11px] text-amber-300 font-mono font-bold text-center"
+                          value={twoLegProfitBufferPct}
+                          onValueChange={(v) => {
+                            onChange('staircaseTwoLegProfitBufferPct', Math.max(0, v));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => stepNum('staircaseTwoLegProfitBufferPct', twoLegProfitBufferPct, 0.5, 0)}
+                          className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 border border-amber-500/40 rounded text-[10px] text-amber-200 font-bold"
+                          title="增加 0.5%"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-[9px] text-amber-200 block mb-0.5">
+                        第3档剩余盈利 (%)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => stepNum('staircaseTwoLegTier3RemainPct', twoLegTier3RemainPct, -0.1, 0, 1)}
+                          className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 border border-amber-500/40 rounded text-[10px] text-amber-200 font-bold"
+                          title="减少 0.1%"
+                        >
+                          -
+                        </button>
+                        <EditableNumberInput
+                          min={0}
+                          max={20}
+                          step={0.1}
+                          fallbackValue={0.5}
+                          className="w-full min-w-0 bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 text-[11px] text-amber-300 font-mono font-bold text-center"
+                          value={twoLegTier3RemainPct}
+                          onValueChange={(v) => {
+                            onChange('staircaseTwoLegTier3RemainPct', Math.max(0, v));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => stepNum('staircaseTwoLegTier3RemainPct', twoLegTier3RemainPct, 0.1, 0, 1)}
+                          className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 border border-amber-500/40 rounded text-[10px] text-amber-200 font-bold"
+                          title="增加 0.1%"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               ) : (
-                <span>默认关闭：保持现有三仓 7 节点模式（原仓位A + 对冲仓 + 原仓位B）完全不变。</span>
+                <span>默认关闭：保持现有三仓 7 节点模式（原仓位A + 对冲仓 + 原仓位B，缓冲 {profitBufferPct}%）完全不变。</span>
               )}
             </div>
           </div>
@@ -610,16 +694,15 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   >
                     -
                   </button>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0}
                     max={500}
                     step={0.5}
+                    fallbackValue={6}
                     className="w-full min-w-0 bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-xs text-cyan-300 font-mono font-bold text-center"
                     value={hedgeProfitTargetPct}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      onChange('staircaseHedgeProfitTargetPct', Number.isFinite(v) && v >= 0 ? v : 6);
+                    onValueChange={(v) => {
+                      onChange('staircaseHedgeProfitTargetPct', Math.max(0, v));
                     }}
                   />
                   <button
@@ -632,7 +715,9 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   </button>
                 </div>
                 <span className="text-[9px] text-slate-500 block mt-0.5 leading-tight">
-                  9.6%后顺势延续：对冲收益率 ≥ {hedgeProfitTargetPct}%
+                  {disableLegB
+                    ? `第4档(A=0)：对冲纯价格盈亏 ≥ ${hedgeProfitTargetPct}%`
+                    : `9.6%后顺势延续：对冲收益率 ≥ ${hedgeProfitTargetPct}%`}
                 </span>
               </div>
 
@@ -649,16 +734,15 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                   >
                     -
                   </button>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0}
                     max={100}
                     step={0.5}
+                    fallbackValue={2}
                     className="w-full min-w-0 bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-xs text-cyan-300 font-mono font-bold text-center"
                     value={hedgeDrawdownPct}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      onChange('staircaseHedgeDrawdownPct', Number.isFinite(v) && v >= 0 ? v : 2);
+                    onValueChange={(v) => {
+                      onChange('staircaseHedgeDrawdownPct', Math.max(0, v));
                     }}
                   />
                   <button
@@ -680,19 +764,16 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
               <label className="text-[10px] text-slate-400 block mb-1">
                 最大换仓轮次 (MAX_ROUNDS)
               </label>
-              <input
-                type="number"
+              <EditableNumberInput
                 min={1}
                 max={20}
                 step={1}
+                integer
+                fallbackValue={3}
                 className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs text-white font-bold text-center"
-                value={Number.isNaN(settings.staircaseMaxRounds) ? '' : maxRounds}
-                onChange={(e) => {
-                  const parsed = parseInt(e.target.value, 10);
-                  onChange(
-                    'staircaseMaxRounds',
-                    Number.isFinite(parsed) && parsed >= 1 ? parsed : 3
-                  );
+                value={Number.isNaN(settings.staircaseMaxRounds) ? null : maxRounds}
+                onValueChange={(v) => {
+                  onChange('staircaseMaxRounds', Math.max(1, v));
                 }}
               />
               <span className="text-[9px] text-slate-500 block mt-0.5">
@@ -773,14 +854,13 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
             <div className="flex items-center justify-between gap-2 text-[9px] text-slate-400">
               <span>1H 均幅统计周期（默认 12 根）</span>
               <div className="flex items-center gap-1">
-                <input
-                  type="number"
+                <EditableNumberInput
                   step={1}
                   min={1}
                   max={200}
+                  integer
                   value={fourTierCfg.lookbackBars1H}
-                  onChange={(e) => {
-                    const v = parseInt(e.target.value, 10);
+                  onValueChange={(v) => {
                     if (Number.isFinite(v) && v >= 1) {
                       updateLookbackBars(v);
                     }
@@ -796,13 +876,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                 <div className="flex items-center justify-between gap-2 text-[9px] text-slate-400">
                   <span>固定 B 触发倍数（默认 1.8 倍）</span>
                   <div className="flex items-center gap-1">
-                    <input
-                      type="number"
+                    <EditableNumberInput
                       step={0.1}
                       min={0.1}
                       value={globalLegBMultiplier}
-                      onChange={(e) => {
-                        const v = parseFloat(e.target.value);
+                      onValueChange={(v) => {
                         if (Number.isFinite(v) && v > 0) {
                           updateGlobalLegBMultiplier(v);
                         }
@@ -844,13 +922,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                             {isTier4 ? (
                               <div className="flex items-center gap-0.5 text-slate-400">
                                 <span>&gt;</span>
-                                <input
-                                  type="number"
+                                <EditableNumberInput
                                   step={0.1}
                                   min={0}
                                   value={Number((tier.minAvgAmplitude * 100).toFixed(2))}
-                                  onChange={(e) => {
-                                    const v = parseFloat(e.target.value);
+                                  onValueChange={(v) => {
                                     if (Number.isFinite(v) && v >= 0) {
                                       updateTierField(tier.id, {
                                         minAvgAmplitude: v / 100,
@@ -864,13 +940,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                               </div>
                             ) : (
                               <div className="flex items-center gap-0.5 text-slate-400">
-                                <input
-                                  type="number"
+                                <EditableNumberInput
                                   step={0.1}
                                   min={0}
                                   value={Number((tier.minAvgAmplitude * 100).toFixed(2))}
-                                  onChange={(e) => {
-                                    const v = parseFloat(e.target.value);
+                                  onValueChange={(v) => {
                                     if (Number.isFinite(v) && v >= 0) {
                                       updateTierField(tier.id, { minAvgAmplitude: v / 100 });
                                     }
@@ -878,22 +952,19 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                                   className="w-12 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-white text-center"
                                 />
                                 <span>%~</span>
-                                <input
-                                  type="number"
+                                <EditableNumberInput
                                   step={0.1}
                                   min={0}
+                                  allowEmpty
                                   value={
                                     tier.maxAvgAmplitude === null
-                                      ? ''
+                                      ? null
                                       : Number((tier.maxAvgAmplitude * 100).toFixed(2))
                                   }
-                                  onChange={(e) => {
-                                    const raw = e.target.value.trim();
-                                    if (raw === '') {
-                                      updateTierField(tier.id, { maxAvgAmplitude: null });
-                                      return;
-                                    }
-                                    const v = parseFloat(raw);
+                                  onEmptyCommit={() =>
+                                    updateTierField(tier.id, { maxAvgAmplitude: null })
+                                  }
+                                  onValueChange={(v) => {
                                     if (Number.isFinite(v) && v >= 0) {
                                       updateTierField(tier.id, { maxAvgAmplitude: v / 100 });
                                     }
@@ -907,13 +978,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
 
                           <div className="flex items-center gap-1">
                             <span className="text-slate-400">步长</span>
-                            <input
-                              type="number"
+                            <EditableNumberInput
                               step={0.1}
                               min={0.1}
                               value={Number((tier.cutAndHedgeStepLossRatio * 100).toFixed(2))}
-                              onChange={(e) => {
-                                const v = parseFloat(e.target.value);
+                              onValueChange={(v) => {
                                 if (Number.isFinite(v) && v > 0) {
                                   updateTierField(tier.id, { cutAndHedgeStepLossRatio: v / 100 });
                                 }
@@ -980,13 +1049,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                     <div className="grid grid-cols-4 gap-1">
                       <label className="space-y-0.5">
                         <span className="text-slate-500 block">固定步长%</span>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           step={0.1}
                           min={0.1}
                           value={Number(mf.fixedLossStepPct.toFixed(2))}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
+                          onValueChange={(v) => {
                             if (Number.isFinite(v) && v > 0) {
                               updateManualFixed({ fixedLossStepPct: v });
                             }
@@ -996,13 +1063,11 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                       </label>
                       <label className="space-y-0.5">
                         <span className="text-slate-500 block">B倍数</span>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           step={0.1}
                           min={0.1}
                           value={mf.fixedLegBTriggerMultiplier}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
+                          onValueChange={(v) => {
                             if (Number.isFinite(v) && v > 0) {
                               updateManualFixed({ fixedLegBTriggerMultiplier: v });
                             }
@@ -1012,14 +1077,12 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                       </label>
                       <label className="space-y-0.5">
                         <span className="text-slate-500 block">砍仓%</span>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           step={1}
                           min={1}
                           max={100}
                           value={Math.round(mf.fixedCutRatioOfInitial * 100)}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
+                          onValueChange={(v) => {
                             if (Number.isFinite(v) && v > 0 && v <= 100) {
                               updateManualFixed({ fixedCutRatioOfInitial: v / 100 });
                             }
@@ -1029,14 +1092,12 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                       </label>
                       <label className="space-y-0.5">
                         <span className="text-slate-500 block">对冲%</span>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           step={1}
                           min={1}
                           max={100}
                           value={Math.round(mf.fixedHedgeOpenRatioOfInitial * 100)}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
+                          onValueChange={(v) => {
                             if (Number.isFinite(v) && v > 0 && v <= 100) {
                               updateManualFixed({ fixedHedgeOpenRatioOfInitial: v / 100 });
                             }
@@ -1049,14 +1110,12 @@ export const StaircaseHedgeOptionCard: React.FC<StaircaseHedgeOptionCardProps> =
                       {([0, 1, 2, 3] as const).map((rIdx) => (
                         <label key={rIdx} className="space-y-0.5">
                           <span className="text-slate-500 block">固定原B第{rIdx + 1}轮%</span>
-                          <input
-                            type="number"
+                          <EditableNumberInput
                             step={1}
                             min={1}
                             max={100}
                             value={Math.round(bRatios[rIdx] * 100)}
-                            onChange={(e) => {
-                              const v = parseFloat(e.target.value);
+                            onValueChange={(v) => {
                               if (Number.isFinite(v) && v > 0 && v <= 100) {
                                 updateManualFixedLegBRatio(rIdx, v);
                               }
@@ -1180,14 +1239,14 @@ export const HedgeProfitExitPanel: React.FC<HedgeProfitExitPanelProps> = ({
 
               <div className="text-[11px]">
                 <span className="text-slate-400 block mb-1">MAX_ROUNDS (默认 3)</span>
-                <input
-                  type="number"
+                <EditableNumberInput
                   min={1}
                   max={20}
+                  step={1}
+                  integer
+                  fallbackValue={3}
                   value={maxRounds}
-                  onChange={(e) =>
-                    onChangeMaxRounds(Math.max(1, parseInt(e.target.value, 10) || 3))
-                  }
+                  onValueChange={(v) => onChangeMaxRounds(Math.max(1, v))}
                   className="w-full px-2 py-1 rounded bg-slate-800 border border-slate-700 text-white font-mono"
                 />
               </div>

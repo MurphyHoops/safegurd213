@@ -5,12 +5,12 @@
   "currentRound": 0,
   "completedRounds": 0,
   "stage": "WAIT_DIRECTION",
-  "slotTotalAmountU": 9.89,
+  "slotTotalAmountU": 12.97,
   "fourStepAmountsU": [
-    2.47,
-    2.47,
-    2.47,
-    2.48
+    3.24,
+    3.24,
+    3.24,
+    3.25
   ],
   "currentDirection": "PENDING",
   "activeStep": {
@@ -30,5 +30,5 @@
   "hedgePosition": null,
   "pendingIntents": [],
   "lastReconciledAt": 1798378306594,
-  "updatedAt": 1798378383111
+  "updatedAt": 1798601129491
 }

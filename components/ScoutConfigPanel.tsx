@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { EditableNumberInput } from './common/EditableNumberInput';
 import {
   X,
   Plus,
@@ -3802,26 +3803,26 @@ export function ScoutConfigWorkbenchBody({
                 <TipBadge text="每笔跟单仓位的合约名义价值（如 100U）或按带单员仓位比例缩放" />
               </label>
               {activeScout.sizingMode === 'PROPORTIONAL' ? (
-                <input
-                  type="number"
+                <EditableNumberInput
                   min={0.1}
                   max={10}
                   step={0.1}
+                  fallbackValue={1}
                   value={activeScout.sizeRatio || 1}
-                  onChange={(e) =>
-                    updateActiveScout({ sizeRatio: Math.max(0.1, Number(e.target.value) || 1) })
+                  onValueChange={(v) =>
+                    updateActiveScout({ sizeRatio: Math.max(0.1, v) })
                   }
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-white focus:outline-none focus:border-emerald-500"
                 />
               ) : (
-                <input
-                  type="number"
+                <EditableNumberInput
                   min={10}
                   step={10}
+                  fallbackValue={100}
                   value={activeScout.notionalUsdt}
-                  onChange={(e) =>
+                  onValueChange={(v) =>
                     updateActiveScout({
-                      notionalUsdt: Math.max(10, Number(e.target.value) || 100),
+                      notionalUsdt: Math.max(10, v),
                     })
                   }
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-white focus:outline-none focus:border-emerald-500"
@@ -3942,16 +3943,16 @@ export function ScoutConfigWorkbenchBody({
                   接管触发浮亏红线 (%)
                   <TipBadge text="填负数，例如 -8 表示价格反向亏损 8% 时触发主系统防爆仓对冲接管" />
                 </label>
-                <input
-                  type="number"
+                <EditableNumberInput
                   max={-1}
                   min={-50}
                   step={1}
+                  fallbackValue={-8}
                   disabled={!activeExtra.antiLiqTakeoverEnabled}
                   value={activeScout.rescueTriggerLossPct}
-                  onChange={(e) =>
+                  onValueChange={(v) =>
                     updateActiveScout({
-                      rescueTriggerLossPct: Math.min(-1, Number(e.target.value) || -8),
+                      rescueTriggerLossPct: Math.min(-1, v),
                     })
                   }
                   className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 font-mono text-white disabled:opacity-50 focus:outline-none focus:border-emerald-500"
@@ -4070,15 +4071,16 @@ export function ScoutConfigWorkbenchBody({
                     信号防抖（防秒开秒平刷单，秒）
                     <TipBadge text="默认 3 秒：确认持仓稳定几秒后再跟单，过滤带单员试单毛刺" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0}
                     max={60}
                     step={1}
+                    integer
+                    fallbackValue={0}
                     value={activeExtra.debounceSeconds}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        debounceSeconds: Math.max(0, Number(e.target.value) || 0),
+                        debounceSeconds: Math.max(0, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-emerald-500"
@@ -4090,15 +4092,15 @@ export function ScoutConfigWorkbenchBody({
                     最大滑点（防价格偏离太远追高，%）
                     <TipBadge text="默认 0.5%：若当前盘口价比带单员入场价偏离超过此幅度，自动放弃追单" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0.1}
                     max={10}
                     step={0.1}
+                    fallbackValue={0.5}
                     value={activeScout.maxSlippagePct}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveScout({
-                        maxSlippagePct: Math.max(0.1, Number(e.target.value) || 0.5),
+                        maxSlippagePct: Math.max(0.1, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-emerald-500"
@@ -4110,15 +4112,16 @@ export function ScoutConfigWorkbenchBody({
                     并发持仓上限（同时最多跟几个币）
                     <TipBadge text="该侦察兵同时最多持有几个币种槽位，防止极端行情满仓踩踏" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={1}
                     max={50}
                     step={1}
+                    integer
+                    fallbackValue={5}
                     value={activeExtra.maxConcurrentPositions}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        maxConcurrentPositions: Math.max(1, Number(e.target.value) || 5),
+                        maxConcurrentPositions: Math.max(1, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-emerald-500"
@@ -4194,14 +4197,14 @@ export function ScoutConfigWorkbenchBody({
                     虚拟本金 (U)
                     <TipBadge text="模拟试跑的初始参考资金规模，用于计算沙盒收益率" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={100}
                     step={100}
+                    fallbackValue={1000}
                     value={activeExtra.virtualCapitalUsdt}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        virtualCapitalUsdt: Math.max(100, Number(e.target.value) || 1000),
+                        virtualCapitalUsdt: Math.max(100, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-cyan-500"
@@ -4212,15 +4215,15 @@ export function ScoutConfigWorkbenchBody({
                     仿真滑点（模拟下单偏差，%）
                     <TipBadge text="模拟跟随信号下单时预留的价格成交偏差" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0}
                     max={5}
                     step={0.05}
+                    fallbackValue={0}
                     value={activeExtra.simSlippagePct}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        simSlippagePct: Math.max(0, Number(e.target.value) || 0),
+                        simSlippagePct: Math.max(0, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-cyan-500"
@@ -4231,15 +4234,15 @@ export function ScoutConfigWorkbenchBody({
                     仿真手续费（模拟交易费率，%）
                     <TipBadge text="模拟扣减交易所开平仓 Taker 手续费率" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={0}
                     max={1}
                     step={0.01}
+                    fallbackValue={0}
                     value={activeExtra.simFeePct}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        simFeePct: Math.max(0, Number(e.target.value) || 0),
+                        simFeePct: Math.max(0, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-cyan-500"
@@ -4260,15 +4263,15 @@ export function ScoutConfigWorkbenchBody({
                     断连超时熔断（掉线自动停开，秒）
                     <TipBadge text="信号源连续掉线超过设定秒数时，自动暂停本路新开仓并保留存量护盘" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={10}
                     max={300}
                     step={5}
+                    fallbackValue={30}
                     value={activeExtra.disconnectFuseSeconds}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        disconnectFuseSeconds: Math.max(10, Number(e.target.value) || 30),
+                        disconnectFuseSeconds: Math.max(10, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-rose-500"
@@ -4279,15 +4282,15 @@ export function ScoutConfigWorkbenchBody({
                     异常回撤熔断（达线自动停跟，%）
                     <TipBadge text="该路侦察兵累计净值回撤达到设定百分比时，自动熔断停止跟随并告警" />
                   </label>
-                  <input
-                    type="number"
+                  <EditableNumberInput
                     min={3}
                     max={80}
                     step={1}
+                    fallbackValue={15}
                     value={activeExtra.abnormalDrawdownFusePct}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       updateActiveExtra({
-                        abnormalDrawdownFusePct: Math.max(3, Number(e.target.value) || 15),
+                        abnormalDrawdownFusePct: Math.max(3, v),
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white focus:outline-none focus:border-rose-500"

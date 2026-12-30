@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { copySignalStore } from '../../src/copySignal/copySignalStore';
+import { EditableNumberInput } from '../common/EditableNumberInput';
 import {
   CopySignalPersistedState,
   ExitStrategyMode,
@@ -825,15 +826,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                           <option value="PERCENT">比例 %</option>
                           <option value="FIXED_USDT">固定 U</option>
                         </select>
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           min={0}
                           max={mainCtrlDraft.bufferMode === 'PERCENT' ? 95 : 1000000}
                           step={mainCtrlDraft.bufferMode === 'PERCENT' ? 5 : 50}
+                          fallbackValue={0}
                           value={mainCtrlDraft.bufferValue}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             updateMainCtrlDraft({
-                              bufferValue: Math.max(0, Number(e.target.value) || 0),
+                              bufferValue: Math.max(0, v),
                             })
                           }
                           className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -847,15 +848,16 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                         <ScoutTermTooltip text="主账号最大同时持仓币种总数" />
                       </label>
                       <div className="flex items-center gap-1">
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           min={1}
                           max={50}
                           step={1}
+                          integer
+                          fallbackValue={6}
                           value={mainCtrlDraft.maxTotalSymbols}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             updateMainCtrlDraft({
-                              maxTotalSymbols: Math.min(50, Math.max(1, Number(e.target.value) || 6)),
+                              maxTotalSymbols: Math.min(50, Math.max(1, v)),
                             })
                           }
                           className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -870,15 +872,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                         <ScoutTermTooltip text="所有侦察兵在同一币种上的累计最大开仓规模 (USDT)" />
                       </label>
                       <div className="flex items-center gap-1">
-                        <input
-                          type="number"
+                        <EditableNumberInput
                           min={10}
                           max={5000000}
                           step={100}
+                          fallbackValue={1000}
                           value={mainCtrlDraft.maxSingleSymbolCapitalUsdt}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             updateMainCtrlDraft({
-                              maxSingleSymbolCapitalUsdt: Math.max(10, Number(e.target.value) || 1000),
+                              maxSingleSymbolCapitalUsdt: Math.max(10, v),
                             })
                           }
                           className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -934,27 +936,28 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            type="number"
+                          <EditableNumberInput
                             min={1}
                             max={1000000}
                             step={5}
-                            disabled={
-                              (mainCtrlDraft.singleOrderSizingMode ?? 'FIXED_USDT') !== 'FIXED_USDT'
-                            }
+                            fallbackValue={20}
                             value={mainCtrlDraft.singleOrderFixedUsdt ?? 20}
                             onFocus={() =>
                               updateMainCtrlDraft({
                                 singleOrderSizingMode: 'FIXED_USDT' as MainSingleOrderSizingMode,
                               })
                             }
-                            onChange={(e) =>
+                            onValueChange={(v) =>
                               updateMainCtrlDraft({
                                 singleOrderSizingMode: 'FIXED_USDT' as MainSingleOrderSizingMode,
-                                singleOrderFixedUsdt: Math.max(1, Number(e.target.value) || 20),
+                                singleOrderFixedUsdt: Math.max(1, v),
                               })
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white disabled:opacity-50"
+                            className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white transition-opacity ${
+                              (mainCtrlDraft.singleOrderSizingMode ?? 'FIXED_USDT') !== 'FIXED_USDT'
+                                ? 'opacity-65 hover:opacity-100 focus:opacity-100'
+                                : 'opacity-100'
+                            }`}
                           />
                           <span className="text-slate-300 font-mono shrink-0 text-[11px]">
                             U保证金
@@ -991,28 +994,28 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            type="number"
+                          <EditableNumberInput
                             min={0.1}
                             max={100}
                             step={0.5}
-                            disabled={mainCtrlDraft.singleOrderSizingMode !== 'MARGIN_PERCENT'}
+                            fallbackValue={5}
                             value={mainCtrlDraft.singleOrderMarginPct ?? 5}
                             onFocus={() =>
                               updateMainCtrlDraft({
                                 singleOrderSizingMode: 'MARGIN_PERCENT' as MainSingleOrderSizingMode,
                               })
                             }
-                            onChange={(e) =>
+                            onValueChange={(v) =>
                               updateMainCtrlDraft({
                                 singleOrderSizingMode: 'MARGIN_PERCENT' as MainSingleOrderSizingMode,
-                                singleOrderMarginPct: Math.min(
-                                  100,
-                                  Math.max(0.1, Number(e.target.value) || 5)
-                                ),
+                                singleOrderMarginPct: Math.min(100, Math.max(0.1, v)),
                               })
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white disabled:opacity-50"
+                            className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-white transition-opacity ${
+                              mainCtrlDraft.singleOrderSizingMode !== 'MARGIN_PERCENT'
+                                ? 'opacity-65 hover:opacity-100 focus:opacity-100'
+                                : 'opacity-100'
+                            }`}
                           />
                           <span className="text-slate-300 font-mono shrink-0 text-[11px]">%</span>
                         </div>
@@ -1124,15 +1127,16 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
 
                     <div>
                       <label className="text-slate-400 mb-1 block text-[11px]">延迟超时熔断 (秒)</label>
-                      <input
-                        type="number"
+                      <EditableNumberInput
                         min={1}
                         max={120}
                         step={1}
+                        integer
+                        fallbackValue={5}
                         value={mainCtrlDraft.signalTimeoutSeconds}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           updateMainCtrlDraft({
-                            signalTimeoutSeconds: Math.min(120, Math.max(1, Number(e.target.value) || 5)),
+                            signalTimeoutSeconds: Math.min(120, Math.max(1, v)),
                           })
                         }
                         className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -1141,15 +1145,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
 
                     <div>
                       <label className="text-slate-400 mb-1 block text-[11px]">防滑点追高 (%)</label>
-                      <input
-                        type="number"
+                      <EditableNumberInput
                         min={0.05}
                         max={20}
                         step={0.1}
+                        fallbackValue={0.5}
                         value={mainCtrlDraft.maxSlippagePct}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           updateMainCtrlDraft({
-                            maxSlippagePct: Math.min(20, Math.max(0.05, Number(e.target.value) || 0.5)),
+                            maxSlippagePct: Math.min(20, Math.max(0.05, v)),
                           })
                         }
                         className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -1704,16 +1708,16 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
                 <span>接管触发浮亏红线 (% · 原始价差)</span>
                 <ScoutTermTooltip text="填负数如 -8，按标的真实价格反向变动百分比计算，不乘杠杆倍数" />
               </label>
-              <input
-                type="number"
+              <EditableNumberInput
                 max={-1}
                 min={-50}
                 step={1}
+                fallbackValue={-8}
                 disabled={antiLiqUnlocked && !activeExtra.antiLiqTakeoverEnabled}
                 value={activeScout.rescueTriggerLossPct}
-                onChange={(e) =>
+                onValueChange={(v) =>
                   updateActiveScout({
-                    rescueTriggerLossPct: Math.min(-1, Number(e.target.value) || -8),
+                    rescueTriggerLossPct: Math.min(-1, v),
                   })
                 }
                 className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 font-mono text-white disabled:opacity-50"
@@ -1760,15 +1764,16 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
               <span>信号防抖延迟 (秒)</span>
               <ScoutTermTooltip text="观察信号稳定数秒后再跟单，拦截带单员秒开秒平试单毛刺" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={0}
               max={60}
               step={1}
+              integer
+              fallbackValue={0}
               value={activeExtra.debounceSeconds}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 updateActiveExtra({
-                  debounceSeconds: Math.max(0, Number(e.target.value) || 0),
+                  debounceSeconds: Math.max(0, v),
                 })
               }
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white"
@@ -1823,15 +1828,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
               <span>断连超时熔断 (秒)</span>
               <ScoutTermTooltip text="信号源连续掉线超过该秒数时暂停新开仓，存量仓位仍受护盘保护" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={10}
               max={300}
               step={5}
+              fallbackValue={30}
               value={activeExtra.disconnectFuseSeconds}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 updateActiveExtra({
-                  disconnectFuseSeconds: Math.max(10, Number(e.target.value) || 30),
+                  disconnectFuseSeconds: Math.max(10, v),
                 })
               }
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white"
@@ -1843,15 +1848,15 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
               <span>异常回撤熔断 (%)</span>
               <ScoutTermTooltip text="单路累计净值回撤达到该阈值时自动停跟并告警" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={3}
               max={80}
               step={1}
+              fallbackValue={15}
               value={activeExtra.abnormalDrawdownFusePct}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 updateActiveExtra({
-                  abnormalDrawdownFusePct: Math.max(3, Number(e.target.value) || 15),
+                  abnormalDrawdownFusePct: Math.max(3, v),
                 })
               }
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white"
@@ -1866,14 +1871,14 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
               <span>模拟初始本金 (U)</span>
               <ScoutTermTooltip text="用于沙盒核算该路侦察兵收益率、回撤与毕业资格的虚拟本金（币安默认 10,000U / 欧易默认 5,000U，亦可直接在 ② 区卡片快捷修改）" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={100}
               step={100}
+              fallbackValue={5000}
               value={activeExtra.virtualCapitalUsdt}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 updateActiveExtra({
-                  virtualCapitalUsdt: Math.max(100, Number(e.target.value) || 5000),
+                  virtualCapitalUsdt: Math.max(100, v),
                   virtualCapitalCustomized: true,
                 })
               }
@@ -1882,28 +1887,28 @@ export const ScoutExecutionZone: React.FC<ScoutExecutionZoneProps> = ({
           </div>
           <div>
             <label className="text-slate-400 mb-1 block">沙盒仿真滑点 (%)</label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={0}
               max={5}
               step={0.05}
+              fallbackValue={0}
               value={activeExtra.simSlippagePct}
-              onChange={(e) =>
-                updateActiveExtra({ simSlippagePct: Math.max(0, Number(e.target.value) || 0) })
+              onValueChange={(v) =>
+                updateActiveExtra({ simSlippagePct: Math.max(0, v) })
               }
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white"
             />
           </div>
           <div>
             <label className="text-slate-400 mb-1 block">沙盒仿真 Taker 手续费 (%)</label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={0}
               max={1}
               step={0.01}
+              fallbackValue={0}
               value={activeExtra.simFeePct}
-              onChange={(e) =>
-                updateActiveExtra({ simFeePct: Math.max(0, Number(e.target.value) || 0) })
+              onValueChange={(v) =>
+                updateActiveExtra({ simFeePct: Math.max(0, v) })
               }
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-white"
             />

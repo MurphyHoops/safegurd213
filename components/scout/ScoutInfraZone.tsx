@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { EditableNumberInput } from '../common/EditableNumberInput';
 import {
   Activity,
   ArrowRight,
@@ -2114,14 +2115,14 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               总保证金占用上限 (%)
               <ScoutTermTooltip text="所有侦察兵实盘仓位占主账户总保证金的最大比例上限，超限自动停开新单" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={5}
               max={100}
+              fallbackValue={30}
               value={storeState.globalConfig.maxTotalMarginPct}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 copySignalStore.updateGlobalConfig({
-                  maxTotalMarginPct: Math.max(5, Math.min(100, Number(e.target.value) || 30)),
+                  maxTotalMarginPct: Math.max(5, Math.min(100, v)),
                 })
               }
               className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -2132,14 +2133,16 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               防爆仓同时接管上限 (币种数)
               <ScoutTermTooltip text="同一时间最多允许几个币种处于防爆仓对冲救盘状态，防止极端行情占满保证金" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={1}
               max={20}
+              step={1}
+              integer
+              fallbackValue={3}
               value={storeState.globalConfig.maxConcurrentRescues}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 copySignalStore.updateGlobalConfig({
-                  maxConcurrentRescues: Math.max(1, Number(e.target.value) || 3),
+                  maxConcurrentRescues: Math.max(1, v),
                 })
               }
               className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"
@@ -2150,13 +2153,13 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
               最小 24H 成交额门槛 (万 USDT)
               <ScoutTermTooltip text="过滤流动性过低的小山寨币信号，避免滑点过大" />
             </label>
-            <input
-              type="number"
+            <EditableNumberInput
               min={0}
+              fallbackValue={0}
               value={storeState.globalConfig.min24hVolumeUsdt / 10000}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 copySignalStore.updateGlobalConfig({
-                  min24hVolumeUsdt: Math.max(0, Number(e.target.value) || 0) * 10000,
+                  min24hVolumeUsdt: Math.max(0, v) * 10000,
                 })
               }
               className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 font-mono text-white"

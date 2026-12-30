@@ -514,7 +514,7 @@ export class StandaloneDaemonEngine {
       pos.markPrice = price;
       const priceDiff = pos.side === PositionSide.LONG ? (price - pos.entryPrice) : (pos.entryPrice - price);
       pos.unrealizedPnL = priceDiff * pos.amount;
-      pos.unrealizedPnLPercentage = (priceDiff / pos.entryPrice) * 100 * (pos.leverage || 20);
+      pos.unrealizedPnLPercentage = (priceDiff / pos.entryPrice) * 100;
 
       const isClosedByPL = checkIndividualPositionRules(
         pos, this.settings,

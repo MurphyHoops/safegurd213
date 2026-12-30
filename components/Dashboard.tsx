@@ -26,7 +26,7 @@ interface Props {
     onVerifyPosition: (position: Position | string) => void;
     onManualHedge?: (position: Position) => void;
     onManualAmputate?: (position: Position) => void;
-    onManualRefill?: (position: Position) => void;
+    onManualRefill?: (position: Position, refillOptionsOrUsdt?: { customQty?: number; tier?: 1 | 2 | 3 } | number) => void;
     onManualClosePair?: (position: Position) => void;
     onAddPosition?: (symbol: string, side: PositionSide, amountUsdt: number, customPrice: number) => void;
     onUpdateSettings?: (section: keyof AppSettings, key: string, value: any) => void;

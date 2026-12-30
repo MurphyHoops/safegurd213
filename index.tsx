@@ -206,23 +206,25 @@ if (typeof window !== 'undefined' && !(window as any).__SAVIOR_GLOBAL_SHIELD_ATT
 console.log('🚀 [Boot] Panic Shield Active.');
 persistRawSystemLog('INFO', 'BOOT', '🛡️ 应急恢复系统启动 (Panic Shield Active)');
 
-// --- Log initial browser diagnostic info ---
-try {
-    const lStorageSize = Object.keys(localStorage).reduce((sum, key) => sum + (localStorage.getItem(key) || '').length, 0);
-    const diagnostics = {
-        userAgent: navigator.userAgent,
-        screen: `${window.screen.width}x${window.screen.height}`,
-        viewport: `${window.innerWidth}x${window.innerHeight}`,
-        devicePixelRatio: window.devicePixelRatio,
-        localStorageUsedBytes: lStorageSize,
-        cookieEnabled: navigator.cookieEnabled,
-        online: navigator.onLine,
-        webSocketSupport: 'WebSocket' in window
-    };
-    persistRawSystemLog('INFO', 'BOOT', `【设备自检】环境自检录入。已用缓存: ${(lStorageSize/1024).toFixed(1)} KB`, diagnostics);
-} catch (e) {
-    console.warn('Failed to log browser diagnostics:', e);
-}
+// --- Log initial browser diagnostic info (deferred after mount to avoid blocking first paint) ---
+setTimeout(() => {
+    try {
+        const lStorageSize = Object.keys(localStorage).reduce((sum, key) => sum + (localStorage.getItem(key) || '').length, 0);
+        const diagnostics = {
+            userAgent: navigator.userAgent,
+            screen: `${window.screen.width}x${window.screen.height}`,
+            viewport: `${window.innerWidth}x${window.innerHeight}`,
+            devicePixelRatio: window.devicePixelRatio,
+            localStorageUsedBytes: lStorageSize,
+            cookieEnabled: navigator.cookieEnabled,
+            online: navigator.onLine,
+            webSocketSupport: 'WebSocket' in window
+        };
+        persistRawSystemLog('INFO', 'BOOT', `【设备自检】环境自检录入。已用缓存: ${(lStorageSize/1024).toFixed(1)} KB`, diagnostics);
+    } catch (e) {
+        console.warn('Failed to log browser diagnostics:', e);
+    }
+}, 2000);
 
 import React from 'react';
 import ReactDOM from 'react-dom/client';
