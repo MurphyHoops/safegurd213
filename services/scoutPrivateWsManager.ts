@@ -288,6 +288,8 @@ function createIpv4PinnedLookup(): net.LookupFunction {
  * 在代理 CONNECT 阶段提前将双栈域名解析为 IPv4 字面量，避免代理服务器（如 127.0.0.1:20550）自行走 IPv6 AAAA 出口；
  * 同时保留原始 host 的 TLS servername 与 HTTP Host 头，确保证书校验与虚拟主机路由正常。
  */
+const PROXY_DNS_PROBE_TIMEOUT_MS = 800;
+
 class Ipv4PinnedHttpsProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri> {
   override async connect(
     req: http.ClientRequest,
@@ -297,7 +299,7 @@ class Ipv4PinnedHttpsProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri>
     if (rawHost && net.isIP(rawHost) === 0) {
       let ipv4: string | null = null;
       try {
-        ipv4 = await withDnsTimeout(resolveHostToIpv4(rawHost), IPV4_DNS_TIMEOUT_MS);
+        ipv4 = await withDnsTimeout(resolveHostToIpv4(rawHost), PROXY_DNS_PROBE_TIMEOUT_MS);
       } catch {
         ipv4 = null;
       }

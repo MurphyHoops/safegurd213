@@ -360,7 +360,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
       }
       setExecTestState((prev) => ({ ...prev, BINANCE: { testing: true } }));
       const start = Date.now();
-      const timeoutMs = 14000;
+      const timeoutMs = 16000;
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       let timedOut = false;
       const timeoutTimer = controller
@@ -423,7 +423,7 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     }
     setExecTestState((prev) => ({ ...prev, OKX: { testing: true } }));
     const start = Date.now();
-    const timeoutMs = 14000;
+    const timeoutMs = 16000;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let timedOut = false;
     const timeoutTimer = controller

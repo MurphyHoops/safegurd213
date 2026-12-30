@@ -1040,12 +1040,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
                 ...(withReconcile ? { forceReconcile: true } : {}),
               }),
               timeoutMs: withReconcile ? SYNC_RECONCILE_TIMEOUT_MS : SYNC_TIMEOUT_MS,
-              retries:
-                typeof retriesOverride === 'number'
-                  ? retriesOverride
-                  : withReconcile
-                    ? 0
-                    : 1,
+              retries: typeof retriesOverride === 'number' ? retriesOverride : 0,
             });
 
           let resp: Response;
@@ -1141,10 +1136,19 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       return;
     }
     lastOpenFetchedScoutIdRef.current = selectedScoutIdRef.current || '';
-    void fetchLicenseStatus();
-    void fetchReferralConfig();
+    // 错峰发起打开首帧请求，避免与常驻 SSE 叠加瞬间占满同源 HTTP/1.1 6 并发连接池
     void syncTasksToBackend();
-    void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+    const reportTimer = window.setTimeout(() => {
+      void fetchMonitorAndSimReport(selectedScoutIdRef.current);
+    }, 180);
+    const metaTimer = window.setTimeout(() => {
+      void fetchLicenseStatus();
+      void fetchReferralConfig();
+    }, 420);
+    return () => {
+      window.clearTimeout(reportTimer);
+      window.clearTimeout(metaTimer);
+    };
   }, [
     isVisible,
     fetchLicenseStatus,

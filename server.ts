@@ -6350,16 +6350,34 @@ async function startServer() {
                 "https://fapi.binance.com/fapi/v1/time",
                 "https://api.binance.com/api/v3/time"
             ];
+            const syncStartedAt = Date.now();
+            const transportAgent = getOkxTransportAgent();
             for (const endpoint of timeEndpoints) {
+                const remainBudgetMs = 1500 - (Date.now() - syncStartedAt);
+                if (remainBudgetMs <= 200) break;
+                const reqTimeoutMs = Math.min(1500, remainBudgetMs);
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), reqTimeoutMs);
                 try {
                     const reqStart = Date.now();
-                    const controller = new AbortController();
-                    const timeout = setTimeout(() => controller.abort(), 3000);
-                    const res = await fetch(endpoint, { signal: controller.signal });
-                    clearTimeout(timeout);
-                    binanceRateLimiter.handleResponse(res.status, res.headers);
-                    if (res.ok) {
-                        const data = await res.json();
+                    const axRes = await axios.request({
+                        url: endpoint,
+                        method: "GET",
+                        timeout: reqTimeoutMs,
+                        signal: controller.signal,
+                        httpsAgent: transportAgent,
+                        proxy: false,
+                        maxRedirects: 0,
+                        validateStatus: () => true,
+                    });
+                    const respHeaders = new Headers();
+                    Object.entries(axRes.headers || {}).forEach(([hk, hv]) => {
+                        if (typeof hv === "string") respHeaders.set(hk, hv);
+                        else if (Array.isArray(hv)) respHeaders.set(hk, hv.join(", "));
+                    });
+                    binanceRateLimiter.handleResponse(axRes.status, respHeaders);
+                    if (axRes.status >= 200 && axRes.status < 300) {
+                        const data = typeof axRes.data === "string" ? JSON.parse(axRes.data) : axRes.data;
                         const reqEnd = Date.now();
                         const rtt = reqEnd - reqStart;
                         if (data && typeof data.serverTime === 'number') {
@@ -6368,10 +6386,13 @@ async function startServer() {
                             console.log(`[Binance TimeSync] Server time synced offset: ${binanceTimeOffsetMs}ms (RTT: ${rtt}ms)`);
                             return binanceTimeOffsetMs;
                         }
-                    } else if (res.status === 418 || res.status === 429) {
+                    } else if (axRes.status === 418 || axRes.status === 429) {
                         break;
                     }
-                } catch (e) {}
+                } catch (e) {
+                } finally {
+                    clearTimeout(timeout);
+                }
             }
             return binanceTimeOffsetMs;
         };
@@ -6517,7 +6538,7 @@ async function startServer() {
             const timeOffset = await Promise.race([
                 syncBinanceServerTime(),
                 new Promise<number>((resolve) => {
-                    syncCapTimer = setTimeout(() => resolve(binanceTimeOffsetMs), 2500);
+                    syncCapTimer = setTimeout(() => resolve(binanceTimeOffsetMs), 1500);
                 }),
             ]).finally(() => {
                 if (syncCapTimer) clearTimeout(syncCapTimer);
@@ -6585,7 +6606,7 @@ async function startServer() {
                 try {
                     let response: Response;
                     try {
-                        response = await executeAccountRequest(url, transportAgent, 6500);
+                        response = await executeAccountRequest(url, transportAgent, 5000);
                     } catch (primaryErr: any) {
                         if (!configuredProxy) {
                             throw primaryErr;
@@ -6599,7 +6620,7 @@ async function startServer() {
                             `⚠️ [Binance Validate] 代理校验失败 (${proxyErrMsg})，只读账户校验自动回退直连重试...`
                         );
                         try {
-                            response = await executeAccountRequest(url, getOkxDirectIpv4HttpsAgent(), 6000);
+                            response = await executeAccountRequest(url, getOkxDirectIpv4HttpsAgent(), 4500);
                         } catch (directErr: any) {
                             const directErrMsg =
                                 directErr?.name === "AbortError" || directErr?.code === "ECONNABORTED"

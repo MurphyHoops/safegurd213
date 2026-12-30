@@ -360,7 +360,7 @@ export async function resilientFetch(
         lastError = err;
       }
 
-      if (attempt + 1 < maxAttempts && isTransientNetworkError(lastError)) {
+      if (!timedOut && attempt + 1 < maxAttempts && isTransientNetworkError(lastError)) {
         await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt)));
         continue;
       }
