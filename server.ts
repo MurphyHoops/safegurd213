@@ -6613,7 +6613,10 @@ async function startServer() {
                         }
                         usedDirectFallback = true;
                         const proxyErrMsg =
-                            primaryErr?.name === "AbortError" || primaryErr?.code === "ECONNABORTED"
+                            primaryErr?.name === "AbortError" ||
+                            primaryErr?.name === "CanceledError" ||
+                            primaryErr?.code === "ECONNABORTED" ||
+                            primaryErr?.code === "ERR_CANCELED"
                                 ? "代理连接超时"
                                 : String(primaryErr?.message || primaryErr);
                         console.warn(
@@ -6623,7 +6626,10 @@ async function startServer() {
                             response = await executeAccountRequest(url, getOkxDirectIpv4HttpsAgent(), 4500);
                         } catch (directErr: any) {
                             const directErrMsg =
-                                directErr?.name === "AbortError" || directErr?.code === "ECONNABORTED"
+                                directErr?.name === "AbortError" ||
+                                directErr?.name === "CanceledError" ||
+                                directErr?.code === "ECONNABORTED" ||
+                                directErr?.code === "ERR_CANCELED"
                                     ? "直连超时"
                                     : String(directErr?.message || directErr);
                             throw new Error(`代理异常（${proxyErrMsg}），已自动回退直连但仍失败：${directErrMsg}`);
@@ -6699,7 +6705,18 @@ async function startServer() {
                         break;
                     }
                 } catch (err: any) {
-                    lastError = `连接币安网络错误: ${err.message || err}`;
+                    const isTimeoutErr =
+                        err?.name === "AbortError" ||
+                        err?.name === "CanceledError" ||
+                        err?.code === "ECONNABORTED" ||
+                        err?.code === "ERR_CANCELED";
+                    if (isTimeoutErr) {
+                        lastError = configuredProxy
+                            ? "连接币安超时（已尝试代理及直连回退），请检查代理节点是否畅通。"
+                            : "直连币安超时 (5s)，当前未检测到可用系统代理，请确认代理客户端已开启 HTTP/混合代理端口并启用系统代理。";
+                    } else {
+                        lastError = `连接币安网络错误: ${err.message || err}`;
+                    }
                 }
             }
 

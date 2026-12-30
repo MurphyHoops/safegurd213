@@ -2,12 +2,12 @@
 process.env.NODE_ENV = 'production';
 process.env.PORT = '3000';
 
-const { app, BrowserWindow, shell, powerSaveBlocker, Tray, Menu, nativeImage, powerMonitor } = require('electron');
+const { app, BrowserWindow, shell, powerSaveBlocker, Tray, Menu, nativeImage, powerMonitor, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 
 // 🛡️ [安全硬件加速与纯净渲染配置]
 // 彻底禁用 GPU 硬件加速与 GPU 合成，规避 Windows 锁屏/夜间息屏导致显卡驱动重置引起的闪退 (-1073741819)
@@ -1091,8 +1091,274 @@ function startBackendServer() {
   }
 }
 
-app.whenReady().then(() => {
+// 🛡️ [PC 端系统代理自动识别与注入]: 在内嵌/子进程后端启动前自动读取 Electron resolveProxy / Windows 注册表代理
+const PROXY_DETECT_TIMEOUT_MS = 1500;
+const PROXY_RECHECK_INTERVAL_MS = 30000;
+const EXPLICIT_PROXY_ENV_KEYS = [
+  'SCOUT_PROXY_URLS',
+  'BINANCE_BAPI_PROXY_URLS',
+  'PROXY_URLS',
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+];
+
+let _hasExternalProxyEnv = EXPLICIT_PROXY_ENV_KEYS.some((k) => Boolean(String(process.env[k] || '').trim()));
+let _electronInjectedProxyUrl = '';
+let _systemProxyInFlight = null;
+let _systemProxyRetryTimer = null;
+let _warnedSocksOnlyProxy = false;
+
+function normalizeHttpProxyCandidate(raw, defaultProtocol = 'http:') {
+  let clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean)) {
+    clean = `${defaultProtocol}//${clean}`;
+  }
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    return parsed.origin;
+  } catch (_) {
+    return '';
+  }
+}
+
+function getSafeProxyDisplayHost(proxyUrl) {
+  try {
+    return new URL(proxyUrl).host || 'proxy';
+  } catch (_) {
+    return 'proxy';
+  }
+}
+
+function ensureNoProxyLoopback() {
+  const required = ['localhost', '127.0.0.1', '::1'];
+  const existing = String(process.env.NO_PROXY || process.env.no_proxy || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seen = new Set(existing.map((s) => s.toLowerCase()));
+  for (const host of required) {
+    if (!seen.has(host)) {
+      existing.push(host);
+      seen.add(host);
+    }
+  }
+  const merged = existing.join(',');
+  process.env.NO_PROXY = merged;
+  process.env.no_proxy = merged;
+}
+
+function parsePacProxyDirective(pacStr) {
+  const text = String(pacStr || '').trim();
+  if (!text) return { proxyUrl: '', sawSocksOnly: false };
+  const parts = text.split(';').map((p) => p.trim()).filter(Boolean);
+  let sawSocks = false;
+  let httpFallback = '';
+  for (const part of parts) {
+    const match = part.match(/^([A-Za-z0-9]+)\s+(.+)$/);
+    if (!match) continue;
+    const kind = match[1].toUpperCase();
+    const target = match[2].trim();
+    if (kind === 'HTTPS') {
+      const normalized = normalizeHttpProxyCandidate(target, 'https:');
+      if (normalized) return { proxyUrl: normalized, sawSocksOnly: false };
+    } else if (kind === 'PROXY' || kind === 'HTTP') {
+      const normalized = normalizeHttpProxyCandidate(target, 'http:');
+      if (normalized && !httpFallback) httpFallback = normalized;
+    } else if (kind === 'SOCKS' || kind === 'SOCKS4' || kind === 'SOCKS5') {
+      sawSocks = true;
+    }
+  }
+  if (httpFallback) return { proxyUrl: httpFallback, sawSocksOnly: false };
+  return { proxyUrl: '', sawSocksOnly: sawSocks };
+}
+
+function parseWindowsProxyServerValue(proxyServerRaw) {
+  const raw = String(proxyServerRaw || '').trim();
+  if (!raw) return { proxyUrl: '', sawSocksOnly: false };
+  if (raw.includes('=')) {
+    const entries = {};
+    for (const seg of raw.split(';')) {
+      const eqIdx = seg.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const proto = seg.slice(0, eqIdx).trim().toLowerCase();
+      const addr = seg.slice(eqIdx + 1).trim();
+      if (proto && addr) entries[proto] = addr;
+    }
+    const httpsCandidate = entries.https
+      ? normalizeHttpProxyCandidate(entries.https, entries.https.startsWith('https://') ? 'https:' : 'http:')
+      : '';
+    if (httpsCandidate) return { proxyUrl: httpsCandidate, sawSocksOnly: false };
+    const httpCandidate = entries.http
+      ? normalizeHttpProxyCandidate(entries.http, 'http:')
+      : '';
+    if (httpCandidate) return { proxyUrl: httpCandidate, sawSocksOnly: false };
+    return { proxyUrl: '', sawSocksOnly: Boolean(entries.socks || entries.socks5 || entries.socks4) };
+  }
+  const single = normalizeHttpProxyCandidate(raw, 'http:');
+  if (single) return { proxyUrl: single, sawSocksOnly: false };
+  return { proxyUrl: '', sawSocksOnly: /^socks/i.test(raw) };
+}
+
+function resolveElectronSessionProxy(timeoutMs) {
+  if (!session || !session.defaultSession || typeof session.defaultSession.resolveProxy !== 'function') {
+    return Promise.resolve({ proxyUrl: '', sawSocksOnly: false });
+  }
+  let timer = null;
+  const racePromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ proxyUrl: '', sawSocksOnly: false }), Math.max(200, timeoutMs));
+  });
+  const resolvePromise = session.defaultSession
+    .resolveProxy('https://fapi.binance.com')
+    .then((pac) => parsePacProxyDirective(pac))
+    .catch(() => ({ proxyUrl: '', sawSocksOnly: false }));
+  return Promise.race([resolvePromise, racePromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function readWindowsRegistryProxy(timeoutMs) {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ proxyUrl: '', sawSocksOnly: false });
+  }
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'reg',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        { timeout: Math.max(200, timeoutMs), windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve({ proxyUrl: '', sawSocksOnly: false });
+            return;
+          }
+          const enableMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+          const enabled = enableMatch ? parseInt(enableMatch[1], 16) === 1 : false;
+          if (!enabled) {
+            resolve({ proxyUrl: '', sawSocksOnly: false });
+            return;
+          }
+          const serverMatch = stdout.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
+          resolve(parseWindowsProxyServerValue(serverMatch ? serverMatch[1] : ''));
+        }
+      );
+    } catch (_) {
+      resolve({ proxyUrl: '', sawSocksOnly: false });
+    }
+  });
+}
+
+function stopSystemProxyRecheckTimer() {
+  if (_systemProxyRetryTimer) {
+    clearInterval(_systemProxyRetryTimer);
+    _systemProxyRetryTimer = null;
+  }
+}
+
+function ensureSystemProxyRecheckTimer() {
+  if (_hasExternalProxyEnv || _electronInjectedProxyUrl || _systemProxyRetryTimer) return;
+  _systemProxyRetryTimer = setInterval(() => {
+    if (isExplicitQuitting || _hasExternalProxyEnv || _electronInjectedProxyUrl) {
+      stopSystemProxyRecheckTimer();
+      return;
+    }
+    resolveAndApplySystemProxy({ source: 'recheck' }).catch(() => {});
+  }, PROXY_RECHECK_INTERVAL_MS);
+  if (_systemProxyRetryTimer && typeof _systemProxyRetryTimer.unref === 'function') {
+    _systemProxyRetryTimer.unref();
+  }
+}
+
+async function resolveAndApplySystemProxy(options = {}) {
+  const source = options.source || 'startup';
+  if (_hasExternalProxyEnv) {
+    ensureNoProxyLoopback();
+    stopSystemProxyRecheckTimer();
+    return { applied: false, reason: 'explicit-env' };
+  }
+  if (_electronInjectedProxyUrl) {
+    stopSystemProxyRecheckTimer();
+    return { applied: true, proxyHost: getSafeProxyDisplayHost(_electronInjectedProxyUrl), source: 'cached' };
+  }
+  if (_systemProxyInFlight) return _systemProxyInFlight;
+
+  const task = (async () => {
+    const startedAt = Date.now();
+    let totalTimer = null;
+    const detectWork = (async () => {
+      const electronRes = await resolveElectronSessionProxy(PROXY_DETECT_TIMEOUT_MS);
+      if (electronRes.proxyUrl) {
+        return { ...electronRes, via: 'electron-resolveProxy' };
+      }
+      const remainMs = PROXY_DETECT_TIMEOUT_MS - (Date.now() - startedAt);
+      if (remainMs >= 200) {
+        const regRes = await readWindowsRegistryProxy(remainMs);
+        if (regRes.proxyUrl) {
+          return { ...regRes, via: 'windows-registry' };
+        }
+        return {
+          proxyUrl: '',
+          sawSocksOnly: Boolean(electronRes.sawSocksOnly || regRes.sawSocksOnly),
+          via: 'none',
+        };
+      }
+      return { proxyUrl: '', sawSocksOnly: electronRes.sawSocksOnly, via: 'timeout' };
+    })();
+
+    const capPromise = new Promise((resolve) => {
+      totalTimer = setTimeout(
+        () => resolve({ proxyUrl: '', sawSocksOnly: false, via: 'timeout' }),
+        PROXY_DETECT_TIMEOUT_MS
+      );
+    });
+
+    const result = await Promise.race([detectWork, capPromise]).finally(() => {
+      if (totalTimer) clearTimeout(totalTimer);
+    });
+
+    if (result && result.proxyUrl) {
+      _electronInjectedProxyUrl = result.proxyUrl;
+      process.env.HTTPS_PROXY = result.proxyUrl;
+      process.env.HTTP_PROXY = result.proxyUrl;
+      ensureNoProxyLoopback();
+      stopSystemProxyRecheckTimer();
+      console.log(
+        `🌐 [Electron Proxy] 已自动识别并注入系统代理 (${result.via}, ${source}): ${getSafeProxyDisplayHost(result.proxyUrl)}`
+      );
+      return { applied: true, proxyHost: getSafeProxyDisplayHost(result.proxyUrl), via: result.via };
+    }
+
+    if (result && result.sawSocksOnly && !_warnedSocksOnlyProxy) {
+      _warnedSocksOnlyProxy = true;
+      console.warn(
+        '⚠️ [Electron Proxy] 仅检测到 SOCKS 代理，当前后端仅支持 HTTP/HTTPS 代理端口；请在代理客户端开启 HTTP/混合端口并启用系统代理。'
+      );
+    } else if (source === 'startup') {
+      console.log('ℹ️ [Electron Proxy] 未检测到可用系统 HTTP/HTTPS 代理，将以直连启动并在后台每 30s 自动重检');
+    }
+    ensureSystemProxyRecheckTimer();
+    return { applied: false, reason: result ? result.via : 'none' };
+  })();
+
+  _systemProxyInFlight = task;
+  try {
+    return await task;
+  } finally {
+    _systemProxyInFlight = null;
+  }
+}
+
+app.whenReady().then(async () => {
   acquirePowerSaveBlocker();
+  try {
+    await resolveAndApplySystemProxy({ source: 'startup' });
+  } catch (_) {}
   startBackendServer();
   createWindow();
   createTray();
@@ -1132,6 +1398,7 @@ app.on('will-quit', (e) => {
     e.preventDefault();
   } else {
     releasePowerSaveBlocker();
+    stopSystemProxyRecheckTimer();
     if (_daemonKeepAliveTimer) clearInterval(_daemonKeepAliveTimer);
     if (_clockJumpGuardTimer) clearInterval(_clockJumpGuardTimer);
     if (serverProcess) { try { serverProcess.kill(); } catch (e) {} }
