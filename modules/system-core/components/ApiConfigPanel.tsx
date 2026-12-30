@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Key, ShieldCheck, ShieldAlert, Loader2, X, Globe, Copy, RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
 import { audioService } from '../../../services/audioService';
 import { OkxWhitelistIpAlert } from '../../../components/scout/OkxWhitelistIpAlert';
+import { resolveApiUrl, formatFetchErrorMessage } from '../../../src/utils/apiFetch';
 
 interface Props {
     settings: any;
@@ -183,8 +184,18 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
             audioService.speak('正在校验币安 API 连接');
         }
 
+        const timeoutMs = silent ? 16000 : 14000;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timedOut = false;
+        const timeoutTimer = controller
+            ? window.setTimeout(() => {
+                  timedOut = true;
+                  controller.abort();
+              }, timeoutMs)
+            : null;
+
         try {
-            const response = await fetch('/api/binance/validate-and-balance', {
+            const response = await fetch(resolveApiUrl('/api/binance/validate-and-balance'), {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -194,7 +205,8 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                     apiSecret: (settings.binanceApiSecret || '').trim(),
                     force: !silent,
                     bypassCache: !silent
-                })
+                }),
+                ...(controller ? { signal: controller.signal } : {})
             });
 
             const rawText = await response.text();
@@ -217,10 +229,14 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                     const rateLimitNote = data.rateLimited 
                         ? `\n⚠️ [出口限频提示] 当前网络出口受限，已使用本地缓存数据 (${data.remainingSeconds || 0} 秒后解封)` 
                         : '';
+                    const directFallbackNote =
+                        data.usedDirectFallback && !String(msgTitle).includes('回退直连')
+                            ? '\n⚠️ [代理回退提示] 当前代理超时或连接失败，本次只读校验已自动回退直连成功'
+                            : '';
                     setValidationResult({
                         show: true,
                         success: true,
-                        message: `🟢 ${msgTitle}\n• 钱包总可用余额: ${walletVal} USDT\n• 币安合约保证金: ${marginVal} USDT${rateLimitNote}`,
+                        message: `🟢 ${msgTitle}\n• 钱包总可用余额: ${walletVal} USDT\n• 币安合约保证金: ${marginVal} USDT${rateLimitNote}${directFallbackNote}`,
                         marginBalance: typeof data.marginBalance === 'number' ? data.marginBalance : 0
                     });
                     audioService.speak('API 校验成功！');
@@ -247,14 +263,20 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
             }
         } catch (err: any) {
             if (!silent) {
+                const detail = timedOut || err?.name === 'AbortError'
+                    ? `币安 API 校验超时 (${Math.round(timeoutMs / 1000)}秒)：可能是本地代理阻塞、DNS 解析缓慢或本地服务连接繁忙，请检查网络/代理后重试`
+                    : formatFetchErrorMessage(err, '校验连接异常，请稍后重试');
                 setValidationResult({
                     show: true,
                     success: false,
-                    message: `❌ 校验发生网络异常: ${err.message || err}`
+                    message: `❌ 校验发生网络异常: ${detail}`
                 });
                 audioService.speak('API 连接异常', true);
             }
         } finally {
+            if (timeoutTimer !== null) {
+                window.clearTimeout(timeoutTimer);
+            }
             if (!silent) {
                 setIsValidating(false);
             }
@@ -280,8 +302,18 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
         setIsValidatingOkx(true);
         audioService.speak('正在校验欧易 OKX 统一账户连接');
 
+        const timeoutMs = 14000;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timedOut = false;
+        const timeoutTimer = controller
+            ? window.setTimeout(() => {
+                  timedOut = true;
+                  controller.abort();
+              }, timeoutMs)
+            : null;
+
         try {
-            const response = await fetch('/api/okx/account', {
+            const response = await fetch(resolveApiUrl('/api/okx/account'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -289,7 +321,8 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                     apiSecret,
                     passphrase,
                     isSimulated: isOkxSimulated
-                })
+                }),
+                ...(controller ? { signal: controller.signal } : {})
             });
 
             const rawText = await response.text();
@@ -304,13 +337,16 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                 const equity = typeof data.marginBalance === 'number' ? data.marginBalance : 0;
                 const available = typeof data.availableBalance === 'number' ? data.availableBalance : equity;
                 const posCount = Array.isArray(data.activePositions) ? data.activePositions.length : 0;
+                const directFallbackNote = data.usedDirectFallback
+                    ? '\n⚠️ [代理回退提示] 当前代理超时或连接失败，本次只读校验已自动回退直连成功'
+                    : '';
 
                 setValidationResult({
                     show: true,
                     success: true,
                     exchange: 'OKX',
                     marginBalance: equity,
-                    message: `🟢 欧易 OKX ${isOkxSimulated ? '模拟盘' : '实盘'}连接校验成功！\n• 可用 USDT 余额: ${available.toFixed(2)} USDT\n• 统一账户总权益: ${equity.toFixed(2)} USDT\n• 当前活跃 SWAP 持仓: ${posCount} 个`
+                    message: `🟢 欧易 OKX ${isOkxSimulated ? '模拟盘' : '实盘'}连接校验成功！\n• 可用 USDT 余额: ${available.toFixed(2)} USDT\n• 统一账户总权益: ${equity.toFixed(2)} USDT\n• 当前活跃 SWAP 持仓: ${posCount} 个${directFallbackNote}`
                 });
                 audioService.speak('欧易 API 校验成功');
 
@@ -329,14 +365,20 @@ export const ApiConfigPanel: React.FC<Props> = ({ settings, onChange, onUpdateBi
                 audioService.speak('欧易 API 校验失败', true);
             }
         } catch (err: any) {
+            const detail = timedOut || err?.name === 'AbortError'
+                ? `欧易 OKX 校验超时 (${Math.round(timeoutMs / 1000)}秒)：可能是本地代理阻塞、DNS 解析缓慢或本地服务连接繁忙，请检查网络/代理后重试`
+                : formatFetchErrorMessage(err, '欧易连接异常，请稍后重试');
             setValidationResult({
                 show: true,
                 success: false,
                 exchange: 'OKX',
-                message: `❌ 欧易 OKX 连接异常: ${err?.message || err}`
+                message: `❌ 欧易 OKX 连接异常: ${detail}`
             });
             audioService.speak('欧易 API 连接异常', true);
         } finally {
+            if (timeoutTimer !== null) {
+                window.clearTimeout(timeoutTimer);
+            }
             setIsValidatingOkx(false);
         }
     };

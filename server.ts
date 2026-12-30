@@ -34,6 +34,7 @@ import {
 import { getReferralConfig, updateReferralConfig } from './services/scoutReferralConfig';
 import {
   getConfiguredProxyUrl,
+  getOkxDirectIpv4HttpsAgent,
   getOkxTransportAgent,
   getSharedProxyAgent,
   privateHttpRequest,
@@ -283,9 +284,10 @@ const latestTickerTimestamps = new Map<string, number>();
 
 function startBinanceWSBridge() {
   const binanceUrls = [
-    'wss://fstream.binance.com/ws/!miniTicker@arr',
     'wss://fstream.binance.com/ws/!ticker@arr',
-    'wss://fstream.binance.com/ws/!bookTicker'
+    'wss://fstream.binance.me/ws/!ticker@arr',
+    'wss://fstream.binance.com/ws/!bookTicker',
+    'wss://fstream.binance.com/ws/!miniTicker@arr'
   ];
   let currentIndex = 0;
   let bws: WebSocket | null = null;
@@ -294,20 +296,22 @@ function startBinanceWSBridge() {
   let batchedUpdates: Record<string, any> = {};
   let reconnectAttempt = 0;
   let lastMessageTime = Date.now();
+  let useProxyAttempt = true;
 
   const connectToBinance = () => {
     reconnectTimer = null;
     const url = binanceUrls[currentIndex];
-    console.log(`📡 [Server WS Bridge] Connecting to Binance Stream: ${url}`);
+    const configuredProxy = getSharedProxyAgent();
+    const activeProxy = configuredProxy && useProxyAttempt ? configuredProxy : undefined;
+    console.log(`📡 [Server WS Bridge] Connecting to Binance Stream: ${url}${activeProxy ? ' (via proxy)' : ' (direct)'}`);
     
     try {
-      const proxyAgent = getSharedProxyAgent();
-      const socket = new WebSocket(url, proxyAgent ? { agent: proxyAgent, handshakeTimeout: 10000 } : { handshakeTimeout: 10000 });
+      const socket = new WebSocket(url, activeProxy ? { agent: activeProxy, handshakeTimeout: 8000 } : { handshakeTimeout: 8000 });
       bws = socket;
       
       socket.on('open', () => {
         if (bws !== socket) return;
-        console.log(`📡 [Server WS Bridge] Successfully established push stream with ${url}`);
+        console.log(`📡 [Server WS Bridge] Successfully established push stream with ${url}${activeProxy ? ' (via proxy)' : ' (direct)'}`);
         reconnectAttempt = 0;
         lastMessageTime = Date.now();
       });
@@ -333,7 +337,7 @@ function startBinanceWSBridge() {
           const items = Array.isArray(parsed) ? parsed : [parsed];
           const now = Date.now();
           for (const item of items) {
-            if (item && item.s && /^[A-Z0-9]+USDT$/i.test(item.s)) {
+            if (item && item.s && /^[A-Z0-9\u4e00-\u9fa5]+USDT$/i.test(item.s)) {
                batchedUpdates[item.s] = item;
                const p = parseFloat(item.c || item.b || item.a || item.p || "0");
                if (p > 0) {
@@ -361,7 +365,7 @@ function startBinanceWSBridge() {
                  }
                }
              }
-          }, 100); // ⚡ 100ms (10Hz) 字典合并切片分发：毫秒级响应但彻底消除前端主线程微任务暴风雨
+          }, 35); // ⚡ 35ms 字典合并切片分发：兼顾极低延迟与防主线程微任务暴风雨
         }
       });
 
@@ -384,6 +388,9 @@ function startBinanceWSBridge() {
 
   const rotateAndSchedule = () => {
     currentIndex = (currentIndex + 1) % binanceUrls.length;
+    if (getSharedProxyAgent()) {
+      useProxyAttempt = !useProxyAttempt;
+    }
     if (batchTimer) {
       clearTimeout(batchTimer);
       batchTimer = null;
@@ -397,17 +404,17 @@ function startBinanceWSBridge() {
       bws = null;
     }
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    const baseDelay = Math.min(1000 * Math.pow(2, Math.min(reconnectAttempt, 5)), 30000);
-    const jitter = Math.floor(Math.random() * 1000);
+    const baseDelay = Math.min(1000 * Math.pow(1.6, Math.min(reconnectAttempt, 5)), 10000);
+    const jitter = Math.floor(Math.random() * 500);
     reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
     reconnectTimer = setTimeout(connectToBinance, baseDelay + jitter);
   };
 
-  // Watchdog check: rotate and reconnect if no messages received from Binance for 10 seconds
+  // Watchdog check: rotate and reconnect if no messages received from Binance for 6 seconds
   setInterval(() => {
     if (reconnectTimer) return;
     const silentDuration = Date.now() - lastMessageTime;
-    if (silentDuration > 10000) {
+    if (silentDuration > 6000) {
       console.warn(`⚠️ [Server WS Bridge] Connection went silent for ${Math.round(silentDuration / 1000)}s. Rotating and reconnecting...`);
       lastMessageTime = Date.now();
       rotateAndSchedule();
@@ -5419,6 +5426,7 @@ async function startServer() {
             isSimulated?: boolean;
             body?: Record<string, any>;
             timeoutMs?: number;
+            forceDirect?: boolean;
         } = {}
     ): Promise<{ ok: boolean; status: number; data: any }> {
         const method = options.method || "GET";
@@ -5454,7 +5462,7 @@ async function startServer() {
                 ...(bodyStr ? { data: bodyStr } : {}),
                 timeout: timeoutMs,
                 signal: controller.signal,
-                httpsAgent: getOkxTransportAgent(),
+                httpsAgent: options.forceDirect ? getOkxDirectIpv4HttpsAgent() : getOkxTransportAgent(),
                 proxy: false,
                 validateStatus: () => true,
             });
@@ -5671,16 +5679,34 @@ async function startServer() {
         passphrase = String(passphrase).trim();
         const simulatedFlag = Boolean(isSimulated);
 
-        try {
-            const [instrumentsMap, balanceRes, positionsRes] = await Promise.all([
-                getOkxInstruments(),
+        const hasProxy = Boolean(getSharedProxyAgent());
+        let usedDirectFallback = false;
+        let proxyFailureReason = "";
+
+        const getOkxInstrumentsFast = async (): Promise<Map<string, OkxInstrumentSpec>> => {
+            let timer: NodeJS.Timeout | null = null;
+            try {
+                return await Promise.race([
+                    getOkxInstruments(),
+                    new Promise<Map<string, OkxInstrumentSpec>>((resolve) => {
+                        timer = setTimeout(() => resolve(okxInstrumentsCache), 2500);
+                    }),
+                ]);
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        };
+
+        const fetchOkxAccountPair = async (forceDirect: boolean, timeoutMs: number) => {
+            const [balanceRes, positionsRes] = await Promise.all([
                 okxNativeFetchJson("/api/v5/account/balance?ccy=USDT", {
                     method: "GET",
                     apiKey,
                     apiSecret,
                     passphrase,
                     isSimulated: simulatedFlag,
-                    timeoutMs: 8000,
+                    timeoutMs,
+                    forceDirect,
                 }),
                 okxNativeFetchJson("/api/v5/account/positions?instType=SWAP", {
                     method: "GET",
@@ -5688,17 +5714,58 @@ async function startServer() {
                     apiSecret,
                     passphrase,
                     isSimulated: simulatedFlag,
-                    timeoutMs: 8000,
+                    timeoutMs,
+                    forceDirect,
                 }),
             ]);
+            return { balanceRes, positionsRes };
+        };
+
+        try {
+            const instrumentsPromise = getOkxInstrumentsFast();
+            let balanceRes: { ok: boolean; status: number; data: any };
+            let positionsRes: { ok: boolean; status: number; data: any };
+
+            try {
+                const primary = await fetchOkxAccountPair(false, 6500);
+                balanceRes = primary.balanceRes;
+                positionsRes = primary.positionsRes;
+            } catch (primaryErr: any) {
+                if (!hasProxy) {
+                    throw primaryErr;
+                }
+                proxyFailureReason =
+                    primaryErr?.name === "AbortError"
+                        ? "代理连接超时"
+                        : String(primaryErr?.message || primaryErr);
+                usedDirectFallback = true;
+                console.warn(
+                    `⚠️ [OKX Validate] 代理校验失败 (${proxyFailureReason})，只读账户校验自动回退直连重试...`
+                );
+                const fallback = await fetchOkxAccountPair(true, 6000);
+                balanceRes = fallback.balanceRes;
+                positionsRes = fallback.positionsRes;
+            }
+
+            const instrumentsMap = await instrumentsPromise;
 
             if (!balanceRes.data || balanceRes.data.code !== "0") {
                 const errInfo = await formatOkxApiError("欧易账户余额校验失败", balanceRes.data, balanceRes.status);
-                return res.status(200).json({ success: false, ...errInfo });
+                return res.status(200).json({
+                    success: false,
+                    usedDirectFallback,
+                    ...errInfo,
+                    ...(usedDirectFallback ? { error: `${errInfo.error}（注：代理异常已回退直连校验）` } : {}),
+                });
             }
             if (!positionsRes.data || positionsRes.data.code !== "0") {
                 const errInfo = await formatOkxApiError("欧易账户持仓查询失败", positionsRes.data, positionsRes.status);
-                return res.status(200).json({ success: false, ...errInfo });
+                return res.status(200).json({
+                    success: false,
+                    usedDirectFallback,
+                    ...errInfo,
+                    ...(usedDirectFallback ? { error: `${errInfo.error}（注：代理异常已回退直连校验）` } : {}),
+                });
             }
 
             const balanceRoot = Array.isArray(balanceRes.data.data) ? balanceRes.data.data[0] : null;
@@ -5749,23 +5816,33 @@ async function startServer() {
                     };
                 });
 
+            const baseMessage = simulatedFlag ? "欧易模拟盘连接成功！" : "欧易实盘连接成功！";
             return res.json({
                 success: true,
                 isSimulated: simulatedFlag,
+                usedDirectFallback,
                 marginBalance,
                 walletBalance,
                 availableBalance,
                 activePositions,
                 positions: activePositions,
-                message: simulatedFlag ? "欧易模拟盘连接成功！" : "欧易实盘连接成功！",
+                message: usedDirectFallback
+                    ? `${baseMessage}（代理异常，本次只读校验已自动回退直连成功）`
+                    : baseMessage,
             });
         } catch (err: any) {
             const isAbort = err?.name === "AbortError";
+            const directDetail = isAbort
+                ? "请求欧易 (OKX) 账户接口超时"
+                : err?.message || "欧易账户同步异常";
             return res.status(200).json({
                 success: false,
-                error: isAbort
-                    ? "请求欧易 (OKX) 账户接口超时 (8秒)，请稍后重试"
-                    : err?.message || "欧易账户同步异常",
+                usedDirectFallback,
+                error: usedDirectFallback
+                    ? `代理连接异常（${proxyFailureReason}），已自动回退直连但仍失败：${directDetail}`
+                    : isAbort
+                        ? "请求欧易 (OKX) 账户接口超时 (6.5秒)，请检查网络/代理后重试"
+                        : directDetail,
             });
         }
     });
@@ -6436,7 +6513,15 @@ async function startServer() {
         }
 
         try {
-            const timeOffset = await syncBinanceServerTime();
+            let syncCapTimer: NodeJS.Timeout | null = null;
+            const timeOffset = await Promise.race([
+                syncBinanceServerTime(),
+                new Promise<number>((resolve) => {
+                    syncCapTimer = setTimeout(() => resolve(binanceTimeOffsetMs), 2500);
+                }),
+            ]).finally(() => {
+                if (syncCapTimer) clearTimeout(syncCapTimer);
+            });
             const timestamp = Date.now() + timeOffset;
             const queryString = `timestamp=${timestamp}&recvWindow=60000`;
             const signature = crypto
@@ -6452,15 +6537,19 @@ async function startServer() {
             let success = false;
             let resultData: any = null;
             let isRateLimitHit = false;
+            let usedDirectFallback = false;
             // 与 ensureUserDataStream / listenKey 完全一致：优先走共享代理，无代理时强制固定 IPv4 出口
-            const transportAgent = getOkxTransportAgent();
+            const configuredProxy = getSharedProxyAgent();
+            const transportAgent = configuredProxy || getOkxDirectIpv4HttpsAgent();
 
-            for (const baseUrl of baseUrls) {
-                const url = `${baseUrl}/fapi/v2/account?${queryString}&signature=${signature}`;
+            const executeAccountRequest = async (
+                url: string,
+                agent: typeof transportAgent,
+                timeoutMs: number
+            ) => {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), timeoutMs);
                 try {
-                    const controller = new AbortController();
-                    const timeout = setTimeout(() => controller.abort(), 8000); // 8s timeout
-
                     const axRes = await axios.request({
                         url,
                         method: "GET",
@@ -6468,9 +6557,9 @@ async function startServer() {
                             "X-MBX-APIKEY": apiKey,
                             "Content-Type": "application/json"
                         },
-                        timeout: 8000,
+                        timeout: timeoutMs,
                         signal: controller.signal,
-                        httpsAgent: transportAgent,
+                        httpsAgent: agent,
                         proxy: false,
                         maxRedirects: 0,
                         validateStatus: () => true,
@@ -6482,12 +6571,43 @@ async function startServer() {
                         if (typeof hv === "string") respHeaders.set(hk, hv);
                         else if (Array.isArray(hv)) respHeaders.set(hk, hv.join(", "));
                     });
-                    const response = new Response(typeof axRes.data === "string" ? axRes.data : JSON.stringify(axRes.data ?? ""), {
+                    return new Response(typeof axRes.data === "string" ? axRes.data : JSON.stringify(axRes.data ?? ""), {
                         status: axRes.status,
                         headers: respHeaders,
                     });
-
+                } finally {
                     clearTimeout(timeout);
+                }
+            };
+
+            for (const baseUrl of baseUrls) {
+                const url = `${baseUrl}/fapi/v2/account?${queryString}&signature=${signature}`;
+                try {
+                    let response: Response;
+                    try {
+                        response = await executeAccountRequest(url, transportAgent, 6500);
+                    } catch (primaryErr: any) {
+                        if (!configuredProxy) {
+                            throw primaryErr;
+                        }
+                        usedDirectFallback = true;
+                        const proxyErrMsg =
+                            primaryErr?.name === "AbortError" || primaryErr?.code === "ECONNABORTED"
+                                ? "代理连接超时"
+                                : String(primaryErr?.message || primaryErr);
+                        console.warn(
+                            `⚠️ [Binance Validate] 代理校验失败 (${proxyErrMsg})，只读账户校验自动回退直连重试...`
+                        );
+                        try {
+                            response = await executeAccountRequest(url, getOkxDirectIpv4HttpsAgent(), 6000);
+                        } catch (directErr: any) {
+                            const directErrMsg =
+                                directErr?.name === "AbortError" || directErr?.code === "ECONNABORTED"
+                                    ? "直连超时"
+                                    : String(directErr?.message || directErr);
+                            throw new Error(`代理异常（${proxyErrMsg}），已自动回退直连但仍失败：${directErrMsg}`);
+                        }
+                    }
 
                     if (response.status >= 300 && response.status < 400) {
                         lastError = `币安节点返回非预期重定向 (HTTP ${response.status})，请检查网络设置。`;
@@ -6600,11 +6720,14 @@ async function startServer() {
 
                 const formattedResult = {
                     success: true,
+                    usedDirectFallback,
                     marginBalance,
                     walletBalance,
                     availableBalance,
                     activePositions,
-                    message: "API 校验连接成功！"
+                    message: usedDirectFallback
+                        ? "API 校验连接成功！（代理异常，本次只读校验已自动回退直连）"
+                        : "API 校验连接成功！"
                 };
 
                 // Store in memory cache
@@ -6648,6 +6771,7 @@ async function startServer() {
 
             return res.json({
                 success: false,
+                usedDirectFallback,
                 error: `API 校验连接失败: ${lastError || "无法连接至币安 API 节点。"}`
             });
 

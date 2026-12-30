@@ -286,7 +286,7 @@ function useStaircaseLiveStatus(enabled: boolean): StaircaseRuntimeSnapshot {
     }, 2000);
     const timer = setInterval(() => {
       void refresh();
-    }, 8000);
+    }, 15000);
 
     return () => {
       cancelled = true;

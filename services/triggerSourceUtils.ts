@@ -9,7 +9,6 @@ import type {
 export const TRIGGER_SOURCE_ORDER: TriggerSourceType[] = [
     'ema_cross',
     'candle_range',
-    'ant_accumulation',
     'ema_divergence',
 ];
 
@@ -35,13 +34,6 @@ export const TRIGGER_SOURCE_META: Record<TriggerSourceType, TriggerSourceMeta> =
         shortLabel: 'K线穿越',
         badgeCls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45',
         title: '触发来源：K线穿越 (4根EMA均线全位于已收盘K线[low, high]区间内)',
-    },
-    ant_accumulation: {
-        key: 'ant_accumulation',
-        label: '蚂蚁建仓',
-        shortLabel: '蚂蚁建仓',
-        badgeCls: 'bg-amber-500/20 text-amber-300 border-amber-500/50',
-        title: '触发来源：蚂蚁建仓 (稳步爬坡 · 主动流失衡 · 跳过9宫格)',
     },
     ema_divergence: {
         key: 'ema_divergence',
@@ -73,7 +65,6 @@ export function normalizeTriggerSources(
         if (
             s === 'ema_cross' ||
             s === 'candle_range' ||
-            s === 'ant_accumulation' ||
             s === 'ema_divergence'
         ) {
             validSet.add(s);
@@ -104,9 +95,6 @@ export function resolveTriggerSourcesFromGroupedResult(
     }
 
     const inferred = new Set<TriggerSourceType>();
-    if (r.isAntAccumulation || r.crossType === 'ant_accumulation') {
-        inferred.add('ant_accumulation');
-    }
     if (
         r.isMaCrossed ||
         r.crossType === 'ema10_30' ||
@@ -121,7 +109,7 @@ export function resolveTriggerSourcesFromGroupedResult(
     ) {
         inferred.add('candle_range');
     }
-    if (r.isAligned && !r.isAntAccumulation && r.crossType !== 'ant_accumulation') {
+    if (r.isAligned) {
         inferred.add('ema_divergence');
     }
     return TRIGGER_SOURCE_ORDER.filter((k) => inferred.has(k));

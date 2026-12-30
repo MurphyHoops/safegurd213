@@ -32,6 +32,33 @@ export const normalizeSymbol = (s: string): string => {
     return cleaned || target.toUpperCase().trim();
 };
 
+export type PriceExchange = 'BINANCE' | 'OKX';
+
+/**
+ * Returns the exchange namespace encoded in a price registry key (defaults to 'BINANCE').
+ */
+export const getPriceKeyExchange = (rawKey: string): PriceExchange => {
+    if (typeof rawKey === 'string' && rawKey.trim().toUpperCase().startsWith('OKX:')) {
+        return 'OKX';
+    }
+    return 'BINANCE';
+};
+
+/**
+ * Produces an exchange-isolated key for priceRegistry / realPrices maps.
+ * - BINANCE: returns normalized symbol (e.g. "BTC") for 100% backwards compatibility.
+ * - OKX: returns "OKX:<normalized>" (e.g. "OKX:BTC") to avoid cross-exchange spread contamination.
+ */
+export const normalizePriceKey = (s: string, exchange?: PriceExchange): string => {
+    if (!s || typeof s !== 'string') return '';
+    const trimmed = s.trim();
+    const isOkx = exchange === 'OKX' || /^OKX:/i.test(trimmed);
+    const body = /^OKX:/i.test(trimmed) ? trimmed.slice(4) : trimmed;
+    const norm = normalizeSymbol(body);
+    if (!norm) return '';
+    return isOkx ? `OKX:${norm}` : norm;
+};
+
 export const isMemeScaledCoin = (symbol: string): boolean => {
     if (!symbol) return false;
     const clean = symbol.toUpperCase().replace(/^1000/, '').replace(/USDT$/, '').trim();
@@ -93,12 +120,48 @@ export const isValidSymbolFormat = (s: string): boolean => {
  * Robust price resolver that handles various symbol formats (with/without USDT, with/without 1000).
  * Handles the 1000x scaling factor for meme coins like LUNC, PEPE, SHIB, FLOKI.
  */
-export const resolvePrice = (symbol: string, realPrices: Record<string, number>, fallbackPrice?: number): number => {
+export const resolvePrice = (
+    symbol: string,
+    realPrices: Record<string, number>,
+    fallbackPrice?: number,
+    exchange?: PriceExchange
+): number => {
     if (!symbol) return fallbackPrice || 0;
-    
-    const upper = symbol.toUpperCase();
-    const normalized = normalizeSymbol(symbol);
-    
+
+    const isOkx = exchange === 'OKX' || /^OKX:/i.test(symbol.trim());
+    const rawBody = /^OKX:/i.test(symbol.trim()) ? symbol.trim().slice(4) : symbol;
+    const upper = rawBody.toUpperCase();
+    const normalized = normalizeSymbol(rawBody);
+
+    // Strict OKX namespace isolation: never mix Binance prices into OKX positions
+    if (isOkx) {
+        const okxKey = `OKX:${normalized}`;
+        const okxCandidates = [okxKey];
+        if (normalized.startsWith('1000')) {
+            okxCandidates.push(`OKX:${normalized.replace(/^1000/, '')}`);
+        } else if (!isMajorCoin(normalized)) {
+            okxCandidates.push(`OKX:1000${normalized}`);
+        }
+        let okxFound: number | undefined;
+        for (const k of okxCandidates) {
+            const v = realPrices[k];
+            if (v !== undefined && v > 0) {
+                okxFound = v;
+                break;
+            }
+        }
+        if (okxFound === undefined) return fallbackPrice || 0;
+        if (fallbackPrice && fallbackPrice > 0) {
+            const ratio = okxFound / fallbackPrice;
+            if (ratio > 500 || ratio < 0.002) {
+                const corrected = ratio > 500 ? okxFound / 1000 : okxFound * 1000;
+                const correctedRatio = corrected / fallbackPrice;
+                if (correctedRatio > 0.8 && correctedRatio < 1.2) return corrected;
+            }
+        }
+        return okxFound;
+    }
+
     let foundPrice: number | undefined;
 
     // 1. Try exact match from realPrices FIRST (it's real-time!)
@@ -175,7 +238,6 @@ export const resolvePrice = (symbol: string, realPrices: Record<string, number>,
         }
     }
 
-    console.log(`[Price Resolve] ${symbol}: Returning foundPrice ${foundPrice} (Fallback: ${fallbackPrice})`);
     return foundPrice;
 };
 

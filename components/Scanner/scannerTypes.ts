@@ -6,7 +6,6 @@ export type { AntiChaseFilterConfig };
 export type TriggerSourceType =
     | 'ema_cross'
     | 'candle_range'
-    | 'ant_accumulation'
     | 'ema_divergence';
 
 export interface List2GroupedResult {
@@ -46,17 +45,12 @@ export interface List2GroupedResult {
     isPreWaitEma30?: boolean; // ⚡ 新增：是否处于【均线穿越折叠等待区】
     preWaitElapsedBars?: number; // ⚡ 新增：前置折叠等待区已等待根数
     preWaitTotalBars?: number; // ⚡ 新增：前置折叠等待区最大允许等待根数
-    crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation'; // 来源类型标识
+    crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range'; // 来源类型标识
     initialSignalClose?: number; // 最开始的初始信号/触发观察起点 K 线收盘价（严禁被中间过渡 K 线覆盖）
     crossBarClose?: number; // 均线穿越当根 K 线的收盘价（与 initialSignalClose 对齐）
     remainingBars?: number; // 剩余有效观察 K 线根数
     blockReason?: string; // 当前卡在 9 宫格哪项未达标的简短诊断
     triggerBarTime?: number; // 触发交叉时的 K 线时间戳，用于同 K 线防抖去重
-    isAntAccumulation?: boolean; // 是否为【蚂蚁建仓】独立规则发现的信号
-    antRSquared?: number; // 蚂蚁建仓：线性回归拟合优度 R²
-    antTakerImbalancePct?: number; // 蚂蚁建仓：主动买卖失衡比例 (%)
-    antSlopePct?: number; // 蚂蚁建仓：窗口累计涨跌幅 (%)
-    antAvgTurnoverPerMinU?: number; // 蚂蚁建仓：窗口平均每分钟成交额 (U/min)
     triggerSources?: TriggerSourceType[]; // 统一触发来源条件（支持多项命中并列）
 }
 
@@ -349,13 +343,6 @@ export interface List2Config {
     priorReverseMode?: 'FILTER' | 'BADGE' | 'BOTH'; // 新增：模式选择 (FILTER强门禁 / BADGE软角标 / BOTH过滤加角标)
     enableEma30PreWait?: boolean;         // ⚡ 新增：EMA10穿越EMA30前置折叠等待区开关 (开启后先入折叠等待区)
     ema30PreWaitBars?: number;            // ⚡ 新增：折叠等待区中有效等待寿命根数 (用户可自定义设置，默认5根)
-    requireAntAccumulation?: boolean;     // 🐜 新增：独立并列【蚂蚁建仓】发现规则开关（跳过9宫格）
-    antLookbackBars?: number;             // 蚂蚁建仓：回溯K线根数 (8~30，默认16)
-    antMinRSquared?: number;              // 蚂蚁建仓：最小线性拟合优度 R² (0.45~0.92，默认0.70)
-    antMinTakerImbalancePct?: number;     // 蚂蚁建仓：主动买/卖占比阈值 % (50~70，默认54)
-    antMinSlopePct?: number;              // 蚂蚁建仓：15m基准最小累计斜率幅度 % (0.5~5.0，默认1.5)
-    antMaxSlopePct?: number;              // 蚂蚁建仓：15m基准最大累计斜率幅度 % (3.0~20.0，默认7.0)
-    antMinAvgTurnoverPerMinU?: number;    // 蚂蚁建仓：最低每分钟平均成交额 U/min (1000~50000，默认5000)
     isStopped?: boolean;
 }
 

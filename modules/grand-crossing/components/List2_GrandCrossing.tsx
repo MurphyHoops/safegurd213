@@ -146,7 +146,6 @@ const List2_GrandCrossing: React.FC<Props> = ({ networkStatus = 'disconnected', 
         if (mode === 'on_cross') return true;
         // 'on_all_filters_passed'：必须通过列表2当前启用的所有过滤条件（非未收盘待定、非折叠等待、非等待发散、严格过滤达标）
         if (res.isPendingGray || res.isPreWaitEma30 || res.isWaitDivergencePending) return false;
-        if (res.isAntAccumulation || res.crossType === 'ant_accumulation') return true;
         if (config?.strictFiltering) {
             if (res.ampValid === false || res.volValid === false || res.bodyValid === false) return false;
         }

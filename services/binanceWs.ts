@@ -31,11 +31,16 @@ export class BinanceWebSocket {
     private isIntentionalClose = false;
     private urls = [
         'wss://fstream.binance.com/ws/!ticker@arr',
+        'wss://fstream.binance.me/ws/!ticker@arr',
         'wss://fstream.binance.com/ws/!miniTicker@arr',
         'wss://stream.binance.com:443/ws/!miniTicker@arr'
     ];
     private currentUrlIndex = 0;
-    public lastMessageTime = Date.now();
+    // Publicly represents the timestamp of the last REAL price frame received over WebSocket (NOT HEARTBEAT/PONG/REST)
+    public lastMessageTime = 0;
+    private lastSocketActivityTime = Date.now();
+    private lastPriceFrameTime = 0;
+    private lastForceRotateAt = 0;
     private isConnected = false;
     private consecutiveFailures = 0;
     private reconnectTimer: any = null;
@@ -45,6 +50,14 @@ export class BinanceWebSocket {
     private keepAliveTimer: any = null;
     private lastRestFetchTime = 0;
     private lastTickersEmitTime = 0;
+
+    // VIP real-time @bookTicker stream dedicated strictly to currently held Binance positions
+    private vipWs: WebSocket | null = null;
+    private vipStreamsKey = '';
+    private vipReconnectTimer: any = null;
+    private vipLastFrameTime = 0;
+    private vipFailures = 0;
+    private vipHostIndex = 0;
 
     // 🛡️ [HIGH-FREQUENCY RAF UPDATE BUFFER POOL]
     private pendingPriceBuffer: Record<string, number> = {};
@@ -126,9 +139,8 @@ export class BinanceWebSocket {
                             }
                             if (res.ok) {
                                 clearApiRateLimit('health');
-                                // If socket got disconnected, revive it once health is verified
+                                // Revive disconnected socket on current rotated URL (do NOT force reset to index 0)
                                 if (!this.isIntentionalClose && !this.isConnected && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
-                                    this.currentUrlIndex = 0;
                                     this.connect();
                                 }
                             }
@@ -171,13 +183,13 @@ export class BinanceWebSocket {
                 if (this.ws !== ws) return;
                 this.isConnected = true;
                 this.consecutiveFailures = 0;
-                this.lastMessageTime = Date.now();
+                this.lastSocketActivityTime = Date.now();
                 this.notifyStatus();
             };
 
             ws.onmessage = (event) => {
                 if (this.ws !== ws) return;
-                this.lastMessageTime = Date.now();
+                this.lastSocketActivityTime = Date.now();
                 if (!this.isConnected) {
                     this.isConnected = true;
                     this.notifyStatus();
@@ -185,6 +197,7 @@ export class BinanceWebSocket {
 
                 try {
                     const json = JSON.parse(event.data);
+                    // Transport heartbeats keep the socket alive but MUST NOT refresh price-frame freshness
                     if (json && (json.type === 'HEARTBEAT' || json.type === 'PONG')) {
                         return;
                     }
@@ -241,6 +254,9 @@ export class BinanceWebSocket {
                     }
 
                     if (Object.keys(newPrices).length > 0) {
+                        const frameNow = Date.now();
+                        this.lastPriceFrameTime = frameNow;
+                        this.lastMessageTime = frameNow;
                         this.enqueuePriceUpdates(newPrices);
                     }
 
@@ -292,16 +308,58 @@ export class BinanceWebSocket {
         }, delay);
     }
 
+    private rotateFromSilentSocket() {
+        const now = Date.now();
+        if (this.isIntentionalClose || now - this.lastForceRotateAt < 5500) return;
+        this.lastForceRotateAt = now;
+        this.rotateUrl();
+        this.consecutiveFailures = 0;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        this.reconnectLock = false;
+        if (this.ws) {
+            try {
+                this.ws.onopen = null;
+                this.ws.onmessage = null;
+                this.ws.onerror = null;
+                this.ws.onclose = null;
+                this.ws.close();
+            } catch (_) {}
+            this.ws = null;
+        }
+        this.isConnected = false;
+        this.notifyStatus();
+        this.connect();
+    }
+
     private startFallbackPoller() {
         if (this.fallbackTimer) return;
         this.fallbackTimer = setInterval(() => {
+            const now = Date.now();
+            const lastMainFrame = this.lastPriceFrameTime;
+            const timeSinceLastMainPrice = lastMainFrame > 0 ? (now - lastMainFrame) : (now - this.lastSocketActivityTime);
+            const lastAnyFrame = Math.max(this.lastPriceFrameTime, this.vipLastFrameTime);
+            const timeSinceLastAnyPrice = lastAnyFrame > 0 ? (now - lastAnyFrame) : (now - this.lastSocketActivityTime);
+
+            // 1. Active main WS silence watchdog (runs even when tab is hidden):
+            //    If the main socket stays OPEN without real ticker frames for >5.5s (e.g. bridge emitting only HEARTBEAT), rotate immediately.
+            if (
+                !this.isIntentionalClose &&
+                this.ws &&
+                this.ws.readyState === WebSocket.OPEN &&
+                now - this.lastSocketActivityTime < 30000 &&
+                timeSinceLastMainPrice > 5500
+            ) {
+                this.rotateFromSilentSocket();
+            }
+
+            // 2. Temporary REST fallback only while WS price frames are genuinely stalled (paused when hidden to protect quotas)
             if (typeof document !== 'undefined' && document.hidden) return;
 
-            const now = Date.now();
-            const timeSinceLastMsg = now - this.lastMessageTime;
             const timeSinceLastFetch = now - this.lastRestFetchTime;
-            
-            if (!this.isConnected || timeSinceLastMsg > 6000) {
+            if (!this.isConnected || timeSinceLastAnyPrice > 6000) {
                 if (timeSinceLastFetch > 3500) {
                     this.lastRestFetchTime = now;
                     this.fetchRestPrices();
@@ -342,7 +400,7 @@ export class BinanceWebSocket {
                         
                         if (Object.keys(newPrices).length > 0) {
                             this.enqueuePriceUpdates(newPrices);
-                            this.lastMessageTime = Date.now();
+                            // Do NOT overwrite lastMessageTime/lastPriceFrameTime with REST fallback so stalled WS stays detectable
                             return;
                         }
                     }
@@ -366,7 +424,8 @@ export class BinanceWebSocket {
                 this.visibilityListener = () => {
                     if (document.visibilityState === 'visible') {
                         const now = Date.now();
-                        if (now - this.lastMessageTime > 10000) {
+                        const latest = Math.max(this.lastPriceFrameTime, this.vipLastFrameTime);
+                        if (latest === 0 || now - latest > 5500) {
                             this.forceReconnect();
                         }
                     }
@@ -396,11 +455,122 @@ export class BinanceWebSocket {
         this.rotateUrl();
         this.connect();
         this.connectMarkPriceWs();
+        if (this.vipStreamsKey) {
+            this.connectVipStream();
+        }
         this.fetchRestPrices();
     }
 
+    private cleanupVipSocket() {
+        if (this.vipReconnectTimer) {
+            clearTimeout(this.vipReconnectTimer);
+            this.vipReconnectTimer = null;
+        }
+        if (this.vipWs) {
+            try {
+                this.vipWs.onopen = null;
+                this.vipWs.onmessage = null;
+                this.vipWs.onerror = null;
+                this.vipWs.onclose = null;
+                this.vipWs.close();
+            } catch (_) {}
+            this.vipWs = null;
+        }
+    }
+
+    private connectVipStream() {
+        if (typeof window === 'undefined' || this.isIntentionalClose || !this.vipStreamsKey) return;
+        this.cleanupVipSocket();
+
+        const hosts = ['wss://fstream.binance.com', 'wss://fstream.binance.me'];
+        const host = hosts[this.vipHostIndex % hosts.length];
+        const url = `${host}/stream?streams=${this.vipStreamsKey}`;
+
+        try {
+            const vws = new WebSocket(url);
+            this.vipWs = vws;
+
+            vws.onopen = () => {
+                if (this.vipWs !== vws) return;
+                this.vipFailures = 0;
+            };
+
+            vws.onmessage = (event) => {
+                if (this.vipWs !== vws) return;
+                try {
+                    const parsed = JSON.parse(event.data);
+                    const item = parsed?.data || parsed;
+                    if (!item || !item.s) return;
+                    const sym = cleanSymbol(item.s);
+                    if (!sym) return;
+
+                    const bid = parseFloat(item.b);
+                    const ask = parseFloat(item.a);
+                    const price =
+                        Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+                            ? (bid + ask) / 2
+                            : parseFloat(item.c || item.p || '0');
+                    if (Number.isFinite(price) && price > 0) {
+                        const now = Date.now();
+                        this.vipLastFrameTime = now;
+                        this.lastMessageTime = now;
+                        this.enqueuePriceUpdates({ [sym]: price });
+                    }
+                } catch (_) {}
+            };
+
+            vws.onclose = () => {
+                if (this.vipWs !== vws) return;
+                if (!this.isIntentionalClose && this.vipStreamsKey) {
+                    this.vipHostIndex = (this.vipHostIndex + 1) % hosts.length;
+                    this.vipFailures++;
+                    const delay = Math.min(15000, 1200 * Math.pow(1.6, Math.min(this.vipFailures, 6)));
+                    this.vipReconnectTimer = setTimeout(() => {
+                        this.vipReconnectTimer = null;
+                        this.connectVipStream();
+                    }, delay);
+                }
+            };
+
+            vws.onerror = () => {
+                if (this.vipWs !== vws) return;
+                try { vws.close(); } catch (_) {}
+            };
+        } catch (_) {
+            if (!this.isIntentionalClose && this.vipStreamsKey) {
+                this.vipHostIndex = (this.vipHostIndex + 1) % hosts.length;
+                this.vipFailures++;
+                const delay = Math.min(15000, 1200 * Math.pow(1.6, Math.min(this.vipFailures, 6)));
+                this.vipReconnectTimer = setTimeout(() => {
+                    this.vipReconnectTimer = null;
+                    this.connectVipStream();
+                }, delay);
+            }
+        }
+    }
+
     public syncActivePositions(symbols: string[]) {
-        // Native multiplexed stream covers all symbols with zero per-symbol sockets needed
+        // Dedicated combined @bookTicker stream for currently held ASCII Binance USDT positions (max 30)
+        // Non-ASCII (e.g. Chinese) symbols remain covered by the main !ticker@arr stream.
+        const unique = Array.from(
+            new Set(
+                (symbols || [])
+                    .map((s) => cleanSymbol(s))
+                    .filter((s) => s && /^[A-Z0-9]+$/i.test(s))
+            )
+        )
+            .sort()
+            .slice(0, 30);
+
+        const nextKey = unique.map((s) => `${s.toLowerCase()}usdt@bookTicker`).join('/');
+        if (nextKey === this.vipStreamsKey) return;
+        this.vipStreamsKey = nextKey;
+
+        if (!nextKey) {
+            this.cleanupVipSocket();
+            return;
+        }
+        this.connectVipStream();
     }
 
     public subscribe(callback: PriceCallback) {
@@ -711,6 +881,8 @@ export class BinanceWebSocket {
             this.markWs = null;
         }
         
+        this.cleanupVipSocket();
+        this.vipStreamsKey = '';
         this.isConnected = false;
         this.isMarkConnected = false;
         this.notifyStatus();

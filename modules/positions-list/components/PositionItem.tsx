@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Position, PositionSide } from '../../../types';
 import { Shield, Target, Zap, History, Clock, BarChart2, Settings, Brain, RefreshCw, AlertTriangle, PlusCircle } from 'lucide-react';
-import { formatPrice } from '../../../services/symbolUtils';
+import { formatPrice, normalizePriceKey } from '../../../services/symbolUtils';
 import { RealtimePriceSpan } from '../../../components/RealtimePriceSpan';
 import { RealtimePnlSpan } from '../../../components/RealtimePnlSpan';
 import { RealtimeClockSpan } from '../../../components/RealtimeClockSpan';
@@ -455,7 +455,7 @@ export const PositionItem: React.FC<Props> = React.memo(({
                     {p.isBacktestRecord ? (
                         <span className={`font-bold ${currentPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatPrice(livePrice)}</span>
                     ) : (
-                        <RealtimePriceSpan symbol={p.symbol} fallbackPrice={livePrice} className={`font-bold ${currentPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`} />
+                        <RealtimePriceSpan symbol={p.exchange === 'OKX' ? normalizePriceKey(p.symbol, 'OKX') : p.symbol} fallbackPrice={livePrice} className={`font-bold ${currentPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`} />
                     )}
                 </div>
             </div>
@@ -489,7 +489,7 @@ export const PositionItem: React.FC<Props> = React.memo(({
                     ) : (
                         <>
                             <RealtimePnlSpan 
-                                symbol={p.symbol} 
+                                symbol={p.exchange === 'OKX' ? normalizePriceKey(p.symbol, 'OKX') : p.symbol} 
                                 entryPrice={p.entryPrice} 
                                 amount={p.amount} 
                                 side={p.side === PositionSide.LONG ? 'LONG' : 'SHORT'} 
@@ -499,7 +499,7 @@ export const PositionItem: React.FC<Props> = React.memo(({
                             />
                             <span className="text-slate-700 text-[10px]">/</span>
                             <RealtimePnlSpan 
-                                symbol={p.symbol} 
+                                symbol={p.exchange === 'OKX' ? normalizePriceKey(p.symbol, 'OKX') : p.symbol} 
                                 entryPrice={p.entryPrice} 
                                 amount={p.amount} 
                                 side={p.side === PositionSide.LONG ? 'LONG' : 'SHORT'} 

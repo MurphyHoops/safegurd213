@@ -144,7 +144,7 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <div className="text-sm font-semibold text-amber-300">
-                  黄金涨跌幅瞬时开仓 · 参数设置
+                  瞬时开仓 · 参数设置
                 </div>
                 <button
                   type="button"
@@ -336,7 +336,7 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
 
   return (
     <>
-      {/* 与其它4个筛选卡片保持一致的紧凑尺寸与左右布局 */}
+      {/* 与其它3个筛选卡片保持一致的 2×2 网格紧凑尺寸与布局 */}
       <div
         role="button"
         tabIndex={0}
@@ -347,50 +347,52 @@ export const GoldenSurgeCard: React.FC<GoldenSurgeCardProps> = ({
             handleOpenSettings();
           }
         }}
-        title="点击打开「黄金涨跌幅瞬时开仓」参数设置"
-        className="group flex items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-slate-900/75 px-3.5 py-2.5 text-left transition hover:border-amber-400/50 hover:bg-slate-900 cursor-pointer"
+        title={compactStatusText ? `点击打开「瞬时开仓」参数设置 · ${compactStatusText}` : '点击打开「瞬时开仓」参数设置'}
+        className={`flex flex-col justify-between p-2 rounded border text-left transition-colors cursor-pointer ${
+          config.enabled
+            ? 'bg-amber-950/30 border-amber-500/40 hover:border-amber-400/60'
+            : 'bg-slate-800/50 border-slate-700/50 hover:border-amber-500/40'
+        }`}
       >
-        <div className="min-w-0 flex items-center gap-2.5">
-          <span className="shrink-0 text-amber-400">
-            {icon ?? (
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M3 17l6-6 4 4 8-8" />
-                <path d="M17 7h4v4" />
-              </svg>
-            )}
-          </span>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-medium text-amber-300">
-              黄金涨跌幅瞬时开仓
-            </div>
-            <div className="truncate text-xs italic text-slate-400">
-              ±{config.thresholdPct}% · {tfSummary} · 点击设置
-            </div>
-            {compactStatusText && (
-              <div className="truncate text-[11px] text-emerald-400/90 mt-0.5">
-                {compactStatusText}
-              </div>
-            )}
+        <div className="flex items-center justify-between gap-1">
+          <div className="text-[10px] text-amber-400 font-bold flex items-center gap-1 min-w-0 truncate">
+            <span className="shrink-0 text-amber-400">
+              {icon ?? (
+                <svg className="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path d="M3 17l6-6 4 4 8-8" />
+                  <path d="M17 7h4v4" />
+                </svg>
+              )}
+            </span>
+            <span className="truncate">瞬时开仓</span>
           </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={config.enabled}
+            aria-label="切换瞬时开仓"
+            onClick={handleToggleSwitch}
+            className={`w-7 h-3.5 rounded-full p-0.5 shrink-0 cursor-pointer transition-colors ${
+              config.enabled ? 'bg-amber-500' : 'bg-slate-700'
+            }`}
+          >
+            <div
+              className={`w-2.5 h-2.5 bg-white rounded-full shadow transition-transform ${
+                config.enabled ? 'translate-x-3.5' : ''
+              }`}
+            />
+          </button>
         </div>
 
-        {/* 右侧滑动拨动开关，对齐其它4张卡片 */}
-        <button
-          type="button"
-          role="switch"
-          aria-checked={config.enabled}
-          aria-label="切换黄金涨跌幅瞬时开仓"
-          onClick={handleToggleSwitch}
-          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-            config.enabled ? 'bg-amber-500' : 'bg-slate-700'
-          }`}
-        >
-          <span
-            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-              config.enabled ? 'translate-x-6' : 'translate-x-1'
-            }`}
-          />
-        </button>
+        <div className="text-[7px] text-amber-300/75 italic mt-1 leading-none truncate">
+          ±{config.thresholdPct}% · {tfSummary} · 点击设置
+        </div>
+        {compactStatusText && (
+          <div className="text-[7px] text-emerald-400/90 mt-0.5 leading-none truncate">
+            {compactStatusText}
+          </div>
+        )}
       </div>
 
       {modalNode}

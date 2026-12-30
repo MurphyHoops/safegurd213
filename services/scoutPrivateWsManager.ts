@@ -163,6 +163,28 @@ const OKX_1000_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'RATS',
 const ipv4DnsCache = new Map<string, { ip: string; expiresAt: number }>();
 const IPV4_DNS_CACHE_TTL_MS = 60_000;
 
+const IPV4_DNS_TIMEOUT_MS = 2_500;
+
+function withDnsTimeout<T>(promise: Promise<T>, ms = IPV4_DNS_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error(`DNS resolution timed out after ${ms}ms`);
+      (timeoutErr as NodeJS.ErrnoException).code = 'ETIMEDOUT';
+      reject(timeoutErr);
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function resolveHostToIpv4(host: string): Promise<string | null> {
   const clean = String(host || '').trim();
   if (!clean) return null;
@@ -175,7 +197,7 @@ async function resolveHostToIpv4(host: string): Promise<string | null> {
   }
 
   try {
-    const records = await dns.promises.resolve4(clean);
+    const records = await withDnsTimeout(dns.promises.resolve4(clean), IPV4_DNS_TIMEOUT_MS);
     if (Array.isArray(records) && records.length > 0 && net.isIP(records[0]) === 4) {
       ipv4DnsCache.set(clean, { ip: records[0], expiresAt: Date.now() + IPV4_DNS_CACHE_TTL_MS });
       return records[0];
@@ -185,7 +207,10 @@ async function resolveHostToIpv4(host: string): Promise<string | null> {
   }
 
   try {
-    const looked = await dns.promises.lookup(clean, { family: 4 });
+    const looked = await withDnsTimeout(
+      dns.promises.lookup(clean, { family: 4 }),
+      IPV4_DNS_TIMEOUT_MS
+    );
     if (looked?.address && net.isIP(looked.address) === 4) {
       ipv4DnsCache.set(clean, { ip: looked.address, expiresAt: Date.now() + IPV4_DNS_CACHE_TTL_MS });
       return looked.address;
@@ -199,32 +224,63 @@ async function resolveHostToIpv4(host: string): Promise<string | null> {
 
 function createIpv4PinnedLookup(): net.LookupFunction {
   return (hostname, options, callback) => {
-    const wantAll = typeof options === 'object' && options !== null && Boolean((options as dns.LookupAllOptions).all);
+    let settled = false;
+    const done = (
+      err: NodeJS.ErrnoException | null,
+      addressOrList: string | dns.LookupAddress[],
+      family?: number
+    ) => {
+      if (settled) return;
+      settled = true;
+      (callback as unknown as (e: NodeJS.ErrnoException | null, a: any, f?: number) => void)(
+        err,
+        addressOrList,
+        family
+      );
+    };
+
+    const wantAll =
+      typeof options === 'object' && options !== null && Boolean((options as dns.LookupAllOptions).all);
     const clean = String(hostname || '').trim();
     if (net.isIP(clean) === 4) {
       if (wantAll) {
-        (callback as unknown as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, [
-          { address: clean, family: 4 },
-        ]);
+        done(null, [{ address: clean, family: 4 }]);
       } else {
-        callback(null, clean, 4);
+        done(null, clean, 4);
       }
       return;
     }
 
-    void resolveHostToIpv4(clean).then((ip) => {
-      if (ip) {
-        if (wantAll) {
-          (callback as unknown as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, [
-            { address: ip, family: 4 },
-          ]);
-        } else {
-          callback(null, ip, 4);
+    const fallbackTimer = setTimeout(() => {
+      const err = new Error(`IPv4 DNS lookup timed out for ${clean}`) as NodeJS.ErrnoException;
+      err.code = 'ETIMEDOUT';
+      done(err, wantAll ? [] : '', 4);
+    }, IPV4_DNS_TIMEOUT_MS * 2 + 500);
+
+    resolveHostToIpv4(clean)
+      .then((ip) => {
+        clearTimeout(fallbackTimer);
+        if (settled) return;
+        if (ip) {
+          if (wantAll) {
+            done(null, [{ address: ip, family: 4 }]);
+          } else {
+            done(null, ip, 4);
+          }
+          return;
         }
-        return;
-      }
-      dns.lookup(hostname, { family: 4, all: wantAll } as any, callback as any);
-    });
+        try {
+          dns.lookup(hostname, { family: 4, all: wantAll } as any, (err, addr, fam) => {
+            done(err, addr as any, fam);
+          });
+        } catch (syncErr) {
+          done(syncErr as NodeJS.ErrnoException, wantAll ? [] : '', 4);
+        }
+      })
+      .catch((err) => {
+        clearTimeout(fallbackTimer);
+        done(err as NodeJS.ErrnoException, wantAll ? [] : '', 4);
+      });
   };
 }
 
@@ -239,7 +295,12 @@ class Ipv4PinnedHttpsProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri>
   ): Promise<net.Socket> {
     const rawHost = typeof opts.host === 'string' ? opts.host.trim() : '';
     if (rawHost && net.isIP(rawHost) === 0) {
-      const ipv4 = await resolveHostToIpv4(rawHost);
+      let ipv4: string | null = null;
+      try {
+        ipv4 = await withDnsTimeout(resolveHostToIpv4(rawHost), IPV4_DNS_TIMEOUT_MS);
+      } catch {
+        ipv4 = null;
+      }
       if (ipv4) {
         const nextOpts = {
           ...opts,

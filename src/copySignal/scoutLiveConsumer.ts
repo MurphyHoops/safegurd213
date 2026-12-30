@@ -22,6 +22,7 @@ import {
 import {
   clearApiRateLimit,
   isApiRateLimited,
+  isGatewayRateLimited,
   markApiRateLimited,
 } from '../utils/apiFetch';
 
@@ -150,7 +151,7 @@ class ScoutLiveConsumer {
       this.pollTimer = window.setInterval(() => {
         const hasEnabledScout = copySignalStore.getState().scouts.some((s) => s.enabled);
         const isIdle = !hasEnabledScout && this.activeSlotSymbols.size === 0 && this.hasConfirmedEmptyIdle;
-        if (isIdle && Date.now() - this.lastPollFinishedAt < IDLE_POLL_INTERVAL_MS) {
+        if (isIdle && (isGatewayRateLimited() || Date.now() - this.lastPollFinishedAt < IDLE_POLL_INTERVAL_MS)) {
           return;
         }
         void this.pollAndExecute();

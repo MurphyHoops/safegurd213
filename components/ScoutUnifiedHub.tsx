@@ -24,7 +24,12 @@ import {
 import { dualExchangeWsClient } from '../src/realtime/dualExchangeWsClient';
 import { scoutRealtimeEventBus } from '../src/realtime/scoutRealtimeEventBus';
 import { scoutSseClient } from '../src/realtime/scoutSseClient';
-import { formatFetchErrorMessage, resilientFetch } from '../src/utils/apiFetch';
+import {
+  formatFetchErrorMessage,
+  isGatewayRateLimited,
+  markGatewayRateLimited,
+  resilientFetch,
+} from '../src/utils/apiFetch';
 import { OkxWhitelistIpAlert } from './scout/OkxWhitelistIpAlert';
 import {
   ArchivedFollowTargetRecord,
@@ -170,7 +175,7 @@ const REPORT_429_MAX_COOLDOWN_MS = 60000;
 const REPORT_TRANSIENT_BASE_BACKOFF_MS = 5000;
 const REPORT_TRANSIENT_MAX_BACKOFF_MS = 25000;
 const REPORT_BANNER_FAIL_THRESHOLD = 2;
-const REPORT_POLL_INTERVAL_MS = 5000;
+const REPORT_POLL_INTERVAL_MS = 10000;
 const SSE_FRESH_SKIP_POLL_MS = 6000;
 
 function parseRetryAfterMs(resp: Response): number | null {
@@ -731,7 +736,7 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
       const isManual = Boolean(options?.manual);
       const isUrgent = Boolean(options?.urgent);
       const now = Date.now();
-      if (now < reportRateLimitUntilRef.current) {
+      if (now < reportRateLimitUntilRef.current || (!isManual && isGatewayRateLimited())) {
         return;
       }
       if (!isManual && !isUrgent && now < reportTransientBackoffUntilRef.current) {
@@ -883,11 +888,14 @@ export const ScoutUnifiedHub: React.FC<ScoutUnifiedHubProps> = ({
               REPORT_429_MAX_COOLDOWN_MS,
               REPORT_429_BASE_COOLDOWN_MS * Math.pow(2, Math.max(0, reportConsecutive429Ref.current - 1))
             );
-            const cooldownMs = Math.max(expCooldown, maxRetryAfterMs ?? 0);
+            const sharedCooldown = markGatewayRateLimited(null, REPORT_429_BASE_COOLDOWN_MS, REPORT_429_MAX_COOLDOWN_MS);
+            const cooldownMs = Math.max(expCooldown, maxRetryAfterMs ?? 0, sharedCooldown);
             reportRateLimitUntilRef.current = Date.now() + cooldownMs;
-            reportSyncErrorThrottled(
-              `获取后台监控状态触发限流 (HTTP 429)，已自动退避 ${Math.ceil(cooldownMs / 1000)}s 后恢复`
-            );
+            if (isManual || Date.now() - lastSyncErrorShownAtRef.current >= 25000) {
+              reportSyncErrorThrottled(
+                `获取后台监控状态触发限流 (HTTP 429)，已自动退避 ${Math.ceil(cooldownMs / 1000)}s 后恢复`
+              );
+            }
           } else if (monOk) {
             reportConsecutive429Ref.current = 0;
             reportRateLimitUntilRef.current = 0;

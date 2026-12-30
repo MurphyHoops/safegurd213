@@ -130,6 +130,7 @@ async function probeLocalBackendHealth(): Promise<boolean> {
           HEALTH_429_BASE_COOLDOWN_MS * Math.pow(2, Math.max(0, healthConsecutive429 - 1))
         );
         healthCooldownUntil = Date.now() + Math.max(expWait, retryAfter);
+        markGatewayRateLimited(resp, HEALTH_429_BASE_COOLDOWN_MS, HEALTH_429_MAX_COOLDOWN_MS);
         lastHealthProbeResult = true;
         return true;
       }
@@ -158,12 +159,53 @@ export interface ServerIpResult {
   rateLimited?: boolean;
 }
 
+const GATEWAY_429_BASE_COOLDOWN_MS = 15000;
+const GATEWAY_429_MAX_COOLDOWN_MS = 60000;
+let gatewayCooldownUntil = 0;
+let gatewayConsecutive429 = 0;
+
+export function getGatewayRateLimitRemainingMs(): number {
+  return gatewayCooldownUntil > Date.now() ? gatewayCooldownUntil - Date.now() : 0;
+}
+
+export function isGatewayRateLimited(): boolean {
+  return getGatewayRateLimitRemainingMs() > 0;
+}
+
+export function markGatewayRateLimited(
+  resp?: Response | null,
+  baseMs = GATEWAY_429_BASE_COOLDOWN_MS,
+  maxMs = GATEWAY_429_MAX_COOLDOWN_MS
+): number {
+  const now = Date.now();
+  // 短窗口内并发触发的多个 429 合并计为同一波，避免瞬间把退避拉满到上限
+  if (gatewayCooldownUntil > now + 2000 && !resp?.headers?.get?.('Retry-After')) {
+    return gatewayCooldownUntil - now;
+  }
+  gatewayConsecutive429 += 1;
+  const retryAfter = resp ? parseRetryAfterMs(resp, maxMs) ?? 0 : 0;
+  const expWait = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, gatewayConsecutive429 - 1)));
+  const jitter = Math.floor(Math.random() * 1000);
+  const waitMs = Math.max(expWait, retryAfter) + jitter;
+  gatewayCooldownUntil = Math.max(gatewayCooldownUntil, now + waitMs);
+  return gatewayCooldownUntil - now;
+}
+
+export function clearGatewayRateLimit(): void {
+  if (gatewayCooldownUntil > Date.now()) {
+    return;
+  }
+  gatewayConsecutive429 = 0;
+  gatewayCooldownUntil = 0;
+}
+
 const apiCooldownUntilByScope = new Map<string, number>();
 const apiConsecutive429ByScope = new Map<string, number>();
 
 export function getApiRateLimitRemainingMs(scope: string): number {
-  const until = apiCooldownUntilByScope.get(scope) || 0;
-  return until > Date.now() ? until - Date.now() : 0;
+  const scopedUntil = apiCooldownUntilByScope.get(scope) || 0;
+  const effectiveUntil = Math.max(scopedUntil, gatewayCooldownUntil);
+  return effectiveUntil > Date.now() ? effectiveUntil - Date.now() : 0;
 }
 
 export function isApiRateLimited(scope: string): boolean {
@@ -184,12 +226,14 @@ export function markApiRateLimited(
   const jitter = Math.floor(Math.random() * 1000);
   const waitMs = Math.max(expWait, retryAfter) + jitter;
   apiCooldownUntilByScope.set(scope, Date.now() + waitMs);
-  return waitMs;
+  markGatewayRateLimited(resp, Math.min(baseMs, GATEWAY_429_BASE_COOLDOWN_MS), Math.min(maxMs, GATEWAY_429_MAX_COOLDOWN_MS));
+  return Math.max(waitMs, getGatewayRateLimitRemainingMs());
 }
 
 export function clearApiRateLimit(scope: string): void {
   apiConsecutive429ByScope.delete(scope);
   apiCooldownUntilByScope.delete(scope);
+  clearGatewayRateLimit();
 }
 
 const SERVER_IP_CACHE_TTL_MS = 45000;

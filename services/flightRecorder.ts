@@ -7,6 +7,12 @@
  * 3. 维持 1 秒高频心跳包 (/api/telemetry/heartbeat)，供服务端看门狗检测 Renderer 无响应或暴毙
  */
 
+import {
+  clearGatewayRateLimit,
+  isGatewayRateLimited,
+  markGatewayRateLimited,
+} from '../src/utils/apiFetch';
+
 export interface FlightAction {
   id: string;
   timestamp: number;
@@ -17,8 +23,10 @@ export interface FlightAction {
 
 const MAX_RING_BUFFER = 50;
 const FLIGHT_RECORDER_STORAGE_KEY = 'SAVIOR_FLIGHT_RECORDER';
+const REMOTE_ACTION_MIN_GAP_MS = 1500;
 let flightBuffer: FlightAction[] = [];
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let lastRemoteActionPushAt = 0;
 const throttledActionTimestamps = new Map<string, number>();
 
 // 初始化读取
@@ -79,8 +87,14 @@ export const recordFlightAction = (actionType: string, details: string | object)
     // 异步防抖写 LocalStorage，绝不阻塞当前计算主线程
     scheduleFlightBufferPersist();
 
-    // 异步非阻塞推送到服务端遥测接口（429 冷却期内仅保留本地缓冲）
-    if (Date.now() >= telemetryCooldownUntil) {
+    // 异步非阻塞推送到服务端遥测接口（429 冷却期内与高频突发窗口仅保留本地缓冲，避免打满网关）
+    const nowTs = Date.now();
+    if (
+      nowTs >= telemetryCooldownUntil &&
+      !isGatewayRateLimited() &&
+      nowTs - lastRemoteActionPushAt >= REMOTE_ACTION_MIN_GAP_MS
+    ) {
+      lastRemoteActionPushAt = nowTs;
       fetch('/api/telemetry/flight-recorder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -141,7 +155,7 @@ export const clearFlightBuffer = () => {
 /**
  * 高频心跳定时器（每 1000ms 触发一次）
  */
-const HEARTBEAT_INTERVAL_MS = 10000;
+const HEARTBEAT_INTERVAL_MS = 20000;
 const HEARTBEAT_BOOT_DELAY_MS = 4000;
 const HEARTBEAT_429_BASE_MS = 15000;
 const HEARTBEAT_429_MAX_MS = 60000;
@@ -177,16 +191,18 @@ const noteTelemetry429 = (resp?: Response | null) => {
   );
   const jitter = Math.floor(Math.random() * 1000);
   telemetryCooldownUntil = Date.now() + Math.max(expWait, retryAfter) + jitter;
+  markGatewayRateLimited(resp, HEARTBEAT_429_BASE_MS, HEARTBEAT_429_MAX_MS);
 };
 
 const resetTelemetry429 = () => {
   telemetryConsecutive429 = 0;
   telemetryCooldownUntil = 0;
+  clearGatewayRateLimit();
 };
 
 const sendHeartbeatPauseSignal = () => {
   flushFlightBufferToStorage();
-  if (Date.now() < telemetryCooldownUntil) return;
+  if (Date.now() < telemetryCooldownUntil || isGatewayRateLimited()) return;
   try {
     const payload = JSON.stringify({ timestamp: Date.now(), paused: true });
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -217,7 +233,7 @@ export const startHeartbeatWatchdog = () => {
       if (typeof document !== 'undefined' && document.hidden) {
         return;
       }
-      if (now < telemetryCooldownUntil) {
+      if (now < telemetryCooldownUntil || isGatewayRateLimited()) {
         return;
       }
       // 🛡️ 防止同源 HTTP 连接池排队导致 isHeartbeatInFlight 长期锁死：超过 12s 自动破锁重发

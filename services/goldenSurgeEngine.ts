@@ -1,4 +1,4 @@
-// 黄金涨跌幅瞬时开仓 - 核心判定与防重入引擎
+// 瞬时开仓 - 核心判定与防重入引擎
 // 注意：严格独立模块，不修改 @LOCKED 核心策略与原有开仓底层
 
 export type OpenSide = 'LONG' | 'SHORT';
@@ -408,7 +408,7 @@ export class GoldenSurgeTriggerEngine {
     this.inflightKeys.add(klineKey);
     try {
       const signedPct = `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`;
-      const reason = `黄金涨跌幅瞬时开仓 [${tf}] 实时涨跌 ${signedPct}（阈值 ±${threshold}%）`;
+      const reason = `瞬时开仓 [${tf}] 实时涨跌 ${signedPct}（阈值 ±${threshold}%）`;
       const ok = await ctx.onTriggerOpen({
         symbol,
         side,

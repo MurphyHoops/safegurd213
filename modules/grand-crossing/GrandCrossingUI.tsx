@@ -74,14 +74,7 @@ const DEFAULT_CONFIG: List2Config = {
     regimeMode: 'auto',
     oiChange1hThresholdPct: 3.0,
     fundingRateThresholdPct: 0.025,
-    ema20FilterMode: 'pullback_ema10',
-    requireAntAccumulation: false,
-    antLookbackBars: 16,
-    antMinRSquared: 0.70,
-    antMinTakerImbalancePct: 54,
-    antMinSlopePct: 1.5,
-    antMaxSlopePct: 7.0,
-    antMinAvgTurnoverPerMinU: 5000
+    ema20FilterMode: 'pullback_ema10'
 };
 
 export const GrandCrossingModule: React.FC<Props> = ({ 

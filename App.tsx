@@ -19,7 +19,8 @@ import { BackgroundTimer } from './services/backgroundTask';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { usePersistedState } from './hooks/usePersistedState';
 import { binanceWs } from './services/binanceWs';
-import { normalizeSymbol, resolvePrice, isMajorCoin, isMemeScaledCoin } from './services/symbolUtils';
+import { okxPublicWs } from './services/okxPublicWs';
+import { normalizeSymbol, normalizePriceKey, resolvePrice, isMajorCoin, isMemeScaledCoin } from './services/symbolUtils';
 import { priceRegistry } from './services/priceRegistry';
 import { browserKeepAlive } from './services/browserKeepAlive';
 import { positionKlineStore } from './services/positionKlineStore';
@@ -101,7 +102,9 @@ import {
     clearApiRateLimit,
     fetchServerIpShared,
     isApiRateLimited,
+    isGatewayRateLimited,
     markApiRateLimited,
+    markGatewayRateLimited,
     parseRetryAfterMs,
     resilientFetch
 } from './src/utils/apiFetch';
@@ -360,21 +363,35 @@ const AppContent: React.FC = () => {
     const logsPendingRef = useRef<LogEntry[]>([]);
     const lastLogUpdateRef = useRef<number>(0);
     const logBufferTimerRef = useRef<any>(null);
+    const logDiskQueueRef = useRef<Array<{ timestamp: number; type: LogEntry['type']; message: string; category?: string; chainId?: string }>>([]);
+    const logDiskFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    // 🛡️ [STREAM LOG TO DISK]: 异步流式持久化到后台磁盘 trading_audit.log，解除渲染进程常驻内存负担
-    const streamLogToDisk = useCallback((entry: LogEntry) => {
+    const flushLogDiskQueue = useCallback((useBeacon = false) => {
+        if (logDiskFlushTimerRef.current !== null) {
+            clearTimeout(logDiskFlushTimerRef.current);
+            logDiskFlushTimerRef.current = null;
+        }
+        if (logDiskQueueRef.current.length === 0) return;
+        if (isApiRateLimited('logger-stream')) {
+            // 429 冷却期内仅保留最近 50 条待落盘，避免无界增长与重复刺激网关
+            if (logDiskQueueRef.current.length > 50) {
+                logDiskQueueRef.current = logDiskQueueRef.current.slice(-50);
+            }
+            return;
+        }
+        const batch = logDiskQueueRef.current.splice(0, logDiskQueueRef.current.length);
         try {
-            if (typeof fetch !== 'undefined' && !isApiRateLimited('logger-stream')) {
+            const payload = JSON.stringify(batch);
+            if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+                const blob = new Blob([payload], { type: 'application/json' });
+                navigator.sendBeacon('/api/logger/stream', blob);
+                return;
+            }
+            if (typeof fetch !== 'undefined') {
                 fetch('/api/logger/stream', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        timestamp: entry.timestamp instanceof Date ? entry.timestamp.getTime() : Date.now(),
-                        type: entry.type,
-                        message: entry.message,
-                        category: entry.category,
-                        chainId: entry.chainId
-                    })
+                    body: payload
                 })
                     .then((res) => {
                         if (res.status === 429) {
@@ -387,6 +404,43 @@ const AppContent: React.FC = () => {
             }
         } catch (_) {}
     }, []);
+
+    useEffect(() => {
+        const handleFlushOnExit = () => flushLogDiskQueue(true);
+        window.addEventListener('pagehide', handleFlushOnExit);
+        window.addEventListener('beforeunload', handleFlushOnExit);
+        return () => {
+            window.removeEventListener('pagehide', handleFlushOnExit);
+            window.removeEventListener('beforeunload', handleFlushOnExit);
+            flushLogDiskQueue(false);
+        };
+    }, [flushLogDiskQueue]);
+
+    // 🛡️ [STREAM LOG TO DISK]: 微批次合并异步落盘到后台磁盘 trading_audit.log（2s 或满 10 条发 1 次，避免突发日志打满网关 429）
+    const streamLogToDisk = useCallback((entry: LogEntry) => {
+        try {
+            logDiskQueueRef.current.push({
+                timestamp: entry.timestamp instanceof Date ? entry.timestamp.getTime() : Date.now(),
+                type: entry.type,
+                message: entry.message,
+                category: entry.category,
+                chainId: entry.chainId
+            });
+            if (logDiskQueueRef.current.length > 100) {
+                logDiskQueueRef.current = logDiskQueueRef.current.slice(-100);
+            }
+            if (logDiskQueueRef.current.length >= 10 && !isApiRateLimited('logger-stream')) {
+                flushLogDiskQueue(false);
+                return;
+            }
+            if (logDiskFlushTimerRef.current === null) {
+                logDiskFlushTimerRef.current = setTimeout(() => {
+                    logDiskFlushTimerRef.current = null;
+                    flushLogDiskQueue(false);
+                }, 2000);
+            }
+        } catch (_) {}
+    }, [flushLogDiskQueue]);
 
     const updateLogsFromBuffer = useCallback(() => {
         if (logsPendingRef.current.length === 0) return;
@@ -1584,12 +1638,35 @@ const AppContent: React.FC = () => {
                 }
             }
 
-            // 4. THROTTLE UI UPDATE: Max 1 time per second (1000ms) when visible, 5000ms when hidden
-            // 后台逻辑线程 (simulatorRef.updateRealPrices / tick) 已在上一步全速更新，此处仅节流根组件 UI 广播以降低 GC 抖动与全树重渲染压力
+            // 4. THROTTLE UI UPDATE: Max ~3.3Hz (300ms) when visible, 5000ms when hidden
+            // 后台逻辑线程 (simulatorRef.updateRealPrices / tick) 已在上一步全速更新，此处仅节流根组件 UI 广播以兼顾实时性与低 GC 抖动
             const now = Date.now();
             const isTabHidden = typeof document !== 'undefined' && document.hidden;
-            const throttleLimit = isTabHidden ? 5000 : 1000;
+            const throttleLimit = isTabHidden ? 5000 : 300;
             if (Object.keys(normalized).length > 0 && now - lastUiUpdateRef.current > throttleLimit) {
+                lastUiUpdateRef.current = now;
+                const schedule = typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame : (fn: () => void) => setTimeout(fn, 0);
+                schedule(() => {
+                    setRealPrices({ ...priceBufferRef.current });
+                });
+            }
+        });
+
+        // OKX public real-time ticker broadcast (strictly isolated under OKX: namespace in priceBufferRef)
+        const unsubscribeOkxPrices = okxPublicWs.subscribe((okxPrices) => {
+            let added = false;
+            for (const s in okxPrices) {
+                const okxKey = normalizePriceKey(s, 'OKX');
+                if (okxKey && okxPrices[s] > 0) {
+                    priceBufferRef.current[okxKey] = okxPrices[s];
+                    added = true;
+                }
+            }
+            if (!added) return;
+            const now = Date.now();
+            const isTabHidden = typeof document !== 'undefined' && document.hidden;
+            const throttleLimit = isTabHidden ? 5000 : 300;
+            if (now - lastUiUpdateRef.current > throttleLimit) {
                 lastUiUpdateRef.current = now;
                 const schedule = typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame : (fn: () => void) => setTimeout(fn, 0);
                 schedule(() => {
@@ -1664,20 +1741,40 @@ const AppContent: React.FC = () => {
             }
             if (networkHealthDebounceTimer) clearTimeout(networkHealthDebounceTimer);
             unsubscribePrices();
+            unsubscribeOkxPrices();
             unsubscribeMarkPrices();
             unsubscribeStatus();
         };
     }, []);
 
     // --- VIP DEDICATED WEBSOCKET STREAMS FOR ACTIVE POSITIONS ---
-    const activeSymbolsKey = React.useMemo(() => {
-        return combinedPositions.map(p => p.symbol).filter(Boolean).sort().join(',');
+    const activeBinanceSymbolsKey = React.useMemo(() => {
+        return combinedPositions
+            .filter(p => p.exchange !== 'OKX')
+            .map(p => p.symbol)
+            .filter(Boolean)
+            .sort()
+            .join(',');
+    }, [combinedPositions]);
+
+    const activeOkxSymbolsKey = React.useMemo(() => {
+        return combinedPositions
+            .filter(p => p.exchange === 'OKX')
+            .map(p => p.symbol)
+            .filter(Boolean)
+            .sort()
+            .join(',');
     }, [combinedPositions]);
 
     useEffect(() => {
-        const symbols = activeSymbolsKey ? activeSymbolsKey.split(',') : [];
+        const symbols = activeBinanceSymbolsKey ? activeBinanceSymbolsKey.split(',') : [];
         binanceWs.syncActivePositions(symbols);
-    }, [activeSymbolsKey]);
+    }, [activeBinanceSymbolsKey]);
+
+    useEffect(() => {
+        const symbols = activeOkxSymbolsKey ? activeOkxSymbolsKey.split(',') : [];
+        okxPublicWs.syncSymbols(symbols);
+    }, [activeOkxSymbolsKey]);
 
     // --- AUTO-MIGRATION FOR NEW DEFAULTS (One-time check) ---
     useEffect(() => {
@@ -3302,13 +3399,16 @@ const AppContent: React.FC = () => {
         let isSyncingOkx = false;
         let lastOkxRestSyncAt = 0;
 
+        let okxRateLimitBackoffUntil = 0;
+
         const fetchOkxState = async (): Promise<boolean> => {
             if (isSyncingOkx) return false;
+            if (Date.now() < okxRateLimitBackoffUntil || isGatewayRateLimited()) return false;
             isSyncingOkx = true;
             const reqStartedAt = Date.now();
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000);
             try {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 10000);
                 const resp = await fetch("/api/okx/account", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -3320,10 +3420,15 @@ const AppContent: React.FC = () => {
                     }),
                     signal: controller.signal
                 });
-                clearTimeout(timeout);
+                if (resp.status === 429) {
+                    const waitMs = markGatewayRateLimited(resp, 15000, 60000);
+                    okxRateLimitBackoffUntil = Date.now() + waitMs;
+                    return false;
+                }
                 if (!resp.ok) return false;
                 const data = await resp.json().catch(() => null);
                 if (!data || !data.success) return false;
+                okxRateLimitBackoffUntil = 0;
                 lastOkxRestSyncAt = Date.now();
 
                 const okxBalance = typeof data.marginBalance === 'number' ? data.marginBalance : 0;
@@ -3394,6 +3499,7 @@ const AppContent: React.FC = () => {
                 // Silent background catch for OKX polling
                 return false;
             } finally {
+                clearTimeout(timeout);
                 isSyncingOkx = false;
             }
         };
@@ -6853,7 +6959,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             const curScouts = copySignalStore.getState().scouts;
             if (!curScouts.some((s) => s.enabled)) return;
             const now = Date.now();
-            if (bgMonitorInFlight || now < bgMonitorCooldownUntil || now - bgMonitorLastAt < 2500) {
+            if (bgMonitorInFlight || now < bgMonitorCooldownUntil || isGatewayRateLimited() || now - bgMonitorLastAt < 2500) {
                 return;
             }
             if (bgMonitorLastSseAt > 0 && now - bgMonitorLastSseAt < 6000) {
@@ -6916,8 +7022,9 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
         });
         const bgMonitorIngestTimer = window.setInterval(() => {
             if (typeof document !== 'undefined' && document.hidden) return;
+            if (isGatewayRateLimited()) return;
             fetchAndIngestBackendMonitorState();
-        }, 12000);
+        }, 20000);
 
         // 启动时错峰延迟同步开启中的侦察兵至服务端采集器，避免更新/重启首帧请求风暴触发 HTTP 429
         const runBootScoutSync = () => {
@@ -8097,7 +8204,7 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
             // 🛡️ 服务端物理磁盘双轨落盘备份 (/data/positions.json)
             // 仅当持仓变化（或每 30 秒心跳同步一次活跃持仓），以及持仓归零未同步时同步服务端，减少无效全量序列化
             const posDirtyForDaemon = currentPosList !== lastSavedDaemonPositions || (currentPosList.length > 0 && now - lastDaemonSyncAt > 30000);
-            if ((currentPosList.length > 0 && posDirtyForDaemon) || (currentPosList.length === 0 && !lastSyncedDaemonEmpty)) {
+            if (!isGatewayRateLimited() && ((currentPosList.length > 0 && posDirtyForDaemon) || (currentPosList.length === 0 && !lastSyncedDaemonEmpty))) {
                 lastSavedDaemonPositions = currentPosList;
                 lastDaemonSyncAt = now;
                 lastSyncedDaemonEmpty = currentPosList.length === 0;
@@ -8110,6 +8217,11 @@ const [manuallyClosedSymbols, setManuallyClosedSymbols] = useState<Set<string>>(
                             data: currentPosList,
                             clearedAt: currentPosList.length === 0 ? now : undefined
                         })
+                    }).then((res) => {
+                        if (res.status === 429) {
+                            markGatewayRateLimited(res, 15000, 60000);
+                            lastSavedDaemonPositions = null;
+                        }
                     }).catch(() => {});
                 } catch (_) {}
             }

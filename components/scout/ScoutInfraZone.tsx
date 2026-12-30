@@ -360,19 +360,35 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
       }
       setExecTestState((prev) => ({ ...prev, BINANCE: { testing: true } }));
       const start = Date.now();
+      const timeoutMs = 14000;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timedOut = false;
+      const timeoutTimer = controller
+        ? window.setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : null;
       try {
-        const resp = await fetch('/api/binance/validate-and-balance', {
+        const targetUrl =
+          typeof window !== 'undefined' &&
+          (window.location.protocol === 'file:' || !window.location.origin.startsWith('http'))
+            ? 'http://127.0.0.1:3000/api/binance/validate-and-balance'
+            : '/api/binance/validate-and-balance';
+        const resp = await fetch(targetUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ apiKey, apiSecret, force: true }),
+          ...(controller ? { signal: controller.signal } : {}),
         });
         const data = await resp.json().catch(() => null);
         const ms = Date.now() - start;
         if (resp.ok && data?.success) {
           const bal = Number(data.availableBalance ?? data.totalWalletBalance ?? data.balance ?? 0);
+          const fallbackNote = data.usedDirectFallback ? ' · 代理异常已回退直连' : '';
           const text = `连通成功 (${ms}ms) · 可用余额 ${
             Number.isFinite(bal) ? bal.toFixed(2) : '--'
-          } USDT`;
+          } USDT${fallbackNote}`;
           setExecTestState((prev) => ({ ...prev, BINANCE: { testing: false, ok: true, text } }));
           showToast('success', `币安执行主账户 ${text}`);
         } else {
@@ -384,8 +400,13 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
           showToast('error', `币安主账户连通失败：${errText}`);
         }
       } catch (err: any) {
-        const msg = err?.message || '网络异常';
+        const msg =
+          timedOut || err?.name === 'AbortError'
+            ? `币安主账户校验超时 (${Math.round(timeoutMs / 1000)}秒)，请检查网络/代理或本地服务状态`
+            : err?.message || '网络异常';
         setExecTestState((prev) => ({ ...prev, BINANCE: { testing: false, ok: false, text: msg } }));
+      } finally {
+        if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
       }
       return;
     }
@@ -402,8 +423,22 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
     }
     setExecTestState((prev) => ({ ...prev, OKX: { testing: true } }));
     const start = Date.now();
+    const timeoutMs = 14000;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    const timeoutTimer = controller
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
     try {
-      const resp = await fetch('/api/okx/account', {
+      const targetUrl =
+        typeof window !== 'undefined' &&
+        (window.location.protocol === 'file:' || !window.location.origin.startsWith('http'))
+          ? 'http://127.0.0.1:3000/api/okx/account'
+          : '/api/okx/account';
+      const resp = await fetch(targetUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -412,14 +447,16 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
           passphrase,
           isSimulated: Boolean(systemSettings?.okxSimulated),
         }),
+        ...(controller ? { signal: controller.signal } : {}),
       });
       const data = await resp.json().catch(() => null);
       const ms = Date.now() - start;
       if (resp.ok && data?.success) {
         const bal = Number(data.availableBalance ?? data.walletBalance ?? 0);
+        const fallbackNote = data.usedDirectFallback ? ' · 代理异常已回退直连' : '';
         const text = `连通成功 (${ms}ms) · 可用余额 ${
           Number.isFinite(bal) ? bal.toFixed(2) : '--'
-        } USDT${systemSettings?.okxSimulated ? ' (模拟盘)' : ''}`;
+        } USDT${systemSettings?.okxSimulated ? ' (模拟盘)' : ''}${fallbackNote}`;
         setExecTestState((prev) => ({ ...prev, OKX: { testing: false, ok: true, text } }));
         showToast('success', `欧易执行主账户 ${text}`);
       } else {
@@ -437,8 +474,13 @@ export const ScoutInfraZone: React.FC<ScoutInfraZoneProps> = ({
         showToast('error', `欧易主账户连通失败：${errText}`);
       }
     } catch (err: any) {
-      const msg = err?.message || '网络异常';
+      const msg =
+        timedOut || err?.name === 'AbortError'
+          ? `欧易主账户校验超时 (${Math.round(timeoutMs / 1000)}秒)，请检查网络/代理或本地服务状态`
+          : err?.message || '网络异常';
       setExecTestState((prev) => ({ ...prev, OKX: { testing: false, ok: false, text: msg } }));
+    } finally {
+      if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
     }
   };
 

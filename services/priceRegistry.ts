@@ -1,4 +1,4 @@
-import { normalizeSymbol, formatPrice } from './symbolUtils';
+import { normalizeSymbol, normalizePriceKey, formatPrice, type PriceExchange } from './symbolUtils';
 
 type Unsubscribe = () => void;
 
@@ -65,19 +65,82 @@ class PriceRegistry {
         return this.cachedPricesCopy;
     }
     
-    public updatePrices(newPrices: Record<string, number>) {
+    private splitKey(rawKey: string): { prefix: string; sym: string } {
+        if (rawKey.startsWith('OKX:')) {
+            return { prefix: 'OKX:', sym: rawKey.slice(4) };
+        }
+        return { prefix: '', sym: rawKey };
+    }
+
+    private renderPnlEntry(entry: PnlRegEntry, targetPrice: number) {
+        const isLong = entry.side === 'LONG';
+
+        // Detect and fix 1000x scale mismatch between entryPrice and targetPrice
+        let calcPrice = targetPrice;
+        if (entry.entryPrice > 0 && targetPrice > 0) {
+            const ratio = targetPrice / entry.entryPrice;
+            if (ratio > 500) calcPrice = targetPrice / 1000;
+            else if (ratio < 0.002) calcPrice = targetPrice * 1000;
+        }
+
+        const diff = isLong ? calcPrice - entry.entryPrice : entry.entryPrice - calcPrice;
+
+        if (entry.isPct) {
+            let pnlPct = 0;
+            if (entry.entryPrice > 0) {
+                pnlPct = (diff / entry.entryPrice) * 100;
+            }
+            if (!isFinite(pnlPct)) pnlPct = 0;
+
+            const text = `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`;
+            if (entry.element.textContent !== text) {
+                entry.element.textContent = text;
+                if (pnlPct >= 0) {
+                    if (!entry.element.classList.contains('text-emerald-500')) {
+                        entry.element.classList.remove('text-red-500', 'text-red-400');
+                        entry.element.classList.add('text-emerald-500');
+                    }
+                } else {
+                    if (!entry.element.classList.contains('text-red-500')) {
+                        entry.element.classList.remove('text-emerald-500', 'text-emerald-400');
+                        entry.element.classList.add('text-red-500');
+                    }
+                }
+            }
+        } else {
+            const pnlVal = diff * entry.amount;
+            const text = `${pnlVal >= 0 ? '+' : ''}${pnlVal.toFixed(2)}`;
+            if (entry.element.textContent !== text) {
+                entry.element.textContent = text;
+                if (pnlVal >= 0) {
+                    if (!entry.element.classList.contains('text-emerald-400')) {
+                        entry.element.classList.remove('text-red-400', 'text-red-500');
+                        entry.element.classList.add('text-emerald-400', 'font-bold');
+                    }
+                } else {
+                    if (!entry.element.classList.contains('text-red-400')) {
+                        entry.element.classList.remove('text-emerald-400', 'text-emerald-500');
+                        entry.element.classList.add('text-red-400', 'font-bold');
+                    }
+                }
+            }
+        }
+    }
+
+    public updatePrices(newPrices: Record<string, number>, exchange: PriceExchange = 'BINANCE') {
         let hasChanges = false;
         
         for (const rawSymbol in newPrices) {
             const price = newPrices[rawSymbol];
             if (price === undefined || isNaN(price) || price <= 0) continue;
 
-            const symbol = normalizeSymbol(rawSymbol);
-            const prevPrice = this.prices[symbol];
+            const key = normalizePriceKey(rawSymbol, exchange);
+            if (!key) continue;
+            const prevPrice = this.prices[key];
             if (prevPrice !== price) {
-                this.prices[symbol] = price;
+                this.prices[key] = price;
                 hasChanges = true;
-                this.pendingDomUpdates[symbol] = { price, prevPrice };
+                this.pendingDomUpdates[key] = { price, prevPrice };
             }
         }
 
@@ -127,15 +190,16 @@ class PriceRegistry {
         const updates = this.pendingDomUpdates;
         this.pendingDomUpdates = {};
 
-        for (const symbol in updates) {
-            const { price, prevPrice } = updates[symbol];
+        for (const key in updates) {
+            const { price, prevPrice } = updates[key];
+            const { prefix, sym } = this.splitKey(key);
 
-            // Define aliases for broadcasting (e.g., PEPE <-> 1000PEPE)
-            const aliases: { sym: string; price: number }[] = [{ sym: symbol, price }];
-            if (symbol.startsWith('1000')) {
-                aliases.push({ sym: symbol.replace(/^1000/, ''), price: price / 1000 });
+            // Define aliases scoped strictly within the same exchange namespace (e.g., OKX:PEPE <-> OKX:1000PEPE)
+            const aliases: { sym: string; price: number }[] = [{ sym: key, price }];
+            if (sym.startsWith('1000')) {
+                aliases.push({ sym: `${prefix}${sym.replace(/^1000/, '')}`, price: price / 1000 });
             } else {
-                aliases.push({ sym: '1000' + symbol, price: price * 1000 });
+                aliases.push({ sym: `${prefix}1000${sym}`, price: price * 1000 });
             }
 
             for (const alias of aliases) {
@@ -191,58 +255,7 @@ class PriceRegistry {
                                 pnlEntries.delete(entry);
                                 return;
                             }
-                            const isLong = entry.side === 'LONG';
-                            
-                            // Detect and fix 1000x scale mismatch between entryPrice and targetPrice
-                            let calcPrice = targetPrice;
-                            if (entry.entryPrice > 0 && targetPrice > 0) {
-                                const ratio = targetPrice / entry.entryPrice;
-                                if (ratio > 500) calcPrice = targetPrice / 1000;
-                                else if (ratio < 0.002) calcPrice = targetPrice * 1000;
-                            }
-
-                            const diff = isLong ? calcPrice - entry.entryPrice : entry.entryPrice - calcPrice;
-                            
-                            if (entry.isPct) {
-                                let pnlPct = 0;
-                                if (entry.entryPrice > 0) {
-                                    pnlPct = (diff / entry.entryPrice) * 100;
-                                }
-                                if (!isFinite(pnlPct)) pnlPct = 0;
-                                
-                                const text = `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`;
-                                if (entry.element.textContent !== text) {
-                                    entry.element.textContent = text;
-                                    if (pnlPct >= 0) {
-                                        if (!entry.element.classList.contains('text-emerald-500')) {
-                                            entry.element.classList.remove('text-red-500', 'text-red-400');
-                                            entry.element.classList.add('text-emerald-500');
-                                        }
-                                    } else {
-                                        if (!entry.element.classList.contains('text-red-500')) {
-                                            entry.element.classList.remove('text-emerald-500', 'text-emerald-400');
-                                            entry.element.classList.add('text-red-500');
-                                        }
-                                    }
-                                }
-                            } else {
-                                const pnlVal = diff * entry.amount;
-                                const text = `${pnlVal >= 0 ? '+' : ''}${pnlVal.toFixed(2)}`;
-                                if (entry.element.textContent !== text) {
-                                    entry.element.textContent = text;
-                                    if (pnlVal >= 0) {
-                                        if (!entry.element.classList.contains('text-emerald-400')) {
-                                            entry.element.classList.remove('text-red-400', 'text-red-500');
-                                            entry.element.classList.add('text-emerald-400', 'font-bold');
-                                        }
-                                    } else {
-                                        if (!entry.element.classList.contains('text-red-400')) {
-                                            entry.element.classList.remove('text-emerald-400', 'text-emerald-500');
-                                            entry.element.classList.add('text-red-400', 'font-bold');
-                                        }
-                                    }
-                                }
-                            }
+                            this.renderPnlEntry(entry, targetPrice);
                         } catch (err) {
                             // Ignore silent errors for unmounted or stale components
                         }
@@ -255,22 +268,25 @@ class PriceRegistry {
         }
     }
 
-    public forceUpdatePrice(symbol: string, price: number) {
-        const cleanSymbol = normalizeSymbol(symbol);
-        this.updatePrices({ [cleanSymbol]: price });
+    public forceUpdatePrice(symbol: string, price: number, exchange: PriceExchange = 'BINANCE') {
+        const key = normalizePriceKey(symbol, exchange);
+        if (!key) return;
+        this.updatePrices({ [key]: price });
     }
 
-    public getPrice(symbol: string): number | undefined {
-        const cleanSymbol = normalizeSymbol(symbol);
-        if (this.prices[cleanSymbol] !== undefined) return this.prices[cleanSymbol];
+    public getPrice(symbol: string, exchange?: PriceExchange): number | undefined {
+        const key = normalizePriceKey(symbol, exchange);
+        if (!key) return undefined;
+        if (this.prices[key] !== undefined) return this.prices[key];
         
-        // Try simple scaling aliases
-        if (cleanSymbol.startsWith('1000')) {
-            const base = cleanSymbol.replace(/^1000/, '');
-            if (this.prices[base] !== undefined) return this.prices[base] * 1000;
+        // Try simple scaling aliases strictly within the same exchange namespace
+        const { prefix, sym } = this.splitKey(key);
+        if (sym.startsWith('1000')) {
+            const baseKey = `${prefix}${sym.replace(/^1000/, '')}`;
+            if (this.prices[baseKey] !== undefined) return this.prices[baseKey] * 1000;
         } else {
-            const scaled = '1000' + cleanSymbol;
-            if (this.prices[scaled] !== undefined) return this.prices[scaled] / 1000;
+            const scaledKey = `${prefix}1000${sym}`;
+            if (this.prices[scaledKey] !== undefined) return this.prices[scaledKey] / 1000;
         }
         
         return undefined;
@@ -281,7 +297,7 @@ class PriceRegistry {
         element: HTMLElement,
         options: { decimals?: number; prefix?: string; suffix?: string; flashColor?: boolean } = {}
     ): Unsubscribe {
-        const cleanSymbol = normalizeSymbol(symbol);
+        const cleanSymbol = normalizePriceKey(symbol);
         if (!this.priceElements.has(cleanSymbol)) {
             this.priceElements.set(cleanSymbol, new Set());
         }
@@ -319,7 +335,7 @@ class PriceRegistry {
         element: HTMLElement,
         options: { entryPrice: number; amount: number; side: 'LONG' | 'SHORT'; isPct: boolean }
     ): Unsubscribe {
-        const cleanSymbol = normalizeSymbol(symbol);
+        const cleanSymbol = normalizePriceKey(symbol);
         if (!this.pnlElements.has(cleanSymbol)) {
             this.pnlElements.set(cleanSymbol, new Set());
         }
@@ -337,39 +353,7 @@ class PriceRegistry {
         // Render initial PnL if available (Zero Reflow with textContent)
         const lastPrice = this.getPrice(cleanSymbol);
         if (lastPrice !== undefined && !isNaN(lastPrice)) {
-            const isLong = entry.side === 'LONG';
-            
-            // Detect and fix 1000x scale mismatch
-            let calcPrice = lastPrice;
-            if (entry.entryPrice > 0 && lastPrice > 0) {
-                const ratio = lastPrice / entry.entryPrice;
-                if (ratio > 500) calcPrice = lastPrice / 1000;
-                else if (ratio < 0.002) calcPrice = lastPrice * 1000;
-            }
-
-            const diff = isLong ? calcPrice - entry.entryPrice : entry.entryPrice - calcPrice;
-            
-            if (entry.isPct) {
-                const pnlPct = entry.entryPrice > 0 ? (diff / entry.entryPrice) * 100 : 0;
-                element.textContent = `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`;
-                if (pnlPct >= 0) {
-                    element.classList.remove('text-red-500', 'text-red-400');
-                    element.classList.add('text-emerald-500');
-                } else {
-                    element.classList.remove('text-emerald-500', 'text-emerald-400');
-                    element.classList.add('text-red-500');
-                }
-            } else {
-                const pnlVal = diff * entry.amount;
-                element.textContent = `${pnlVal >= 0 ? '+' : ''}${pnlVal.toFixed(2)}`;
-                if (pnlVal >= 0) {
-                    element.classList.remove('text-red-400', 'text-red-500');
-                    element.classList.add('text-emerald-400', 'font-bold');
-                } else {
-                    element.classList.remove('text-emerald-400', 'text-emerald-500');
-                    element.classList.add('text-red-400', 'font-bold');
-                }
-            }
+            this.renderPnlEntry(entry, lastPrice);
         }
 
         return () => {
@@ -443,6 +427,17 @@ class PriceRegistry {
                 try {
                     if (entry.element && entry.element.isConnected) {
                         entry.element.textContent = `${entry.prefix}${formatPrice(price)}${entry.suffix}`;
+                    }
+                } catch (_) {}
+            });
+        });
+        this.pnlElements.forEach((entries, sym) => {
+            const price = this.getPrice(sym);
+            if (price === undefined || isNaN(price)) return;
+            entries.forEach(entry => {
+                try {
+                    if (entry.element && entry.element.isConnected) {
+                        this.renderPnlEntry(entry, price);
                     }
                 } catch (_) {}
             });

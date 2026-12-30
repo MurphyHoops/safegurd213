@@ -15,7 +15,6 @@ import {
     getEffectiveMinTurnoverU,
     normalizeStrictRulesConfig,
 } from './list2_strict_rules';
-import { evaluateAntAccumulation } from './list2_ant';
 import { validateCandleCrossEma4Alignment, validateFinalSignalCandleAlignment } from './list2_signal_validation';
 import {
     mergeTriggerSources,
@@ -160,7 +159,6 @@ export function analyzeList2Crossing(
     const reqCandleEntry = config.requireCandleCross !== undefined ? config.requireCandleCross : (config.requireCrossing ?? true);
     const reqMaEntry = config.requireMaCross ?? false;
     const reqAlignEntry = config.requireAlignment ?? false;
-    const reqAntEntry = !!config.requireAntAccumulation;
     const enableEma10x30Entry = resolveEma10x30Enabled(config);
     const enableSingleK4EmaEntry = resolveSingleK4EmaEnabled(config);
     const reqMaEffectiveEntry = reqMaEntry && (enableEma10x30Entry || enableSingleK4EmaEntry);
@@ -171,26 +169,6 @@ export function analyzeList2Crossing(
     const reqSignalBeyondCrossClose = config.requireSignalBeyondCrossClose !== undefined
         ? !!config.requireSignalBeyondCrossClose
         : true;
-
-    // 若仅开启【蚂蚁建仓】独立通道（未开启另外三项规则），直接走蚂蚁建仓专属发现引擎并跳过 9 宫格
-    if (reqAntEntry && !reqCandleEntry && !reqMaEffectiveEntry && !reqAlignEntry) {
-        return evaluateAntAccumulation({
-            symbol,
-            tf,
-            closes,
-            highs,
-            lows,
-            opens,
-            volumes,
-            timestamps,
-            config,
-            scanConfig,
-            maxNewLag,
-            quoteVolumes: klineExtras?.quoteVolumes,
-            takerBuyBaseVolumes: klineExtras?.takerBuyBaseVolumes,
-            takerBuyQuoteVolumes: klineExtras?.takerBuyQuoteVolumes,
-        });
-    }
 
     // 【K线穿越】独立+折叠等待区流程：4 根均线全位于已收盘 K 线 [low, high] 区间内
     const isCandleRangeStandaloneFlow =
@@ -317,7 +295,7 @@ export function analyzeList2Crossing(
         initialSignalClose?: number;
         crossBarClose?: number;
         triggerBarTime?: number;
-        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation';
+        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range';
         triggerSources?: TriggerSourceType[];
         kHigh: number;
         kLow: number;
@@ -350,7 +328,7 @@ export function analyzeList2Crossing(
         initialSignalClose?: number;
         crossBarClose?: number;
         triggerBarTime?: number;
-        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range' | 'ant_accumulation';
+        crossType?: 'ema10_20' | 'ema10_30' | 'ema4_candle' | 'candle_range';
         triggerSources?: TriggerSourceType[];
         kHigh: number;
         kLow: number;
@@ -1802,7 +1780,6 @@ export function analyzeList2Crossing(
                     isMaCrossed: existing.isMaCrossed || candWithSources.isMaCrossed,
                     isFirstMaCross: existing.isFirstMaCross || candWithSources.isFirstMaCross,
                     isAligned: existing.isAligned || candWithSources.isAligned,
-                    isAntAccumulation: existing.isAntAccumulation || candWithSources.isAntAccumulation,
                     triggerSources: mergeTriggerSources(existing.triggerSources, candSources),
                 };
                 return;
@@ -3583,32 +3560,6 @@ export function analyzeList2Crossing(
                 kLow: lows[idx],
                 signalTime: waitTriggerTimeS
             });
-        }
-    }
-
-    // =========================================================================
-    // 🐜 [并列独立规则：蚂蚁建仓 (Ant Accumulation)]
-    // 与 K线穿越 / 均线穿越 / 均线发散 完全同步上游 K 线源；触发时跳过 9 宫格直达信号 K 线/列表3-4
-    // =========================================================================
-    if (reqAntEntry) {
-        const antResults = evaluateAntAccumulation({
-            symbol,
-            tf,
-            closes,
-            highs,
-            lows,
-            opens,
-            volumes,
-            timestamps,
-            config,
-            scanConfig,
-            maxNewLag,
-            quoteVolumes: klineExtras?.quoteVolumes,
-            takerBuyBaseVolumes: klineExtras?.takerBuyBaseVolumes,
-            takerBuyQuoteVolumes: klineExtras?.takerBuyQuoteVolumes,
-        });
-        for (const antSig of antResults) {
-            upsertList2Result(results, antSig);
         }
     }
 

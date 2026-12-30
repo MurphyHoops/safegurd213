@@ -41,7 +41,7 @@ export default defineConfig(({ command, mode }) => {
 
               const scriptTagRe = /<script\b([^>]*)\btype=["']module["']([^>]*)\bsrc=["']([^"']+)["']([^>]*)>\s*<\/script>/gi;
               let matchedTag: string | null = null;
-              let entrySrc = isDev ? '/index.tsx' : '/index.tsx';
+              let entrySrc = isDev ? '/index.tsx' : '';
               let m: RegExpExecArray | null;
               while ((m = scriptTagRe.exec(html)) !== null) {
                 const candidateSrc = String(m[3] || '').trim();
@@ -59,6 +59,10 @@ export default defineConfig(({ command, mode }) => {
                   entrySrc = candidateSrc;
                   break;
                 }
+              }
+
+              if (!isDev && !entrySrc) {
+                console.warn('[savior-build-sig-inject] No production module entry script matched in index.html');
               }
 
               let out = html

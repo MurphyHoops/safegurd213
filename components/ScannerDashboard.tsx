@@ -3944,7 +3944,7 @@ const ScannerDashboardInner: React.FC<
     })();
   }, [list1CandidatesKey, scanConfigKey, filteredPositionsKey, executeTradeSafe, configSettledTick, wsRecheckTick, kline5mReadyTick]);
 
-  // 🪙 第5并列模式：【黄金涨跌幅瞬时开仓】独立实时K线监控与安全开仓接线（前后台策略可见时运行；最小化时交由 BackgroundStrategyRunner 接管）
+  // 🪙 第4并列模式：【瞬时开仓】独立实时K线监控与安全开仓接线（前后台策略可见时运行；最小化时交由 BackgroundStrategyRunner 接管）
   const activeStrategyRecord = strategies.find((s) => s.id === selectedStrategyId);
   const isGoldenSurgeGlobalOpenEnabled = Boolean(
     (!activeStrategyRecord || (activeStrategyRecord.active !== false && !activeStrategyRecord.unconfigured)) &&
@@ -3989,7 +3989,7 @@ const ScannerDashboardInner: React.FC<
         undefined,
         {
           strategyId: selectedStrategyId,
-          strategyName: '黄金涨跌幅瞬时开仓',
+          strategyName: '瞬时开仓',
           sourceChannel: 'SCANNER_TERMINAL',
           customActionConfig: actionConfigRef.current || undefined,
         } as Partial<Position>
@@ -5460,7 +5460,7 @@ const BackgroundStrategyRunner: React.FC<BackgroundStrategyRunnerProps> = ({
         },
         undefined,
         {
-          strategyName: '黄金涨跌幅瞬时开仓',
+          strategyName: '瞬时开仓',
           sourceChannel: 'SCANNER_TERMINAL',
         } as Partial<Position>
       );

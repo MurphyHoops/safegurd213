@@ -693,8 +693,8 @@ export const useGrandCrossing = (
         }
 
         // --- RE-FILTERING LOGIC (Reactive to Config Changes) ---
-        // If strict filtering is ON, strictly verify all conditions (body ratio, amplitude bounds, volume); skip for Ant Accumulation & PreWait
-        if (cfg.strictFiltering && !r.isPreWaitEma30 && !r.isAntAccumulation && r.crossType !== 'ant_accumulation') {
+        // If strict filtering is ON, strictly verify all conditions (body ratio, amplitude bounds, volume); skip for PreWait
+        if (cfg.strictFiltering && !r.isPreWaitEma30) {
           const ratio = r.bodyRatio ?? 0; // Set default to 0 to be strictly compliant and filter out malformed/legacy signals
           if (ratio < (cfg.minBodyRatio || 0)) return false;
 
@@ -830,14 +830,13 @@ export const useGrandCrossing = (
           }
         }
 
-        // 压缩信号过滤 / 触发器过滤（完整覆盖 K线穿越、均线穿越、仅限首次穿越、均线发散、蚂蚁建仓 及 AND/OR/WAIT 组合关系）
+        // 压缩信号过滤 / 触发器过滤（完整覆盖 K线穿越、均线穿越、仅限首次穿越、均线发散 及 AND/OR/WAIT 组合关系）
         const reqCandle = cfg.requireCandleCross !== undefined ? cfg.requireCandleCross : (cfg.requireCrossing ?? true);
         const enableEma10x30 = resolveEma10x30Enabled(cfg);
         const enableSingleK4Ema = resolveSingleK4EmaEnabled(cfg);
         const reqMaRaw = cfg.requireMaCross ?? false;
         const reqMa = reqMaRaw && (enableEma10x30 || enableSingleK4Ema);
         const reqAlign = cfg.requireAlignment ?? false;
-        const reqAnt = !!cfg.requireAntAccumulation;
         const reqFirstMaOnly = cfg.requireFirstMaCrossOnly ?? false;
         const logicMode = cfg.crossingDivergenceLogic || 'AND';
 
@@ -852,9 +851,7 @@ export const useGrandCrossing = (
         const maOk = !!r.isMaCrossed && maSubOk && (!reqFirstMaOnly || !!r.isFirstMaCross);
         const alignOk = !!r.isAligned;
 
-        if (r.isAntAccumulation || r.crossType === 'ant_accumulation') {
-          satisfiesTrigger = reqAnt;
-        } else if (r.isPreWaitEma30) {
+        if (r.isPreWaitEma30) {
           satisfiesTrigger = (r.crossType === 'ema10_20' || (r.crossType === 'ema10_30' && !!r.isMaCrossed))
             ? (reqMaRaw && enableEma10x30)
             : r.crossType === 'ema4_candle'
@@ -865,8 +862,8 @@ export const useGrandCrossing = (
         } else if (r.isWaitDivergencePending) {
           satisfiesTrigger = logicMode === 'WAIT' && ((reqCandle && candleOk) || (reqMa && maOk));
         } else if (!reqCandle && !reqMaRaw && !reqAlign) {
-          // 均未勾选时：若开启蚂蚁建仓则拦截旧版通用压缩信号，否则经典压缩常规模式直接放行
-          satisfiesTrigger = !reqAnt;
+          // 均未勾选时，经典压缩常规模式直接放行
+          satisfiesTrigger = true;
         } else if (!reqCandle && !reqMa && !reqAlign && reqMaRaw) {
           // 勾选了均线穿越但两个子开关均关闭，不放行
           satisfiesTrigger = false;
@@ -1493,13 +1490,8 @@ export const useGrandCrossing = (
               if (match) {
                 const currentMinBody = configRef.current.minBodyRatio || 0;
                 actualBodyRatio = match.bodyRatio ?? 0;
-                const isAntSignal = Boolean(match.isAntAccumulation || match.crossType === 'ant_accumulation');
-
                 let isStrictValid = true;
-                if (isAntSignal) {
-                  // 蚂蚁建仓跳过 9 宫格，完全由专属引擎判定放行
-                  isStrictValid = true;
-                } else if (configRef.current.strictFiltering) {
+                if (configRef.current.strictFiltering) {
                   if (actualBodyRatio < currentMinBody) isStrictValid = false;
                   if (match.ampValid !== undefined && !match.ampValid) isStrictValid = false;
                   if (match.volValid !== undefined && !match.volValid) isStrictValid = false;
@@ -1817,10 +1809,7 @@ export const useGrandCrossing = (
       );
 
       let strictRow3FailReason = '';
-      if (
-        configRef.current.strictFiltering &&
-        rawResults.some((r) => !r.isAntAccumulation && r.crossType !== 'ant_accumulation')
-      ) {
+      if (configRef.current.strictFiltering && rawResults.length > 0) {
         void strictMarketMetricsCache.prefetchSymbolOi1h(symbol, directMode);
       }
       let ema4FilterBlockReason = '';
@@ -1850,11 +1839,9 @@ export const useGrandCrossing = (
           }
         }
         if (!configRef.current.strictFiltering) return true;
-        // 折叠等待区信号、蚂蚁建仓独立通道、以及已在引擎内逐K做过完整9宫格校验的信号直接保留
+        // 折叠等待区信号、以及已在引擎内逐K做过完整9宫格校验的信号直接保留
         if (
           r.isPreWaitEma30 ||
-          r.isAntAccumulation ||
-          r.crossType === 'ant_accumulation' ||
           r.crossType === 'ema10_20' ||
           (r.crossType === 'ema10_30' && r.isMaCrossed) ||
           r.crossType === 'ema4_candle' ||
@@ -1893,8 +1880,7 @@ export const useGrandCrossing = (
           (r.crossType !== 'ema10_20' &&
             !(r.crossType === 'ema10_30' && r.isMaCrossed) &&
             r.crossType !== 'ema4_candle' &&
-            r.crossType !== 'candle_range' &&
-            r.crossType !== 'ant_accumulation') ||
+            r.crossType !== 'candle_range') ||
           !r.triggerBarTime
         ) {
           return true;
@@ -1936,8 +1922,6 @@ export const useGrandCrossing = (
                 ? '穿4线等待'
                 : 'EMA10×EMA30折叠等待';
           diagReason = `⏳ ${tag} [${top.direction === 'LONG' ? '多' : '空'} · ${top.blockReason || '待9宫格达标'} · 剩 ${top.remainingBars ?? 1} 根K线]`;
-        } else if (top.isAntAccumulation || top.crossType === 'ant_accumulation') {
-          diagReason = `✅ 蚂蚁建仓入榜 [${top.direction === 'LONG' ? '多' : '空'} · R² ${(top.antRSquared ?? 0).toFixed(2)} · 主动流 ${(top.antTakerImbalancePct ?? 0).toFixed(0)}%]`;
         } else {
           diagReason = `✅ 成功入榜 [${top.direction === 'LONG' ? '多' : '空'} - 滞后 ${top.lag ?? 0} 根]`;
         }
@@ -2250,7 +2234,7 @@ export const useGrandCrossing = (
             );
             try {
               const cleanSym = symbol.replace('USDT', '');
-              const patternName = res.isAntAccumulation ? '蚂蚁建仓' : res.isAligned ? '发散' : '穿越';
+              const patternName = res.isAligned ? '发散' : '穿越';
               const dirText = res.direction === 'LONG' ? '多头' : '空头';
               const speechText = `${cleanSym}出现${dirText}${patternName}结构，请及时关注，祝你把握机会每次交易都多赢喔`;
               audioService.speak(speechText, true);
@@ -2360,7 +2344,6 @@ export const useGrandCrossing = (
             const curCfg = configRef.current;
             const isEma10x30Formal = !currentSig.isPreWaitEma30 && (currentSig.crossType === 'ema10_20' || (currentSig.crossType === 'ema10_30' && !!currentSig.isMaCrossed));
             const isEma4CandleFormal = !currentSig.isPreWaitEma30 && (currentSig.crossType === 'ema4_candle' || currentSig.crossType === 'candle_range');
-            const isAntFormal = !currentSig.isPreWaitEma30 && (currentSig.isAntAccumulation || currentSig.crossType === 'ant_accumulation');
             const lastClosedPrice = closes.length >= 2 ? closes[closes.length - 2] : closes[closes.length - 1];
             const hasAll4Now = ema10 !== undefined && ema20 !== undefined && ema30 !== undefined && ema40 !== undefined &&
               !isNaN(ema10) && !isNaN(ema20) && !isNaN(ema30) && !isNaN(ema40);
@@ -2370,14 +2353,6 @@ export const useGrandCrossing = (
               isTrulyDestroyed = true;
             } else if (currentSig.isWaitDivergencePending && (curCfg.crossingDivergenceLogic || 'AND') !== 'WAIT') {
               isTrulyDestroyed = true;
-            } else if (isAntFormal) {
-              if (!curCfg.requireAntAccumulation) {
-                isTrulyDestroyed = true;
-              } else if (currentSig.direction === 'LONG' && ema10 !== undefined && ema20 !== undefined && !isNaN(ema10) && !isNaN(ema20) && ema10 <= ema20) {
-                isTrulyDestroyed = true;
-              } else if (currentSig.direction === 'SHORT' && ema10 !== undefined && ema20 !== undefined && !isNaN(ema10) && !isNaN(ema20) && ema10 >= ema20) {
-                isTrulyDestroyed = true;
-              }
             } else if (isEma4CandleFormal) {
               if ((currentSig.crossType === 'candle_range' || currentSig.isCandleCrossed) && (currentSig.direction === 'LONG' || currentSig.direction === 'SHORT')) {
                 const preserveEma4Check = validateCandleCrossEma4Alignment({
@@ -3337,7 +3312,7 @@ export const useGrandCrossing = (
         rawEngineResults.forEach((sig, sIdx) => {
           const sigTime = sig.crossingTimes && sig.crossingTimes.length > 0 ? Math.max(...sig.crossingTimes) : (sig.signalTime ?? 0);
           lines.push(
-            `    #${sIdx + 1}: 方向=${sig.direction} | lag=${sig.lag}根 | 信号时间=${fmtTime(sigTime)} | K线穿越=${!!sig.isCandleCrossed} | 均线穿越=${!!sig.isMaCrossed} | 均线发散=${!!sig.isAligned} | 蚂蚁建仓=${!!sig.isAntAccumulation} | 折叠等待=${!!sig.isPreWaitEma30}`
+            `    #${sIdx + 1}: 方向=${sig.direction} | lag=${sig.lag}根 | 信号时间=${fmtTime(sigTime)} | K线穿越=${!!sig.isCandleCrossed} | 均线穿越=${!!sig.isMaCrossed} | 均线发散=${!!sig.isAligned} | 折叠等待=${!!sig.isPreWaitEma30}`
           );
         });
       } else {
@@ -3378,7 +3353,6 @@ export const useGrandCrossing = (
               reqCandle ? "K线穿越" : "",
               reqMa ? "均线穿越" : "",
               reqAlign ? "均线发散" : "",
-              cfg.requireAntAccumulation ? "蚂蚁建仓" : "",
             ]
               .filter(Boolean)
               .join(` ${logicMode} `)}】规则（注意：当前未收盘的 lag=0 实时 K 线需等收线成为 lag=1 后才参与正式信号确立）。`

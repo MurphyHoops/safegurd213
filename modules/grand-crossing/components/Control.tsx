@@ -1,13 +1,12 @@
 
 import React, { useState } from 'react';
-import { Activity, History, ChevronDown, ChevronUp, Maximize2, Layers, Search, Eye, TrendingUp, GitMerge, Bug } from 'lucide-react';
+import { Activity, History, ChevronDown, ChevronUp, Maximize2, Layers, Search, Eye, TrendingUp, GitMerge } from 'lucide-react';
 import { List2Config, ScanConfig } from '../../../components/Scanner/scannerTypes';
 import { TimeframeSelector } from './TimeframeSelector';
 import { ConfigSection } from './ConfigSection';
 import { ScannerHistoryModal } from '../../momentum-audit/components/ScannerHistoryModal';
 import { TimeframeDiagnosticsModal } from './TimeframeDiagnosticsModal';
 import { TimeframeDiagnosticRecord } from '../types';
-import { ANT_ACCUMULATION_PARAM_BOUNDS } from '../../../services/rules/list2_ant';
 import { resolveEma10x30Enabled, resolveSingleK4EmaEnabled } from '../../../services/triggerSourceUtils';
 import { GoldenSurgeCard } from '../../../components/GoldenSurgeCard';
 import {
@@ -161,7 +160,7 @@ export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, sca
                             </div>
                         </div>
 
-                        {/* 4大并列发现规则: K线穿越, 均线穿越, 均线发散, 蚂蚁建仓 */}
+                        {/* 4大并列发现规则: K线穿越, 均线穿越, 均线发散, 瞬时开仓 */}
                         <div className="grid grid-cols-2 gap-1.5">
                             {/* 1. K线穿越 */}
                             <div className="flex flex-col justify-between bg-slate-800/50 p-2 rounded border border-slate-700/50">
@@ -214,207 +213,13 @@ export const List2Control: React.FC<List2PanelProps> = ({ config, setConfig, sca
                                 <div className="text-[7px] text-slate-500 italic mt-1 leading-none">10-20-30-40顺向发散</div>
                             </div>
 
-                            {/* 4. 蚂蚁建仓（并列独立规则 · 跳过9宫格） */}
-                            <div className={`flex flex-col justify-between p-2 rounded border transition-colors ${config.requireAntAccumulation ? 'bg-amber-950/30 border-amber-500/40' : 'bg-slate-800/50 border-slate-700/50'}`}>
-                                <div className="flex items-center justify-between">
-                                    <div className="text-[10px] text-amber-400 font-bold flex items-center gap-1">
-                                        <Bug size={10}/> 蚂蚁建仓
-                                    </div>
-                                    <div
-                                        onClick={() => setConfig(p => ({
-                                            ...p,
-                                            requireAntAccumulation: !p.requireAntAccumulation,
-                                            antLookbackBars: p.antLookbackBars ?? ANT_ACCUMULATION_PARAM_BOUNDS.lookbackBars.defaultValue,
-                                            antMinRSquared: p.antMinRSquared ?? ANT_ACCUMULATION_PARAM_BOUNDS.minRSquared.defaultValue,
-                                            antMinTakerImbalancePct: p.antMinTakerImbalancePct ?? ANT_ACCUMULATION_PARAM_BOUNDS.minTakerImbalancePct.defaultValue,
-                                            antMinSlopePct: p.antMinSlopePct ?? ANT_ACCUMULATION_PARAM_BOUNDS.minSlopePct.defaultValue,
-                                            antMaxSlopePct: p.antMaxSlopePct ?? ANT_ACCUMULATION_PARAM_BOUNDS.maxSlopePct.defaultValue,
-                                            antMinAvgTurnoverPerMinU: p.antMinAvgTurnoverPerMinU ?? ANT_ACCUMULATION_PARAM_BOUNDS.minAvgTurnoverPerMinU.defaultValue,
-                                        }))}
-                                        className={`w-7 h-3.5 rounded-full p-0.5 cursor-pointer transition-colors ${config.requireAntAccumulation ? 'bg-amber-500' : 'bg-slate-700'}`}
-                                        title="并列独立发现规则：同步上游币源与K线，跳过9宫格，直达信号K线与列表3/4"
-                                    >
-                                        <div className={`w-2.5 h-2.5 bg-white rounded-full shadow transition-transform ${config.requireAntAccumulation ? 'translate-x-3.5' : ''}`} />
-                                    </div>
-                                </div>
-                                <div className="text-[7px] text-amber-300/75 italic mt-1 leading-none">独立引擎 · 跳过9宫格</div>
-                            </div>
+                            {/* 4. 瞬时开仓（独立第 4 并列模式） */}
+                            <GoldenSurgeCard
+                                config={goldenSurgeConfig}
+                                onChange={handleGoldenSurgeChange}
+                                strategyId={strategyId}
+                            />
                         </div>
-
-                        {/* 5. 黄金涨跌幅瞬时开仓（独立第 5 并列模式） */}
-                        <GoldenSurgeCard
-                            config={goldenSurgeConfig}
-                            onChange={handleGoldenSurgeChange}
-                            strategyId={strategyId}
-                        />
-
-                        {/* 🐜 蚂蚁建仓专属参数面板（开启后展开） */}
-                        {config.requireAntAccumulation && (() => {
-                            const b = ANT_ACCUMULATION_PARAM_BOUNDS;
-                            const clampVal = (raw: string, min: number, max: number, isInt: boolean, fallback: number): number => {
-                                const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
-                                if (!Number.isFinite(parsed)) return fallback;
-                                return Math.min(max, Math.max(min, parsed));
-                            };
-                            return (
-                                <div className="p-2 rounded border border-amber-500/40 bg-amber-950/20 space-y-1.5 animate-in fade-in slide-in-from-top-1">
-                                    <div className="flex items-center justify-between gap-1 border-b border-amber-500/20 pb-1">
-                                        <span className="text-[9px] text-amber-300 font-bold flex items-center gap-1">
-                                            <Bug size={10} className="text-amber-400 shrink-0" />
-                                            <span>蚂蚁建仓参数</span>
-                                        </span>
-                                        <span className="text-[8px] text-amber-200/85 font-bold truncate">
-                                            币源与其余三项同步 · 独立通道直达信号K线/列表3-4（跳过9宫格）
-                                        </span>
-                                    </div>
-                                    <div className="grid grid-cols-3 gap-1.5">
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">回溯窗口 (根)</label>
-                                            <input
-                                                type="number"
-                                                min={b.lookbackBars.min}
-                                                max={b.lookbackBars.max}
-                                                step={b.lookbackBars.step}
-                                                value={Number.isNaN(config.antLookbackBars) ? '' : (config.antLookbackBars ?? b.lookbackBars.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antLookbackBars: Number.NaN })); return; }
-                                                    const v = parseInt(raw, 10);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antLookbackBars: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.lookbackBars.min, b.lookbackBars.max, true, b.lookbackBars.defaultValue);
-                                                    setConfig(p => ({ ...p, antLookbackBars: v }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">范围 {b.lookbackBars.min}~{b.lookbackBars.max} · 最佳 {b.lookbackBars.defaultValue}</div>
-                                        </div>
-
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">拟合优度 R² ≥</label>
-                                            <input
-                                                type="number"
-                                                min={b.minRSquared.min}
-                                                max={b.minRSquared.max}
-                                                step={b.minRSquared.step}
-                                                value={Number.isNaN(config.antMinRSquared) ? '' : (config.antMinRSquared ?? b.minRSquared.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antMinRSquared: Number.NaN })); return; }
-                                                    const v = parseFloat(raw);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antMinRSquared: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.minRSquared.min, b.minRSquared.max, false, b.minRSquared.defaultValue);
-                                                    setConfig(p => ({ ...p, antMinRSquared: +v.toFixed(2) }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">范围 {b.minRSquared.min}~{b.minRSquared.max} · 最佳 {b.minRSquared.defaultValue.toFixed(2)}</div>
-                                        </div>
-
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">主动流占比 ≥ (%)</label>
-                                            <input
-                                                type="number"
-                                                min={b.minTakerImbalancePct.min}
-                                                max={b.minTakerImbalancePct.max}
-                                                step={b.minTakerImbalancePct.step}
-                                                value={Number.isNaN(config.antMinTakerImbalancePct) ? '' : (config.antMinTakerImbalancePct ?? b.minTakerImbalancePct.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antMinTakerImbalancePct: Number.NaN })); return; }
-                                                    const v = parseInt(raw, 10);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antMinTakerImbalancePct: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.minTakerImbalancePct.min, b.minTakerImbalancePct.max, true, b.minTakerImbalancePct.defaultValue);
-                                                    setConfig(p => ({ ...p, antMinTakerImbalancePct: v }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">范围 {b.minTakerImbalancePct.min}~{b.minTakerImbalancePct.max}% · 最佳 {b.minTakerImbalancePct.defaultValue}%</div>
-                                        </div>
-
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">最小坡度 (%)</label>
-                                            <input
-                                                type="number"
-                                                min={b.minSlopePct.min}
-                                                max={b.minSlopePct.max}
-                                                step={b.minSlopePct.step}
-                                                value={Number.isNaN(config.antMinSlopePct) ? '' : (config.antMinSlopePct ?? b.minSlopePct.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antMinSlopePct: Number.NaN })); return; }
-                                                    const v = parseFloat(raw);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antMinSlopePct: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.minSlopePct.min, b.minSlopePct.max, false, b.minSlopePct.defaultValue);
-                                                    setConfig(p => ({ ...p, antMinSlopePct: +v.toFixed(1) }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">15m {b.minSlopePct.min}~{b.minSlopePct.max}% · 最佳 {b.minSlopePct.defaultValue}%</div>
-                                        </div>
-
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">最大坡度 (%)</label>
-                                            <input
-                                                type="number"
-                                                min={b.maxSlopePct.min}
-                                                max={b.maxSlopePct.max}
-                                                step={b.maxSlopePct.step}
-                                                value={Number.isNaN(config.antMaxSlopePct) ? '' : (config.antMaxSlopePct ?? b.maxSlopePct.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antMaxSlopePct: Number.NaN })); return; }
-                                                    const v = parseFloat(raw);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antMaxSlopePct: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.maxSlopePct.min, b.maxSlopePct.max, false, b.maxSlopePct.defaultValue);
-                                                    setConfig(p => ({ ...p, antMaxSlopePct: +v.toFixed(1) }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">15m {b.maxSlopePct.min}~{b.maxSlopePct.max}% · 最佳 {b.maxSlopePct.defaultValue}%</div>
-                                        </div>
-
-                                        <div className="bg-slate-900/80 border border-amber-500/25 rounded p-1.5 flex flex-col justify-between">
-                                            <label className="text-[8.5px] text-slate-200 font-bold truncate">均分钟额 ≥ (U)</label>
-                                            <input
-                                                type="number"
-                                                min={b.minAvgTurnoverPerMinU.min}
-                                                max={b.minAvgTurnoverPerMinU.max}
-                                                step={b.minAvgTurnoverPerMinU.step}
-                                                value={Number.isNaN(config.antMinAvgTurnoverPerMinU) ? '' : (config.antMinAvgTurnoverPerMinU ?? b.minAvgTurnoverPerMinU.defaultValue)}
-                                                onChange={(e) => {
-                                                    e.stopPropagation();
-                                                    const raw = e.target.value;
-                                                    if (raw === '') { setConfig(p => ({ ...p, antMinAvgTurnoverPerMinU: Number.NaN })); return; }
-                                                    const v = parseInt(raw, 10);
-                                                    if (Number.isFinite(v)) setConfig(p => ({ ...p, antMinAvgTurnoverPerMinU: v }));
-                                                }}
-                                                onBlur={(e) => {
-                                                    const v = clampVal(e.target.value, b.minAvgTurnoverPerMinU.min, b.minAvgTurnoverPerMinU.max, true, b.minAvgTurnoverPerMinU.defaultValue);
-                                                    setConfig(p => ({ ...p, antMinAvgTurnoverPerMinU: v }));
-                                                }}
-                                                className="w-full mt-0.5 bg-slate-950 border border-amber-500/40 rounded text-center text-[10px] font-bold text-amber-300 outline-none py-0.5 font-mono"
-                                            />
-                                            <div className="text-[7px] text-slate-400 mt-0.5 leading-tight">范围 {b.minAvgTurnoverPerMinU.min}~5万 · 最佳 {b.minAvgTurnoverPerMinU.defaultValue}</div>
-                                        </div>
-                                    </div>
-                                </div>
-                            );
-                        })()}
 
                         {/* 子开关面板: 仅限首次穿越 & 发散回溯穿越 */}
                         <div className="grid grid-cols-2 gap-1.5">

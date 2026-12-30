@@ -46,7 +46,6 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
     const isCross10x30Wait = primarySignal?.crossType === 'ema10_20' || (primarySignal?.crossType === 'ema10_30' && !!primarySignal?.isMaCrossed);
     const isCross4EmaWait = primarySignal?.crossType === 'ema4_candle';
     const isCandleRangeWait = primarySignal?.crossType === 'candle_range';
-    const isAntSignalCard = !isPreWaitCard && !isWaitDivCard && !isGrayCard && grouped.some(r => !!r.isAntAccumulation || r.crossType === 'ant_accumulation');
     const isHoldZoneWait = isCross10x30Wait || isCross4EmaWait || isCandleRangeWait;
     const stageMeta = isPreWaitCard
         ? {
@@ -72,9 +71,7 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
             ? { label: '等待发散·观察中', cls: 'bg-indigo-950/70 text-amber-300 border-indigo-500/40', tip: '已出现穿越，正在等待四线发散排列确立后推送列表3' }
             : isGrayCard
                 ? { label: '未收盘待定·观察', cls: 'bg-slate-800/90 text-slate-300 border-slate-600/60', tip: '实时价格暂未稳定确认阳/阴线收盘条件，暂不推送列表3' }
-                : isAntSignalCard
-                    ? { label: '蚂蚁建仓·已推L3', cls: 'bg-amber-950/70 text-amber-300 border-amber-500/50', tip: '已通过蚂蚁建仓独立发现条件（跳过9宫格），直达列表3/列表4准备触发开仓' }
-                    : { label: '正式信号·已推L3', cls: 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40', tip: '已完成列表2条件确立，正向下游列表3输送审计' };
+                : { label: '正式信号·已推L3', cls: 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40', tip: '已完成列表2条件确立，正向下游列表3输送审计' };
 
     useEffect(() => {
         verifyAndFixSymbolPrice(item.symbol);
@@ -328,11 +325,7 @@ export const List2Item: React.FC<Props> = ({ item, config, activeFilterTf, setCh
                                             </span>
                                         )}
                                     </div>
-                                    {(res.isAntAccumulation || res.crossType === 'ant_accumulation') ? (
-                                        <span className="text-[7.5px] font-mono text-amber-300/90">
-                                            R²:{(res.antRSquared ?? 0).toFixed(2)} · 主动流:{(res.antTakerImbalancePct ?? 0).toFixed(0)}%
-                                        </span>
-                                    ) : res.bodyRatio !== undefined ? (
+                                    {res.bodyRatio !== undefined ? (
                                         <span className={`text-[7px] font-mono ${res.bodyRatio < (config.minBodyRatio || 0) ? 'text-red-400' : 'text-emerald-400/80'}`}>
                                             B:{Number(res.bodyRatio || 0).toFixed(0)}%
                                         </span>

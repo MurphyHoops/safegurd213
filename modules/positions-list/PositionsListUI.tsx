@@ -220,7 +220,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
         const isLong = p.side === PositionSide.LONG;
         const isShort = p.side === PositionSide.SHORT;
 
-        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
+        const pLivePrice = p.isBacktestRecord ? (p.markPrice || p.entryPrice) : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice, p.exchange);
         let pCalcLive = pLivePrice;
         if (p.entryPrice > 0 && pLivePrice > 0) {
             const ratio = pLivePrice / p.entryPrice;
@@ -619,7 +619,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                     return filteredPositions.map((p, idx) => {
                         const livePrice = p.isBacktestRecord 
                             ? (p.markPrice || p.entryPrice) 
-                            : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice);
+                            : resolvePrice(p.symbol, safeRealPrices, p.markPrice || p.entryPrice, p.exchange);
                         
                         // RE-CALCULATE Live PnL in UI for instant feedback (Simulator tick handles logic, but UI shows real-time)
                         let calcLivePrice = livePrice;
@@ -688,7 +688,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                 if (mainPos) {
                                     const mLivePrice = mainPos.isBacktestRecord 
                                         ? (mainPos.markPrice || mainPos.entryPrice) 
-                                        : resolvePrice(mainPos.symbol, safeRealPrices, mainPos.markPrice || mainPos.entryPrice);
+                                        : resolvePrice(mainPos.symbol, safeRealPrices, mainPos.markPrice || mainPos.entryPrice, mainPos.exchange);
                                     const mDiff = mainPos.side === PositionSide.LONG ? mLivePrice - mainPos.entryPrice : mainPos.entryPrice - mLivePrice;
                                     mPnl = mDiff * mainPos.amount;
                                 }
@@ -697,7 +697,7 @@ export const PositionsListModule: React.FC<PositionsListProps> = ({
                                 if (hedgePos) {
                                     const hLivePrice = hedgePos.isBacktestRecord 
                                         ? (hedgePos.markPrice || hedgePos.entryPrice) 
-                                        : resolvePrice(hedgePos.symbol, safeRealPrices, hedgePos.markPrice || hedgePos.entryPrice);
+                                        : resolvePrice(hedgePos.symbol, safeRealPrices, hedgePos.markPrice || hedgePos.entryPrice, hedgePos.exchange);
                                     const hDiff = hedgePos.side === PositionSide.LONG ? hLivePrice - hedgePos.entryPrice : hedgePos.entryPrice - hLivePrice;
                                     hPnl = hDiff * hedgePos.amount;
                                 }

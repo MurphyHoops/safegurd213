@@ -365,7 +365,7 @@ export const useGoldenSurgeRunner = ({
             logThrottled(
               `reject|${cleanStrategyId}|${sym}|${res.reason}`,
               'WARNING',
-              `🪙 [黄金涨跌幅拦截] ${sym} (${userTf} ${pctStr}) 触发阈值但未开仓: ${label}`
+              `🪙 [瞬时开仓拦截] ${sym} (${userTf} ${pctStr}) 触发阈值但未开仓: ${label}`
             );
             publishStatus(false);
           }
@@ -380,13 +380,13 @@ export const useGoldenSurgeRunner = ({
       logThrottled(
         `global_off|${cleanStrategyId}`,
         'WARNING',
-        `🪙 [黄金涨跌幅待机] 策略(${cleanStrategyId})当前无法自动开仓：请确认策略已开启且列表6总开关与自动开仓开关处于开启状态。`
+        `🪙 [瞬时开仓待机] 策略(${cleanStrategyId})当前无法自动开仓：请确认策略已开启且列表6总开关与自动开仓开关处于开启状态。`
       );
     } else if (config.enabled && runnerActive && isGlobalOpenEnabled && candidateSymbols.length > 0 && config.timeframes.length > 0) {
       logThrottled(
         `active|${cleanStrategyId}|${candidateSymbols.length}|${configTfsKey}|${config.thresholdPct}`,
         'INFO',
-        `🪙 [黄金涨跌幅监听启动] 候选 ${candidateSymbols.length} 币种 · 周期 ${config.timeframes.join('/')} · 阈值 ±${config.thresholdPct}%`
+        `🪙 [瞬时开仓监听启动] 候选 ${candidateSymbols.length} 币种 · 周期 ${config.timeframes.join('/')} · 阈值 ±${config.thresholdPct}%`
       );
     }
     publishStatus(true);

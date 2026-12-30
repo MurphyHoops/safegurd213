@@ -148,6 +148,7 @@
           var healthProbeInFlight = false;
           var entryProbeInFlight = false;
           var entryScriptMounted = false;
+          var nativeEntryFailed = false;
           var entryLoadVerified = false;
           var entryAttempts = 0;
           var nextEntryRetryAt = 0;
@@ -412,7 +413,7 @@
             if (!shouldBust) return baseSrc;
             try {
               var sep = baseSrc.indexOf('?') === -1 ? '?' : '&';
-              var verTag = (INJECTED_SIG || 'v').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20);
+              var verTag = (INJECTED_SIG || 'v').replace(/[^a-zA-Z0-9_-]/g, '').slice(-24);
               return baseSrc + sep + 'boot_v=' + encodeURIComponent(verTag + '_' + attemptNum);
             } catch (e) {
               return baseSrc;
@@ -564,6 +565,14 @@
               };
             }
             if (isChunkErr || (isUpgradeDetected && !window.__ENTRY_SCRIPT_EXECUTED__ && lastEntryFailure.code)) {
+              var isDevEntry = IS_DEV_MODE || /\/index\.tsx(\?|$)/i.test(entrySrc);
+              if (isDevEntry) {
+                return {
+                  code: 'DEV_MODULE_MAP_STALE',
+                  label: '开发/预览服务重启导致模块缓存失效',
+                  detail: '入口 ' + entrySrc + ' 在服务更新/重启瞬间加载受阻，浏览器已缓存该模块的失败状态（已自动重试 ' + entryAttempts + '/' + MAX_ENTRY_ATTEMPTS + ' 次）。请点击“立即重新加载”清空页面模块状态。' + (errJoined ? ' 摘要: ' + errJoined.slice(0, 140) : '')
+                };
+              }
               return {
                 code: 'UPGRADE_CACHE_CONFLICT',
                 label: '升级/代码变更后旧缓存或脚本清单不匹配',
@@ -703,7 +712,9 @@
             s.src = urlToLoad;
             s.async = true;
             s.setAttribute('data-savior-boot-entry', '1');
+            s.setAttribute('data-savior-managed', '1');
             activeEntryScriptEl = s;
+            var tagErrorHandled = false;
 
             s.onload = function() {
               entryLoadVerified = true;
@@ -714,6 +725,8 @@
             };
 
             s.onerror = function() {
+              if (tagErrorHandled) return;
+              tagErrorHandled = true;
               entryScriptMounted = false;
               entryLoadVerified = false;
               bootCapturedErrors.push('Failed to load module script: ' + urlToLoad);
@@ -721,16 +734,21 @@
                 code: 'ENTRY_SCRIPT_TAG_ERROR',
                 status: lastEntryFailure.status || 0,
                 contentType: lastEntryFailure.contentType || '',
-                detail: '浏览器挂载 ' + urlToLoad + ' 失败，可能资源正在重新编译或旧缓存已失效',
+                detail: '浏览器挂载 ' + urlToLoad + ' 失败，可能资源正在重新编译或旧模块状态已失效',
                 isRateLimit: false,
                 isNonScript: false,
                 isHmrError: lastEntryFailure.isHmrError || false
               };
+              if (IS_DEV_MODE && !isViteInternalUrl(urlToLoad) && !lastEntryFailure.isHmrError) {
+                if (triggerBoundedAutoHealReload('DEV_MODULE_MAP_STALE', '检测到模块加载状态失效，正在自动刷新恢复...')) {
+                  return;
+                }
+              }
               if (lastEntryFailure.isHmrError || entryAttempts >= MAX_ENTRY_ATTEMPTS) {
                 showFallbackPanel(null, lastEntryFailure.isHmrError);
                 return;
               }
-              var baseWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts - 1, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
+              var baseWait = ENTRY_BACKOFF_STEPS_MS[Math.min(Math.max(0, entryAttempts - 1), ENTRY_BACKOFF_STEPS_MS.length - 1)] || 2000;
               scheduleEntryRetry(baseWait + Math.floor(Math.random() * 400), '主入口加载失败，正在自动对齐并重试');
             };
 
@@ -860,6 +878,15 @@
                 // 确认服务已返回合法的 JS/ESM 模块内容后再挂载主入口
                 lastEntryFailure = { code: '', status: 200, contentType: ct, detail: '', isRateLimit: false, isNonScript: false, isHmrError: false };
                 backendCheckState.rateLimited = false;
+                // 开发/预览模式下若原生 /index.tsx 已失败，浏览器 ES Module Map 会永久记住该失败态；
+                // 服务已恢复返回 200 JS 后，直接执行有上限整页刷新以清空文档 Module Map，避免原地空转 3 次
+                if (IS_DEV_MODE && nativeEntryFailed && !isViteInternalUrl(baseEntry)) {
+                  if (triggerBoundedAutoHealReload('DEV_MODULE_MAP_STALE', '主入口脚本已就绪，正在自动刷新清理旧模块状态...')) {
+                    return;
+                  }
+                  showFallbackPanel(null, false);
+                  return;
+                }
                 mountEntryScriptTag(probeUrl);
               });
             }).catch(function(err) {
@@ -1063,6 +1090,7 @@
             healthProbeInFlight = false;
             entryProbeInFlight = false;
             entryScriptMounted = false;
+            nativeEntryFailed = false;
             entryLoadVerified = false;
             backendCheckState.cooldownUntil = 0;
             backendCheckState.consecutive429 = 0;
@@ -1107,8 +1135,8 @@
               localStorage.setItem("SAVIOR_INSTALLED_BUILD_SIG", computeBuildSignature());
             } catch(e) {}
             recordBootDiagnostic(
-              'UPGRADE_CACHE_CONFLICT',
-              '升级/缓存清单不匹配自动对齐重试',
+              reasonCode === 'DEV_MODULE_MAP_STALE' ? 'DEV_MODULE_MAP_STALE' : 'UPGRADE_CACHE_CONFLICT',
+              reasonCode === 'DEV_MODULE_MAP_STALE' ? '开发/预览模块缓存自动对齐刷新' : '升级/缓存清单不匹配自动对齐重试',
               '已清理 ' + removed.length + ' 项过期临时缓存（严格保留持仓/台账/设置），执行第 ' + (guard.count + 1) + '/' + MAX_AUTO_RELOAD_COUNT + ' 次自动对齐重载。',
               'INFO'
             );
@@ -1176,7 +1204,7 @@
             }
 
             // 原生 <script type="module"> 位于本内联守卫脚本下方，解析完成后同步标记已挂载（避免遮蔽真实加载失败重试）
-            if (!entryScriptMounted && lastEntryFailure.code !== 'ENTRY_SCRIPT_TAG_ERROR' && hasNativeEntryScriptTag()) {
+            if (!entryScriptMounted && !nativeEntryFailed && lastEntryFailure.code !== 'ENTRY_SCRIPT_TAG_ERROR' && hasNativeEntryScriptTag()) {
               entryScriptMounted = true;
             }
 
@@ -1242,6 +1270,9 @@
                   return;
                 }
                 if (tag === 'SCRIPT' && target.getAttribute && target.getAttribute('type') === 'module') {
+                  if (target.getAttribute('data-savior-managed') === '1') {
+                    return;
+                  }
                   var modSrc = target.getAttribute('src') || 'entry';
                   bootCapturedErrors.push('Failed to load module script: ' + modSrc);
                   if (isViteInternalUrl(modSrc)) {
@@ -1257,7 +1288,8 @@
                     };
                     showFallbackPanel(null, true);
                   } else if (!window.__ENTRY_SCRIPT_EXECUTED__ && !isRepairing) {
-                    // 原生入口脚本真正加载失败时，释放挂载锁并走有上限退避重试
+                    // 原生入口脚本真正加载失败时，锁定 nativeEntryFailed 防止 watchdog 误翻回 mounted，并走有上限退避重试
+                    nativeEntryFailed = true;
                     entryScriptMounted = false;
                     entryLoadVerified = false;
                     lastEntryFailure = {
@@ -1272,7 +1304,7 @@
                     if (entryAttempts >= MAX_ENTRY_ATTEMPTS) {
                       showFallbackPanel(null, false);
                     } else {
-                      var tagWait = ENTRY_BACKOFF_STEPS_MS[Math.min(entryAttempts, ENTRY_BACKOFF_STEPS_MS.length - 1)] || 1500;
+                      var tagWait = ENTRY_BACKOFF_STEPS_MS[Math.min(Math.max(0, entryAttempts - 1), ENTRY_BACKOFF_STEPS_MS.length - 1)] || 1500;
                       scheduleEntryRetry(tagWait, '主入口脚本加载受阻，正在等待服务就绪');
                     }
                   }

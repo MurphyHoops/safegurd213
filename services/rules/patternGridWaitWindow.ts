@@ -159,7 +159,7 @@ export function getTimeframeDurationMs(tf: string): number {
 export function resolvePatternWaitRuleType(
     res: List2GroupedResult
 ): PatternWaitRuleType | null {
-    if (!res || res.isAntAccumulation || res.crossType === 'ant_accumulation') {
+    if (!res) {
         return null;
     }
     if (
@@ -198,7 +198,7 @@ export interface List2PatternWaitEvaluation {
 
 /**
  * 针对列表 2 分组周期结果执行非侵入式等待窗口校验：
- * - 仅作用于「K线穿越」「均线穿越」「均线发散」，严格跳过「蚂蚁建仓」
+ * - 仅作用于「K线穿越」「均线穿越」「均线发散」
  * - 已在窗口 [1, maxWaitBars] 内确认成为正式信号 K 线的标的，后续存续期仍完全交由“信号存续”(newModeRetention)控制
  * - 尚处于等待/未达 9 宫格状态且超出 maxWaitBars 的标的，立即淘汰（不得留在列表 2）
  * - 在窗口内且处于折叠等待区 (isPreWaitEma30) 的候选，同步刷新其 remainingBars/preWaitTotalBars，但绝不提前标为正式信号 K 线
